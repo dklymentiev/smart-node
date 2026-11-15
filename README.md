@@ -2,6 +2,10 @@
 
 [smart-node.app](https://smart-node.app/) · by [Dmytro Klymentiev](https://klymentiev.com) ([GitHub](https://github.com/dklymentiev))
 
+![Smart Node architecture: channels, the bus, the dispatcher, front and back office agents, memory, planner, documents and the AI gateway, all on one machine](docs/assets/architecture.gif)
+
+Everything runs on your machine. The model call is the only thing that leaves. [Watch the demo](https://www.youtube.com/watch?v=rF6jOeTMPuw).
+
 Smart Node installs a self-hosted AI node: one machine you control, running an AI
 assistant together with the pieces it needs to be useful. Task and objective
 tracking, a document store, semantic memory, a gateway that fronts your model
