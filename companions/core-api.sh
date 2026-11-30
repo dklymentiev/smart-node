@@ -194,12 +194,13 @@ SERVICE_AGENTS_DEFAULT="${SMART_NODE_SERVICE_AGENTS:-voice:*;brin:*}"
 # The names are the ones the services send in X-SN-Service: `brin` is the
 # dispatcher, its runner and its watchers; `voice` is the voice line; `flows`
 # is the workflow launcher core-api itself starts, which writes a run's events;
-# `gateway` reads an agent's assembled prompt when it opens a session;
+# `gateway` reads an agent's assembled prompt when it opens a session and
+# records the end of a chat turn it ran (record-webchat, task 590);
 # `core-api` is core-api's own prompt recomposer, run by this installer.
 # brin's reads of agents, tools, prompts, MCP servers, budgets and people are
 # what it needs to wake an agent and run a turn. They took no identity before
 # the routes declared a permission, and brin has no account to hold one.
-SERVICE_PERMISSIONS_DEFAULT="${SMART_NODE_SERVICE_PERMISSIONS:-brin:internal.events.write,internal.messages.inbound,internal.messages.routing,internal.messages.voice.write,limits.read,desks.create,workflows.read,agents.read,agents.runtime.control,agents.tools.read,agents.system_prompt.read,mcp.read,budgets.read,users.read;voice:internal.events.write,internal.messages.voice.write;flows:internal.events.write;gateway:agents.system_prompt.read,gateway.chatgpt.token;core-api:agents.regenerate,agents.system_prompt.read}"
+SERVICE_PERMISSIONS_DEFAULT="${SMART_NODE_SERVICE_PERMISSIONS:-brin:internal.events.write,internal.messages.inbound,internal.messages.routing,internal.messages.voice.write,internal.desks.tail.read,limits.read,desks.create,workflows.read,agents.read,agents.runtime.control,agents.tools.read,agents.system_prompt.read,mcp.read,budgets.read,users.read;voice:internal.events.write,internal.messages.voice.write;flows:internal.events.write;gateway:agents.system_prompt.read,gateway.chatgpt.token,internal.messages.voice.write;core-api:agents.regenerate,agents.system_prompt.read}"
 
 # The fast-channel contract. FAST_CHANNELS names the channels the
 # communication dispatcher answers ITSELF; /api/agents/with-pending-work

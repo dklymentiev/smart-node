@@ -1,11 +1,12 @@
 """Coverage for desk chat history.
 
-The Studio desk chat loads its thread from `GET /api/desks/<id>/history`, which
-reads the gateway sessions (`sn_core.ai_session_messages`) tagged with the desk.
-brin now keys those sessions PER agent -- `metadata.conversation` is
-`'<agent>:desk:<id>'`, not the bare `'desk:<id>'` -- so a page reload returned an
-EMPTY thread over a session that held every turn. This pins both the
-agent-prefixed key and the bare key.
+The Studio desk chat loads its thread from `GET /api/desks/<id>/history`.
+Since task 590 it reads the chat from the bus alone: the person's and the
+agent's turns are web-chat rows on sn_core.messages in the thread desk:<id>,
+whatever key the agent's gateway session has ('<agent>:desk:<id>' or the bare
+'desk:<id>', which once made a reload come back EMPTY). The disposable-database
+suite test_desk_history_from_bus.py pins the sources; this one runs against the
+migrated DB.
 
 Run inside the backend container against the migrated DB.
 """
@@ -72,6 +73,8 @@ def _drop_desk(cur, desk_id):
 
 
 def _make_session(cur, conv):
+    """A chat turn as the node records it (task 590): the gateway session the
+    agent ran in, keyed `conv`, and the turn's two rows on the bus."""
     cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
     cur.execute(
         "INSERT INTO sn_core.ai_sessions (tenant_id, type, model, provider, status, metadata) "
@@ -79,13 +82,19 @@ def _make_session(cur, conv):
         ('{"conversation": "%s"}' % conv,),
     )
     sid = cur.fetchone()["id"]
-    for seq, (role, text) in enumerate((("user", "hi there"), ("assistant", "hello back"))):
+    desk = conv.rsplit("desk:", 1)[1]
+    for i, (direction, text) in enumerate((("inbound", "hi there"), ("outbound", "hello back"))):
         cur.execute(
-            "INSERT INTO sn_core.ai_session_messages "
-            "  (session_id, seq, role, content_type, content) "
-            "VALUES (%s, %s, %s, 'text/plain', %s)",
-            (sid, seq, role, text),
-        )
+            "INSERT INTO sn_core.messages (channel_type, channel_id, external_id, thread_id, "
+            " direction, sender, recipient, content, content_type, metadata, tenant_id, received_at) "
+            "VALUES ('web-chat', 'web:owner', %s, %s, %s, %s, %s, %s, 'text/plain', %s::jsonb, 1, "
+            " clock_timestamp() + make_interval(secs => %s)) RETURNING id",
+            ("<%s@history-test>" % uuid.uuid4(), f"desk:{desk}", direction,
+             "web:owner" if direction == "inbound" else "foreman",
+             "foreman" if direction == "inbound" else "web:owner", text,
+             '{"source": "web-chat", "desk": "%s"}' % desk, i))
+        cur.execute("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = %s",
+                    (cur.fetchone()["id"],))
     return sid
 
 
@@ -121,8 +130,8 @@ def bare_desk(member_actor):
 
 
 def test_history_finds_an_agent_prefixed_session(client, as_member, agent_prefixed_desk):
-    """the gateway keys the session '<agent>:desk:<id>'; history must still
-    find it, or a reload shows an empty chat over a full conversation."""
+    """the gateway keys the session '<agent>:desk:<id>'; the chat's turns are
+    found on the bus whatever the key, or a reload shows an empty chat."""
     as_member(1)
     r = client.get(f"/api/desks/{agent_prefixed_desk['desk_id']}/history")
     assert r.status_code == 200
@@ -190,9 +199,9 @@ def test_history_is_tenant_scoped(client, as_member, agent_prefixed_desk):
 
 
 def test_the_desk_list_counts_an_agent_prefixed_session(agent_prefixed_desk):
-    """The list reads the same sessions as the history. It matched only the bare
-    key, so every chat listed 0 messages and no last line, and New chat opened a
-    chat with messages as if it were blank (tester, 2026-10-30)."""
+    """The list reads the same rows as the history. When it read other rows,
+    every chat listed 0 messages and no last line, and New chat opened a chat
+    with messages as if it were blank (tester, 2026-10-30)."""
     from db import cursor
     from routes.desks import list_desks
     with cursor() as cur:

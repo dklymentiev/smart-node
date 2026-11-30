@@ -72,9 +72,6 @@
     document.dispatchEvent(new CustomEvent('sn-unread'));
   }
 
-  // The row's last line, as app.js writes it from the history.
-  const lastLine = (s) => String((window.snHumanFailure && window.snHumanFailure(s)) || s || '').replace(/[*_`#>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 80).trim();
-
   async function poll() {
     if (busy || document.hidden) return;
     busy = true;
@@ -103,7 +100,7 @@
         if (d && M.newerThan(x.last_at, d.last_message_at)) {
           d.last_message_at = x.last_at;
           if (deskIsSystem(d)) delete d.metadata.tab_open;   // its news reopens a closed tab, as the server did
-          if (x.last_text) _deskMeta[x.id] = Object.assign({}, _deskMeta[x.id], { lastMsg: lastLine(x.last_text), lastAt: String(x.last_at) });
+          if (x.last_text) _deskMeta[x.id] = Object.assign({}, _deskMeta[x.id], deskLast(x.last_text, x.last_at, x.last_author));
           moved = true;
         }
       }

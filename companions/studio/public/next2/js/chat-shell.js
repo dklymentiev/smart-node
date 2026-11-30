@@ -46,7 +46,7 @@
   const on = () => !_phone.matches && task.style.display !== 'none';
   // The list's search and chips work on the phone's list screen too; the rest of the shell is desktop only.
   const listOn = () => on() || (_phone.matches && app.classList.contains('m-list'));
-  const nameOf = (s) => { const a = agentBySlug(s); return (a && a.title) || s; };
+  const nameOf = agentName;
   const isAgent = (s) => !!agentBySlug(s);
   const svg = (d, w) => `<svg viewBox="0 0 24 24" width="${w || 16}" height="${w || 16}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
   const I_COMPOSE = svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>', 16);
@@ -105,10 +105,9 @@
     const q = query.trim().toLowerCase();
     return desks.slice().sort((p, x) => _deskWhen(x).localeCompare(_deskWhen(p))).map((d) => {
       const slug = deskAgent(d);
-      let last = ((_deskMeta[d.id] || {}).lastMsg || d.last_message || '').replace(/\s+/g, ' ').trim();
-      // a colleague's relayed answer reads "Nora: ...", not "Answer from nora: ..."
-      const by = M.relayAuthor(last);
-      if (by) last = nameOf(by) + ': ' + last.replace(/^\s*Answer from [^:]+:\s*/, '');
+      const meta = _deskMeta[d.id];
+      const last = meta && meta.lastMsg ? deskLastLine(d, meta)
+        : String(d.last_message || '').replace(/\s+/g, ' ').trim();
       return { d, slug, last, unread: unread(d.id), working: deskIsWorking(d.id) };
     }).filter((r) => !q || [r.d.title, r.last, nameOf(r.slug)].some((v) => String(v || '').toLowerCase().includes(q))).slice(0, 80);
   };
@@ -235,7 +234,7 @@
     const d = curDesk();
     const authors = [];
     for (const el of thread.querySelectorAll('.sn-msg--agent')) {
-      const a = el.dataset.author || M.relayAuthor(el._raw != null ? el._raw : el.textContent);
+      const a = el.dataset.author;
       if (a) authors.push(a);
     }
     const next = d ? M.chatMembers(deskAgent(d), authors, isAgent) : [];
@@ -341,7 +340,7 @@
     const taken = (n.queue || []).find((x) => x.seen && x.what === 'chat');
     const where = deskId ? (d ? `in “${d.title}”` : 'in a chat') : taken ? `in “${taken.chat || 'a chat'}”` : 'on its messages';
     const step = (turn.steps || []).slice(-1)[0];
-    const doing = turn.action ? doingWords(turn.action + (turn.detail ? ': ' + turn.detail : '')) : step ? plainStep(step.text) : 'Thinking';
+    const doing = turn.kind === 'compacting' ? 'Compacting context' : turn.action ? doingWords(turn.action + (turn.detail ? ': ' + turn.detail : '')) : step ? plainStep(step.text) : 'Thinking';
     return `<div class="cs-now cs-st--working">Working ${esc(where)}</div><div class="cs-muted">${esc(doing)}</div>`;
   }
   function queueHtml(s) {

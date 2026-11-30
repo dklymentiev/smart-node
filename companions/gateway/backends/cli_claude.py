@@ -33,6 +33,7 @@ import db
 import model_tokens
 import openai_relay
 import secrets_store
+import turn_kinds
 from core_api_proof import service_headers
 from cli_prompt import PROMPT_STDIN_FLAG, prompt_file, write_prompt_frame
 from backends import SessionBackend, BackendResponse
@@ -340,6 +341,64 @@ def _journal_reclaim(session_id: str, pid: int, reason: str) -> None:
                      session_id, reason, e)
 
 
+_GATEWAY_ACTOR_KNOWN = False
+
+
+def _journal_desk_work(session_id: str, in_progress: bool) -> None:
+    """Journal a chat's working state flipping. Never raises.
+
+    The Studio shows a chat as working from desks_in_progress() and reads it
+    again when an event tells it something changed. brin journals its own
+    turns (agent.turn_started / agent.turn_completed), but every other send on
+    a chat's session -- the context handoff first among them -- journalled
+    nothing, so a page that saw such a send running never heard that it ended
+    and showed "Thinking" over an idle agent (planner task 587). This is
+    written on both edges of EVERY send, from the place that owns the flag, so
+    no send path can be missed. Only chat sessions: the event is the page's.
+    """
+    try:
+        conv = _SESSION_CONVERSATION.get(session_id, "")
+        if ":desk:" not in f":{conv}":
+            return
+        agent, _, desk_id = conv.rpartition("desk:")
+        payload = {
+            "in_progress": in_progress,
+            "agent": agent.rstrip(":") or None,
+            "session_id": session_id,
+            "kind": turn_kinds.kind_of(session_id) or "turn",
+        }
+        global _GATEWAY_ACTOR_KNOWN
+        if not _GATEWAY_ACTOR_KNOWN:
+            # the journal's actor must exist (as in _journal_reclaim); once a process
+            db.query(
+                "INSERT INTO sn_core.actors (id, display_name, type, layer) "
+                "VALUES ('component:gateway', 'component:gateway', 'component', 'system') "
+                "ON CONFLICT (id) DO NOTHING"
+            )
+            _GATEWAY_ACTOR_KNOWN = True
+        db.query(
+            "INSERT INTO sn_core.events (actor, event_type, entity_type, entity_id, payload) "
+            "VALUES ('component:gateway', 'desk.work_changed', 'desk', %s, %s::jsonb)",
+            (desk_id, json.dumps(payload)),
+        )
+    except Exception as e:
+        logger.error("claude-cli session=%s: desk work change not journaled: %s", session_id, e)
+
+
+def _bind_conversation(session_id: str, conversation: str) -> None:
+    """Remember the conversation a session serves.
+
+    A session spawned inside send() (a respawn; after a runtime restart, every
+    session) learns its chat here, after send() journalled its start edge for
+    no chat at all. From this moment desks_in_progress() lists the chat as
+    working, so the start is journalled now (planner task 587).
+    """
+    known = _SESSION_CONVERSATION.get(session_id)
+    _SESSION_CONVERSATION[session_id] = conversation
+    if known != conversation and session_id in _TURN_STARTED:
+        _journal_desk_work(session_id, True)
+
+
 async def _kill_tree(session_id: str, proc, reason: str,
                      os_user: Optional[str] = None) -> None:
     """SIGTERM the process GROUP, then SIGKILL what is left."""
@@ -443,12 +502,10 @@ async def shutdown_all(reason: str = "gateway shutting down") -> int:
         _PROCESSES.pop(sid, None)
         _LAST_USED.pop(sid, None)
         _SEND_LOCKS.pop(sid, None)
-        _TURN_STARTED.pop(sid, None)
-        _TURN_STATUS.pop(sid, None)
+        _forget_turn(sid)
         _INTERRUPTS.pop(sid, None)
         _RUNAS.pop(sid, None)
         _SESSION_TYPES.pop(sid, None)
-        _TURN_TEXT.pop(sid, None)
         _TURN_STEERS.pop(sid, None)
         _SESSION_RUNTIME.pop(sid, None)
     if killed:
@@ -472,6 +529,32 @@ _TURN_STEPS: Dict[str, "deque"] = {}
 _TURN_STEP_SEQ: Dict[str, int] = {}
 _STEPS_MAX = 40
 _TURN_TEXT: Dict[str, str] = {}
+# What the model is on between tool calls (task 590): "thinking" with its latest
+# reasoning line, or "writing" the answer; with the time it began, so a tool
+# call after it wins the line and the line after a tool wins it back.
+_TURN_PHASE: Dict[str, dict] = {}
+_TURN_THOUGHT: Dict[str, str] = {}
+
+
+def _set_phase(session_id: str, phase: str, thought: str = None) -> None:
+    _TURN_PHASE[session_id] = {"phase": phase, "ts": time.monotonic()}
+    if thought is not None:
+        _TURN_THOUGHT[session_id] = thought
+
+
+#: The live line shows the model's latest thought, one line of it; the
+#: reasoning is kept only as far back as that line can reach.
+_THOUGHT_LINE_CHARS = 140
+_THOUGHT_KEPT_CHARS = 2000
+
+
+def _last_line(text: str, limit: int = _THOUGHT_LINE_CHARS) -> str:
+    """The latest non-empty line of a reasoning stream, cut to a line's length."""
+    for line in reversed((text or "").splitlines()):
+        line = " ".join(line.split())
+        if line:
+            return line if len(line) <= limit else line[:limit - 1] + "\u2026"
+    return ""
 
 # The CLI injects task-tool reminders into a session and tells the model never to
 # mention them. Models answer the reminder anyway, in the text of the turn, with a
@@ -498,6 +581,18 @@ def _strip_reminder_ack(text: str) -> str:
 _TURN_STEERS: Dict[str, dict] = {}
 _STEER_ACKS: Dict[str, asyncio.Future] = {}
 
+#: What one turn shows while it runs, by session: dropped together when the turn
+#: ends or its process goes, from this one list (code review, 2026-11-27: four
+#: hand-written lists, one missing the phase and the reasoning line). Steers
+#: outlive the turn, so the page can still say what became of them.
+_LIVE_TURN_TABLES = (_TURN_STARTED, _TURN_LIMITS, _TURN_STATUS, _TURN_TEXT,
+                     _TURN_PHASE, _TURN_THOUGHT)
+
+
+def _forget_turn(session_id: str) -> None:
+    for table in _LIVE_TURN_TABLES:
+        table.pop(session_id, None)
+
 
 # Who watches a chat's turn live. Each watcher holds a queue; any change
 # to a turn's live state (a step, more text, the turn starting or ending) drops
@@ -506,6 +601,20 @@ _STEER_ACKS: Dict[str, asyncio.Future] = {}
 # tab stopped polling, so a person saw "thinking" until the whole answer landed.
 # Nothing here is stored: it is the live view, the answer itself is the history.
 _LIVE_WATCHERS: set = set()
+
+
+def _live_append(session_id: str, text: str, new_block: bool) -> bool:
+    """Add `text` to the turn's live text: the one place it grows, for every
+    runtime and every way the text arrives (code review, 2026-11-27). A
+    maintenance send (the context handoff) writes a summary for the next
+    session, never the chat's answer, and adds nothing. A new block after
+    earlier text is set apart by a blank line. True when it added something."""
+    if not text or turn_kinds.kind_of(session_id) == "compacting":
+        return False
+    if new_block and _TURN_TEXT.get(session_id):
+        _TURN_TEXT[session_id] += "\n\n"
+    _TURN_TEXT[session_id] = _TURN_TEXT.get(session_id, "") + text
+    return True
 
 
 def _live_changed(session_id: str) -> None:
@@ -609,17 +718,36 @@ def get_turn_activity(session_id: str) -> dict:
         return {"in_progress": False}
     now = time.monotonic()
     elapsed = int(now - started)
+    # "turn" (the person's) or the maintenance it is ("compacting"): the page
+    # words the line by it (planner task 587)
+    work = turn_kinds.kind_of(session_id) or "turn"
     status = _TURN_STATUS.get(session_id)
+    phase = _TURN_PHASE.get(session_id)
+    if phase and (not status or phase["ts"] >= status["ts"]):
+        out = {"in_progress": True, "elapsed": elapsed, "kind": work, "action": None,
+               "phase": phase["phase"],
+               "can_steer": _SESSION_RUNTIME.get(session_id) == "flint-cli"}
+        if phase["phase"] == "thinking":
+            out["thought"] = _last_line(_TURN_THOUGHT.get(session_id, ""))
+            # The model may keep its reasoning to itself (an empty thinking
+            # stream, a signature only): then name what it is reasoning over,
+            # the last step it took, so the line still says what is going on.
+            if not out["thought"]:
+                tools = [s for s in (_TURN_STEPS.get(session_id) or ()) if s.get("kind") == "tool"]
+                if tools:
+                    out["after"] = tools[-1]["text"]
+        return out
     if status:
         return {
             "in_progress": True,
             "elapsed": elapsed,
+            "kind": work,
             "can_steer": _SESSION_RUNTIME.get(session_id) == "flint-cli",
             "action": status["name"],
             "detail": status.get("detail") or "",
             "action_elapsed": int(now - status["ts"]),
         }
-    return {"in_progress": True, "elapsed": elapsed, "action": None,
+    return {"in_progress": True, "elapsed": elapsed, "kind": work, "action": None,
             "can_steer": _SESSION_RUNTIME.get(session_id) == "flint-cli"}
 
 
@@ -778,10 +906,10 @@ def _forget_process(session_id: str) -> None:
     reclaimed, evicted, stopped or found dead. The conversation, agent and
     undelivered-message entries stay, so the next message respawns with
     --resume and the console still knows whose session it was."""
-    for table in (_PROCESSES, _LAST_USED, _SPAWNED_AT, _SEND_LOCKS, _TURN_STARTED,
-                  _TURN_STATUS, _RUNAS, _SESSION_TYPES, _TURN_TEXT, _TURN_STEERS,
-                  _SESSION_RUNTIME):
+    for table in (_PROCESSES, _LAST_USED, _SPAWNED_AT, _SEND_LOCKS, _RUNAS,
+                  _SESSION_TYPES, _TURN_STEERS, _SESSION_RUNTIME):
         table.pop(session_id, None)
+    _forget_turn(session_id)
 
 
 def processes(agent: Optional[str] = None) -> list:
@@ -1192,6 +1320,11 @@ async def _spawn(model_suffix: str,
         "--input-format", "stream-json",
         "--output-format", "stream-json",
     ]
+    # The answer as it is written, and the model's reasoning as it goes: the
+    # chat shows what the agent is on every second or two, not only at tool
+    # calls (task 590). flint streams its own text_delta already.
+    if not is_flint:
+        cmd.append("--include-partial-messages")
     # Tie the CLI's own session to the gateway session id: --session-id persists
     # the transcript (~/.claude/projects/<project>/<id>.jsonl) so a later
     # --resume restart restores the conversation. Both are valid UUIDs.
@@ -1616,7 +1749,7 @@ class ClaudeCliBackend(SessionBackend):
             # the desk UUID without a DB round-trip.
             _conv = (metadata or {}).get("conversation", "")
             if _conv:
-                _SESSION_CONVERSATION[session_id] = _conv
+                _bind_conversation(session_id, _conv)
             _slug = (metadata or {}).get("agent_slug")
             if _slug:
                 _SESSION_AGENT[session_id] = str(_slug)
@@ -1661,18 +1794,19 @@ class ClaudeCliBackend(SessionBackend):
             _TURN_TEXT[session_id] = ""
             _TURN_STEERS[session_id] = {}
             _live_changed(session_id)
+            _journal_desk_work(session_id, True)
             try:
                 return await self._send_locked(session_id, history, message)
             finally:
                 _remember_last_turn(session_id)
-                _TURN_STARTED.pop(session_id, None)
-                _TURN_LIMITS.pop(session_id, None)
-                _TURN_STATUS.pop(session_id, None)
+                _forget_turn(session_id)
                 _TURN_WRITTEN.discard(session_id)
                 _INTERRUPTS.pop(session_id, None)
-                _TURN_TEXT.pop(session_id, None)
                 _LAST_USED[session_id] = time.monotonic()
                 _live_changed(session_id)
+                # after the flag is down: a page reading in-progress on this
+                # event must already find the chat free
+                _journal_desk_work(session_id, False)
 
     async def steer(self, session_id: str, text: str) -> dict:
         """Write a direction to Flint while send() remains the sole stdout reader."""
@@ -1911,7 +2045,6 @@ class ClaudeCliBackend(SessionBackend):
             request_row_index = {}
             cost_usd = 0.0
             streamed_reply = ""
-            reply_count = 0
             _got_eof = False
             _eof_error = ""
             _result_subtype = ""
@@ -2006,12 +2139,32 @@ class ClaudeCliBackend(SessionBackend):
                     if item:
                         item["status"] = data.get("status", "rejected")
                     continue
+                if msg_type == "stream_event":
+                    # --include-partial-messages (claude CLI): reasoning and the
+                    # answer as they come. The whole message follows and is what
+                    # the turn's content is built from; this only feeds the
+                    # live line (task 590).
+                    ev = data.get("event") or {}
+                    d = ev.get("delta") or {}
+                    if ev.get("type") == "content_block_delta":
+                        if d.get("type") == "text_delta" and \
+                                _live_append(session_id, d.get("text"), not streamed_reply):
+                            streamed_reply += d["text"]
+                            _set_phase(session_id, "writing")
+                            _live_changed(session_id)
+                        elif d.get("type") == "thinking_delta" and d.get("thinking"):
+                            _set_phase(session_id, "thinking",
+                                       (_TURN_THOUGHT.get(session_id, "") + d["thinking"])[-_THOUGHT_KEPT_CHARS:])
+                            _live_changed(session_id)
+                    elif ev.get("type") == "content_block_start" and \
+                            (ev.get("content_block") or {}).get("type") == "thinking":
+                        _set_phase(session_id, "thinking", "")
+                        _live_changed(session_id)
+                    continue
                 if msg_type == "text_delta":
                     delta = data.get("delta")
-                    if self.runtime_name == "flint-cli" and isinstance(delta, str) and delta:
-                        if not streamed_reply and reply_count and _TURN_TEXT.get(session_id):
-                            _TURN_TEXT[session_id] += "\n\n"
-                        _TURN_TEXT[session_id] = _TURN_TEXT.get(session_id, "") + delta
+                    if self.runtime_name == "flint-cli" and isinstance(delta, str) and \
+                            _live_append(session_id, delta, not streamed_reply):
                         streamed_reply += delta
                         _live_changed(session_id)
                     continue
@@ -2057,15 +2210,11 @@ class ClaudeCliBackend(SessionBackend):
                             _t = _strip_reminder_ack(block.get("text", ""))
                             if _t:
                                 content = (content + "\n\n" + _t) if content else _t
-                                if self.runtime_name == "flint-cli":
-                                    if not streamed_reply:
-                                        if reply_count and _TURN_TEXT.get(session_id):
-                                            _TURN_TEXT[session_id] += "\n\n"
-                                        _TURN_TEXT[session_id] = _TURN_TEXT.get(session_id, "") + _t
-                                    elif _t.startswith(streamed_reply):
-                                        _TURN_TEXT[session_id] += _t[len(streamed_reply):]
-                                else:
-                                    _TURN_TEXT[session_id] = _TURN_TEXT.get(session_id, "") + _t
+                                # streamed already: only what the stream did not carry
+                                if not streamed_reply:
+                                    _live_append(session_id, _t, True)
+                                elif _t.startswith(streamed_reply):
+                                    _live_append(session_id, _t[len(streamed_reply):], False)
                                 _live_changed(session_id)
                         elif btype == "tool_use":
                             tool_calls.append({
@@ -2091,7 +2240,6 @@ class ClaudeCliBackend(SessionBackend):
                                        _tname + (": " + _tdetail if _tdetail else ""),
                                        desc=_tool_desc(block.get("input")))
                     streamed_reply = ""
-                    reply_count += 1
                 elif msg_type == "user" and _reply_calls and not _done_early:
                     for block in (data.get("message") or {}).get("content") or []:
                         if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -2294,9 +2442,7 @@ class ClaudeCliBackend(SessionBackend):
             _STDERR_TAILS.pop(session_id, None)
             _SEND_LOCKS.pop(session_id, None)
             _LAST_USED.pop(session_id, None)
-            _TURN_STARTED.pop(session_id, None)
-            _TURN_STATUS.pop(session_id, None)
-            _TURN_TEXT.pop(session_id, None)
+            _forget_turn(session_id)
             _TURN_STEERS.pop(session_id, None)
             _SESSION_RUNTIME.pop(session_id, None)
             _UNDELIVERED.pop(session_id, None)

@@ -4,9 +4,9 @@
 // Studio chat: who speaks in a chat. As in a
 // modern messenger: the agent's avatar sits left of its messages at the bottom
 // corner of the LAST message of a run, and the name is a small line over the
-// first one. A colleague's answer relayed into the chat ("Answer from john: ...",
-// an @mention answered) is shown as John's own message, and the relay line is
-// dropped. An agent's deliberate silence (NO_REPLY) is not drawn. The avatar is
+// first one. Who wrote a message is the node's record (the history's author):
+// a colleague's answer is shown as John's own message. An agent's deliberate
+// silence (NO_REPLY) is not drawn. The avatar is
 // the bubble's ::before, fed by a CSS variable and data attributes, so code that
 // rewrites a bubble's content (streaming, Stop, copy) cannot remove it; the name
 // line is a sibling of the bubble. One observer repaints after any change.
@@ -130,34 +130,61 @@
     .sn-reply__x { border: 0; background: none; color: var(--sn-ink-mute); cursor: pointer;
       font-size: 16px; line-height: 1; padding: 0 2px; }
     .sn-reply__x:hover { color: var(--sn-ink); }
+    .sn-mention { color: var(--sn-work); font-weight: 600; cursor: pointer; border-radius: 4px; }
+    .sn-mention:hover { text-decoration: underline; text-underline-offset: 2px; }
     .sn-who { align-self: flex-start; margin: 8px 0 -6px 50px;
       font: 600 12px/1.2 var(--sn-font); color: var(--sn-ink-mute); }
   `;
   document.head.appendChild(css);
-  const RELAY = /^\s*Answer from ([A-Za-z0-9][A-Za-z0-9._-]{0,63}):\s*/;
-  const silent = (t) => /^\W*NO_REPLY\W*$/i.test(String(t || '').trim());
   const deskSlug = () => {
     try { return deskAgent(desks.find((x) => x.id === activeId)) || ''; } catch { return ''; }
   };
-  function dropRelayLine(el) {
-    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let n;
-    while ((n = w.nextNode())) {
-      if (!n.nodeValue.trim()) continue;
-      n.nodeValue = n.nodeValue.replace(RELAY, '');
-      const p = n.parentElement;
-      if (p && p !== el && !p.textContent.trim()) p.remove();
-      return;
-    }
-  }
   function authorOf(el) {
     if (el.dataset.author != null) return el.dataset.author;
-    const m = String(el._raw != null ? el._raw : el.textContent).match(RELAY);
-    if (m) { el.dataset.author = m[1].toLowerCase(); dropRelayLine(el); }
-    else el.dataset.author = deskSlug();
+    // who wrote it, as the node recorded it (task 590; an old relay row is
+    // read by the node, which names its colleague and drops its first line)
+    el.dataset.author = el.dataset.authorFrom || deskSlug();
     return el.dataset.author;
   }
-  const nameOf = (who) => { const a = agentBySlug(who); return (a && a.title) || who; };
+  const nameOf = agentName;
+  // ---- An @name in a message is its agent's link ----
+  // As a @username in Telegram: an agent's @name in the text (an agent's call, the
+  // person's) is drawn as a link, and a click opens that agent's menu (its chats,
+  // a new chat, its page). Only agents of this node; code and links are left as
+  // they are. A message is read again only when its text changed.
+  const AT_SKIP = 'a, code, pre, .sn-mention, .msg-copy, .msg-re, .sn-more, .sn-uquote, .sn-qchip, .turn-stop, .sn-steer-status';
+  function linkAts(el) {
+    if (el.dataset.pending || el.querySelector('.sn-think, .sn-thinking')) return;
+    if (el._atText === el.textContent || !window.SnChatShell) return;
+    const isAgent = (s) => !!agentBySlug(s);
+    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const found = [];
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.nodeValue.includes('@') && !(n.parentElement && n.parentElement.closest(AT_SKIP))) found.push(n);
+    }
+    for (const n of found) {
+      const parts = SnChatShell.atSpans(n.nodeValue, isAgent);
+      if (!parts.some((p) => p.at)) continue;
+      const frag = document.createDocumentFragment();
+      for (const p of parts) {
+        if (!p.at) { frag.appendChild(document.createTextNode(p.text)); continue; }
+        const a = document.createElement('span');
+        a.className = 'sn-mention';
+        a.dataset.at = p.at;
+        a.title = nameOf(p.at);
+        a.textContent = p.text;
+        frag.appendChild(a);
+      }
+      n.replaceWith(frag);
+    }
+    el._atText = el.textContent;
+  }
+  host.addEventListener('click', (e) => {
+    const m = e.target.closest ? e.target.closest('.sn-mention') : null;
+    if (!m || !host.contains(m) || typeof openAgentMenu !== 'function') return;
+    e.stopPropagation();
+    openAgentMenu(m, m.dataset.at);
+  });
   const BELL_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" '
     + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
     + '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>';
@@ -247,6 +274,10 @@
   const waitLabel = (w) => (w.state === 'busy' ? 'Busy with another task; this is next'
     : w.state === 'queued' ? 'Waiting for ' + nameOf(w.agent) + ' to start' : 'working');
   function dropWait(agent) {
+    // its work here is over: the next call starts from its own first push,
+    // not from this turn's last line (code review, 2026-11-27); cleared even
+    // when no bubble was drawn for it (D7)
+    delete _lastPush[agent];
     const x = _wEls[agent];
     if (!x) return;
     if (x.think) x.think.stop();
@@ -258,38 +289,43 @@
   // once the gateway knows the wake works for this chat. Its line says what she does, the
   // text so far and the recent actions show as for the chat's own agent, and its
   // Stop, in her head, stops her turn by name.
+  // A colleague's latest pushed line, by agent: its pending bubble is drawn
+  // again whenever the thread is, and silent reasoning pushes nothing new for
+  // tens of seconds, so the new bubble starts from the last push (task 590).
+  const _lastPush = {};
+  window.snColleaguesWorking = (id) => _waiting.desk === id && _waiting.list.length > 0;
   window.snColleagueLive = (agent, j) => {
+    const lab = liveLabelFor(liveOf(j));
+    _lastPush[agent] = { desk: activeId, lab };
     const x = _wEls[agent];
     if (!x || !x.el || !x.el.isConnected) return;
     x.liveAt = Date.now();
     x.live = x.live || { steps: [], liveText: '' };
     x.live.el = x.el;
-    const act = j.action ? j.action + (j.detail ? ': ' + j.detail : '') : null;
-    const lab = act ? 'working: ' + act : 'working';
+    // the chat agent's push rule: text, steps, what it is on (app.js)
+    applyLivePush(x.live, j);
     if (x.label !== lab && x.label !== 'stopping') { x.label = lab; x.think.setLabel(lab); }
-    if (typeof j.text === 'string' && j.text !== x.live.liveText) { x.live.liveText = j.text; renderLiveText(x.live); }
-    if (Array.isArray(j.steps)) { x.live.steps = j.steps.slice(-40); renderSteps(x.live); }
     colleagueStop(x, agent);
   };
   function colleagueStop(x, agent) {
     const head = typeof runHeadOf === 'function' ? runHeadOf(x.el) : null;
     if (!head) return;
     if (!x.stopBtn) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'turn-stop';
-      b.title = 'Stop ' + nameOf(agent);
-      b.setAttribute('aria-label', b.title);
-      b.innerHTML = '<span class="turn-stop__sq"></span>';
-      b.addEventListener('click', (e) => {
-        e.stopPropagation();
+      x.stopBtn = stopButton('Stop ' + nameOf(agent), (b) => {
         b.disabled = true;
+        const was = x.label;
         x.label = 'stopping'; x.think.setLabel('stopping');
+        // a Stop that did not go through does not leave "Stopping" for good (D7)
         fetch(`/api/desks/${encodeURIComponent(activeId)}/abort`, { method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ agent }) }).catch(() => {});
+          body: JSON.stringify({ agent }) })
+          .then((r) => { if (!r.ok) throw new Error('http ' + r.status); })
+          .catch(() => {
+            b.disabled = false;
+            x.label = was; x.think.setLabel(was);
+            if (window.snToast) window.snToast('Could not stop ' + nameOf(agent) + '. Try again.');
+          });
       });
-      x.stopBtn = b;
     }
     if (x.stopBtn.parentElement !== head) head.appendChild(x.stopBtn);
   }
@@ -301,8 +337,10 @@
     for (const w of list) {
       let x = _wEls[w.agent];
       if (x && x.el && x.el.isConnected) {
-        // the pushed line (snColleagueLive) is fresher than this 4 s poll's word
-        const pushed = x.liveAt && Date.now() - x.liveAt < 6000;
+        // the pushed line (snColleagueLive) is fresher than /waiting's word,
+        // and stays until a newer push: silent reasoning pushes nothing for tens
+        // of seconds, and the poll's "working" wore the line down (task 590)
+        const pushed = !!x.liveAt;
         if (!pushed && x.label !== waitLabel(w)) { x.label = waitLabel(w); x.think.setLabel(x.label); }
         if (x.stopBtn) colleagueStop(x, w.agent);
         continue;
@@ -314,33 +352,37 @@
       el.dataset.author = w.agent;
       const t0 = Date.parse(w.working_since || w.since) || Date.now();
       x = _wEls[w.agent] = { el, think: thinkingIndicator(el, t0), label: waitLabel(w) };
+      const last = _lastPush[w.agent];
+      if (last && last.desk === activeId) { x.liveAt = Date.now(); x.label = last.lab; }
       x.think.setLabel(x.label);
     }
   }
+  // Each event asks again, and a burst of them sends several reads at once: only
+  // the newest one's answer counts, or an older one landing last brought back the
+  // bubble of a colleague who had already answered (code review, 2026-11-27).
+  let _waitGen = 0;
+  window.snPollWaiting = () => pollWaiting();
   async function pollWaiting() {
     const id = activeId;
     if (!id || document.hidden) return;
+    const gen = ++_waitGen;
     try {
       const r = await fetch(`/api/desks/${encodeURIComponent(id)}/waiting`, { headers: { Accept: 'application/json' } });
       if (!r.ok) return;
       const list = ((await r.json()).waiting) || [];
-      if (id !== activeId) return;
+      if (id !== activeId || gen !== _waitGen) return;
       _waiting = { desk: id, list };
       schedule();
+      // a colleague at work keeps the chat's live stream open (task 590)
+      if (typeof syncDeskLive === 'function') syncDeskLive();
     } catch {}
   }
-  async function waitFor() { await pollWaiting(); }
   // no poll: who waits changes with a message or a turn (live stream)
   document.addEventListener('sn:event', (e) => { const t = String((e.detail || {}).type);
     if (t.startsWith('message.') || t.startsWith('agent.') || (e.detail || {}).desk === activeId) pollWaiting(); });
   document.addEventListener('sn:resync', pollWaiting);
-  // A message just sent may have mentioned someone: ask at once, not in 4 s.
-  const _send1 = sendChat;
-  sendChat = async function () {
-    const p = _send1();
-    setTimeout(pollWaiting, 1500);
-    return p;
-  };
+  // a hidden tab skips the reads above; back in view it reads once
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollWaiting(); });
   // A reply carries its quote as the first line, "> Name: excerpt". In the
   // person's bubble it is drawn as a quote (muted block, two lines at most), and
   // the text under it as typed.
@@ -579,6 +621,7 @@
       }
       if (el.classList.contains('sn-sep')) continue;
       if (!el.classList.contains('sn-msg')) continue;
+      linkAts(el);
       if (!el.classList.contains('sn-msg--agent')) {
         if (el.classList.contains('sn-msg--user')) quoteOf(el);
         run = null; continue;
@@ -591,10 +634,9 @@
         continue;
       }
       if (el.dataset.queuedHidden) { delete el.dataset.queuedHidden; el.hidden = false; }
-      if (silent(el.textContent) && !el.querySelector('.sn-thinking')) {
+      if (el.dataset.silent) {
         el.hidden = true; nameRow(el, null); avatar(el, null);
-        const rm = String(el._raw != null ? el._raw : el.textContent).match(RELAY);
-        const sw = rm ? rm[1].toLowerCase() : el.dataset.author;
+        const sw = el.dataset.authorFrom || el.dataset.author;
         silentNote(el, sw && sw !== deskSlug() ? sw : null);
         continue;
       }
@@ -634,8 +676,7 @@
       c.querySelectorAll('.msg-copy, .msg-re, .sn-more, .sn-uquote, .sn-qchip, .turn-stop, .sn-steer-status').forEach((n) => n.remove());
       t = c.textContent;
     }
-    t = String(t).replace(RELAY, '');
-    const flat = t.replace(/\s+/g, ' ').trim();
+    const flat = String(t).replace(/\s+/g, ' ').trim();
     return flat.length > 160 ? flat.slice(0, 157) + '...' : flat;
   };
   function clearReply() {
@@ -1065,7 +1106,7 @@
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const told = ((await resp.json().catch(() => ({}))).agents) || to;
       note.textContent = 'Sent to ' + namesOf(told) + ' only';
-      await waitFor(deskId, told[0]);
+      await pollWaiting();
     } catch (e) {
       note.textContent = 'Could not send to ' + namesOf(to) + ' (' + e.message + '); the text is back in the box';
       _cmpTa.value = message;

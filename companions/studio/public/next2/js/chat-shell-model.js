@@ -5,14 +5,6 @@
 (function (root) {
   'use strict';
 
-  // A colleague's answer relayed into a chat starts "Answer from <slug>:".
-  const RELAY = /^\s*Answer from ([A-Za-z0-9][A-Za-z0-9._-]{0,63}):/;
-
-  function relayAuthor(text) {
-    const m = RELAY.exec(String(text || ''));
-    return m ? m[1].toLowerCase() : null;
-  }
-
   // Who takes part in a chat: the chat's own agent first, then every colleague
   // who wrote into it or is still asked, in order of first appearance. Unknown
   // slugs (not agents on this node) are left out.
@@ -125,8 +117,59 @@
     return !Number.isFinite(k) || a > k;
   }
 
+  // A message's text cut at its @names: an @name of an agent on this node is a
+  // span of its own ({text, at: slug}), as Telegram links a @username; an
+  // unknown name and a mail address (theo@example.com) stay text.
+  const AT = /(^|[^\w.@])@([A-Za-z0-9][\w-]*(?:\.[\w-]+)*)/g;
+  function atSpans(text, isAgent) {
+    const s = String(text || '');
+    const out = [];
+    let from = 0;
+    let buf = '';
+    const push = (t) => { if (t) buf += t; };
+    for (const m of s.matchAll(AT)) {
+      const slug = m[2].toLowerCase();
+      if (!(typeof isAgent === 'function' && isAgent(slug))) continue;
+      const at = m.index + m[1].length;
+      push(s.slice(from, at));
+      if (buf) out.push({ text: buf });
+      buf = '';
+      out.push({ text: '@' + m[2], at: slug });
+      from = at + 1 + m[2].length;
+    }
+    push(s.slice(from));
+    if (buf) out.push({ text: buf });
+    return out;
+  }
+
+  // The stored answer to a turn: the chat agent's own answer to the person's
+  // message, paired in order. Only the chat's own turns count: a colleague's
+  // answer (kind relay) or a call (bus) that landed first was taken for the
+  // chat agent's answer and drawn twice (D7, task 590 review).
+  function replyFor(msgs, turn) {
+    const own = (m) => !m.kind || m.kind === 'turn';
+    const list = msgs || [];
+    const waiting = [];
+    const answer = new Map();
+    list.forEach((m, i) => {
+      if (!own(m)) return;
+      if (m.role === 'user') waiting.push(i);
+      else if (m.role === 'assistant' && waiting.length) answer.set(waiting.shift(), m);
+    });
+    let mine = -1;
+    if (turn.base != null) {
+      mine = list.findIndex((m, i) => i >= turn.base && own(m) && m.role === 'user' && m.content === turn.text);
+    } else {
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (own(list[i]) && list[i].role === 'user' && list[i].content === turn.text) { mine = i; break; }
+      }
+    }
+    if (mine < 0) return null;
+    return answer.get(mine) || null;
+  }
+
   const M = {
-    relayAuthor, chatMembers, filterRows, rowCounts, agentStatus, openTasks, membersTitle,
+    atSpans, replyFor, chatMembers, filterRows, rowCounts, agentStatus, openTasks, membersTitle,
     badgeText, rowUnread, titleWithCount, readMark, newerThan,
   };
   root.SnChatShell = M;

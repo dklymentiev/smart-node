@@ -385,15 +385,13 @@ app.delete('/api/desks/:id/attachments/:aid', (req, res) =>
 // Desk chat -- proxy one message to brin (the agent router), scoped to the desk.
 // The desk id is the conversation key, so each desk is its own thread; no agent
 // is named, so brin replies with its configured default agent (the secretary).
-// @name in a chat message: the Studio writes one message on the bus for that
-// agent (POST /api/desks/:id/mentions), the same primitive as a mention in a task
-// comment, and the agent's answer comes back into this chat through the reply
-// relay. The rules are the planner's (tracking/src/planner/mentions.py): `@` not
-// glued to a word, outside fenced code, quoted lines and inline code. Every name
-// that is an agent other than the chat's own gets its own message, five at most
-//. core-api says which names are not agents (404) or
-// are the chat's own agent (409); those are skipped. A failure here never stops
-// the message reaching the chat.
+// @name in a chat message calls that colleague: the node does it where it
+// records the person's message (core-api record-webchat), and tells the chat's
+// agent whom the message called (2026-11-27: the Studio called them here too,
+// and the agent, told only the text, called them again). The Studio reads @
+// only to route a message that STARTS with @colleague, below. The rules are the
+// planner's (tracking/src/planner/mentions.py): `@` not glued to a word,
+// outside fenced code, quoted lines and inline code.
 const MENTION_RE = /(?<![\w@./-])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g;
 function mentionCandidates(text) {
   const names = [];
@@ -410,28 +408,6 @@ function mentionCandidates(text) {
   return names;
 }
 const MENTION_MAX = 5;
-async function writeMention(user, deskId, message) {
-  const told = [];
-  for (const name of mentionCandidates(message)) {
-    if (told.length >= MENTION_MAX) break;
-    try {
-      const r = await fetch(`${CORE_API_URL}/api/desks/${encodeURIComponent(deskId)}/mentions`, {
-        method: 'POST',
-        headers: relayHeaders(user, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ agent: name, content: message, typed: '@' + name }),
-      });
-      if (r.ok) {
-        const agent = (await r.json()).agent || name;
-        if (!told.includes(agent)) told.push(agent);
-        continue;
-      }
-      if (r.status !== 404 && r.status !== 409) console.warn(`mention @${name} in desk ${deskId}: core-api ${r.status}`);
-    } catch (e) {
-      console.warn(`mention @${name} in desk ${deskId}: ${e}`);
-    }
-  }
-  return told;
-}
 
 // A reply to one colleague's message in this chat: to that agent ONLY. The
 // chat's own agent gets nothing (core-api answers 409 if it is named), and the
@@ -496,6 +472,11 @@ function _chatTurnPut(key, row) {
   _chatTurnCache.set(key, { ...row, at: Date.now() });
 }
 
+// How long a chat send waits for the agent before it answers "accepted": a
+// quick answer still comes back in the same request, anything longer arrives
+// on the chat's live events. A send is not a turn (task 590).
+const CHAT_ACCEPT_S = 1;
+
 app.post('/api/desks/:id/chat', async (req, res) => {
   const user = remoteUser(req, res);
   if (!user) return;
@@ -527,8 +508,6 @@ app.post('/api/desks/:id/chat', async (req, res) => {
       return res.status(201).json({ agent: told[0], agents: told });
     }
   }
-  const mentioned = await writeMention(user, req.params.id, message);
-  if (mentioned.length) res.set('X-SN-Mentioned', mentioned.join(','));
   try {
     const upstream = await fetch(`${BRIN_URL}/api/message`, {
       method: 'POST',
@@ -536,8 +515,13 @@ app.post('/api/desks/:id/chat', async (req, res) => {
       // channel: a person is waiting in this chat, so its session takes a
       // person slot. Without it brin filed every Studio chat as background
       // work, and five open chats used up the background pool (2026-10-29).
+      // wait_seconds: accepted, not finished. The agent's turn runs as long as
+      // it needs; its answer is stored and the page reads it on the chat's live
+      // events, so no sync window stands between the person and the answer
+      // (task 590).
       body: JSON.stringify({ message, agent, client_turn_id: clientTurnId, channel: 'web-chat',
-        stream: false, context: { user_id: `desk:${req.params.id}`, studio_user: user } }),
+        stream: false, wait_seconds: CHAT_ACCEPT_S,
+        context: { user_id: `desk:${req.params.id}`, studio_user: user } }),
     });
     const out = await upstream.text();
     const ct = upstream.headers.get('content-type') || 'application/json';
@@ -609,7 +593,8 @@ app.get('/api/desks/:id/sessions', (req, res) =>
 // Live turn activity for a desk -- proxied to brin which proxies to the gateway.
 // Returns {in_progress, elapsed, action} while a CLI turn is running for this desk.
 // Falls back to {in_progress: false} on any error so the caller can always parse it.
-// Polled every 2s by the chat UI to update the status label.
+// Read once at a turn's end, for its steer statuses: the turn itself arrives
+// pushed over /api/live.
 app.get('/api/desks/:id/activity', async (req, res) => {
   const user = remoteUser(req, res);
   if (!user) return;
@@ -628,30 +613,6 @@ app.get('/api/desks/:id/activity', async (req, res) => {
     res.status(r.status).json((await isNodeAdmin(user)) ? data : withoutCommands(data));
   } catch (e) {
     res.json({ in_progress: false });
-  }
-});
-
-// The same activity pushed as it changes: the chat keeps this open while
-// it is on screen and shows what the agent does and the text so far, with no
-// polling. Only the chat's owner may watch it, as for /activity.
-app.get('/api/desks/:id/live', async (req, res) => {
-  const user = remoteUser(req, res);
-  if (!user) return;
-  const ac = new AbortController();
-  req.on('close', () => ac.abort());
-  try {
-    const mine = await fetch(`${CORE_API_URL}/api/desks`, { headers: relayHeaders(user) });
-    if (!mine.ok) return res.status(mine.status).end();
-    if (!(((await mine.json()).desks) || []).some((d) => d.id === req.params.id)) return res.status(404).end();
-    const upstream = await fetch(`${BRIN_URL}/api/desks/${encodeURIComponent(req.params.id)}/live`,
-      { headers: { 'X-API-Key': BRIN_API_KEY, Accept: 'text/event-stream' }, signal: ac.signal });
-    if (!upstream.ok) return res.status(upstream.status).end();
-    res.status(200).set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
-    res.flushHeaders();
-    for await (const chunk of upstream.body) res.write(chunk);
-    res.end();
-  } catch (e) {
-    if (!res.headersSent) res.status(502).end(); else res.end();
   }
 });
 
@@ -1659,9 +1620,12 @@ const server = app.listen(Number(PORT), HOST, () => {
 // data} for the chat the page watches ({watch: <desk id> | null} from the page).
 // Who it is comes from the upgrade request, which Traefik's forward auth checks
 // like any other; the streams behind it are read with that person's rights.
-async function* sseData(body) {
+// onChunk hears every chunk, comment lines included: core's ": ping" every 25 s
+// is the sign that the bus is alive even when no event is about this person.
+async function* sseData(body, onChunk) {
   let buf = '';
   for await (const chunk of body) {
+    if (onChunk) onChunk();
     buf += Buffer.from(chunk).toString('utf8');
     let i;
     while ((i = buf.indexOf('\n\n')) >= 0) {
@@ -1671,6 +1635,7 @@ async function* sseData(body) {
     }
   }
 }
+const BUS_SILENT_MS = 60000;
 const live = new WebSocketServer({ noServer: true });
 server.on('upgrade', (req, socket, head) => {
   if (!req.url.startsWith('/api/live') || !req.headers['remote-user']) { socket.destroy(); return; }
@@ -1679,14 +1644,18 @@ server.on('upgrade', (req, socket, head) => {
 function openLive(ws, user) {
   const send = (o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
   const bus = new AbortController();
+  let busHeardAt = Date.now();
   let watch = null;   // { desk, ac } for the chat whose turn the page follows
   (async () => {
     try {
       const up = await fetch(`${CORE_API_URL}/api/events/stream`,
         { headers: relayHeaders(user, { Accept: 'text/event-stream' }), signal: bus.signal });
       if (!up.ok) { ws.close(4001, 'bus refused'); return; }
+      busHeardAt = Date.now();
       send({ kind: 'open' });
-      for await (const d of sseData(up.body)) { try { send({ kind: 'event', ...JSON.parse(d) }); } catch {} }
+      for await (const d of sseData(up.body, () => { busHeardAt = Date.now(); })) {
+        try { send({ kind: 'event', ...JSON.parse(d) }); } catch {}
+      }
     } catch {}
     ws.close(1011, 'bus ended');   // the page opens it again and reads everything once
   })();
@@ -1711,6 +1680,14 @@ function openLive(ws, user) {
   // a quiet socket is kept open through proxies
   // The tick is a message the PAGE can see (a protocol ping is answered by the browser itself, so a page whose
   // socket died quietly never learns it): no tick for 70 s and the page opens a new socket.
-  const ping = setInterval(() => { if (ws.readyState === 1) { ws.ping(); send({ kind: 'tick' }); } }, 25000);
+  // The tick is this server's, so it went on over a bus that had gone silent
+  // behind it, and the page took a socket that carried no events for healthy
+  // (planner task 587). A bus not heard from for BUS_SILENT_MS (core pings every
+  // 25 s) is ended: the socket closes and the page opens a new one and reads
+  // everything once.
+  const ping = setInterval(() => {
+    if (Date.now() - busHeardAt > BUS_SILENT_MS) bus.abort();
+    if (ws.readyState === 1) { ws.ping(); send({ kind: 'tick' }); }
+  }, 25000);
   ws.on('close', () => { clearInterval(ping); bus.abort(); if (watch) watch.ac.abort(); });
 }

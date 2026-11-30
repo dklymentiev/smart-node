@@ -22,6 +22,7 @@ from core.specialist_loader import SpecialistLoader
 from core.tools import ToolsConfig
 from core.catalog_tools import CatalogTools, normalise_tool_calls
 from core.attachment_delivery import content_for_agent
+from core.chat_record import desk_of
 from core.service_proof import service_headers as _service_headers
 from services.ledger_service import build_ledger_sections
 from models.actions import DirectAgent, ReinWorkflow
@@ -93,7 +94,7 @@ def turn_withholds(conversation, asked):
     inbox is the agent's, and with it another chat's reminder, another person's
     among them, came along with a person's message (2026-10-31). What waits there
     gets a wake of its own."""
-    if str(conversation).startswith("desk:"):
+    if desk_of(conversation):
         return ["mcp__messaging__inbox_read", "mcp__messaging__inbox_dismiss"]
     return asked
 
@@ -122,6 +123,20 @@ def _send_origin(tool: str, channel, conversation_id):
     if tool not in _SEND_TOOLS or not conversation_id or channel in _BACKGROUND_CHANNELS:
         return None
     return {"channel": channel or "internal", "conversation": conversation_id}
+
+
+# How agents call each other in a chat (owner's decision, 2026-11-26): with
+# @name in what they write there, as people in a group chat do. The node calls
+# that colleague into the chat and its answer comes back there, so the person
+# sees the question and the answer. A question mailed with send_message is shown
+# too, but @name is the way the chat is told about. No agent is named: a node
+# names its own (code review, 2026-11-27).
+CHAT_AT_RULE = (
+    "[In this chat, ask a colleague by writing @ and their name in your answer: "
+    "the node calls them here, and everyone in the chat sees the question and the "
+    "answer. send_message to a colleague from here does the same. Write @name only "
+    "when you call someone.]\n\n")
+
 
 class GatewayWorkingError(Exception):
     """Gateway returned 202: the turn is still running as a background task.
@@ -224,6 +239,9 @@ class TurnArtifacts:
     actions: list = field(default_factory=list)
     memory: Optional[SmartSearchResult] = None
     final_answer: Optional[str] = None
+    # The turn ended in brin, not in the gateway (the catalog tool loop): the
+    # gateway, which writes the end of a turn it runs, never saw this one.
+    ended_in_brin: bool = False
 
 
 class Executor:
@@ -252,6 +270,8 @@ class Executor:
         tools: list = None,
         answer_ids: list = None,
         wake_desk: str = None,
+        bus_message_id: int = None,
+        chat_tail: str = None,
     ) -> AsyncIterator[str]:
         """Send message to a single specialist via AI Gateway.
 
@@ -264,6 +284,7 @@ class Executor:
         artifacts.actions = []
         artifacts.memory = None
         artifacts.final_answer = None
+        artifacts.ended_in_brin = False
         specialist = self.loader.get(action.specialist_id)
         system_prompt = specialist.content if specialist else ""
 
@@ -280,14 +301,20 @@ class Executor:
         # backend. Opaque (claude-cli) agents and mcp-only grants fall through
         # to the normal gateway turn below. The loop yields one final chunk
         # (works for streaming and non-streaming callers; token streaming TODO).
+        # What the turn is given in a chat besides the person's words (task
+        # 590): what arrived since the agent last saw it, and how to call a
+        # colleague there. Every way of running the turn gets it.
+        chat_prefix = (CHAT_AT_RULE if desk_of(conversation_id) else "") + (chat_tail or "")
+
         if _default_agent:
             tool_answer = await self._maybe_run_tool_loop(
-                _default_agent, action.message, workspace=workspace,
+                _default_agent, action.message, chat_prefix=chat_prefix, workspace=workspace,
                 conversation_id=conversation_id, channel=channel,
                 person_identity=person_identity,
                 artifacts=artifacts,
             )
             if tool_answer is not None:
+                artifacts.ended_in_brin = True
                 yield tool_answer
                 return
 
@@ -306,13 +333,15 @@ class Executor:
             if memory_ctx and memory_ctx.context:
                 message_to_send = memory_ctx.context + action.message
 
+        message_to_send = chat_prefix + message_to_send
+
         # Caller identity (authenticated channels): name who the agent is
         # speaking with this turn, resolved from the registry via core-api.
         # A Studio desk IS the thread: the Studio passes user_id 'desk:<uuid>'
         # as conversation_id, and that is exactly the thread_id web-chat rows
         # are written with. Naming it keeps another desk with the same person
         # out of this turn, in BOTH blocks that quote the person back.
-        _thread = conversation_id if str(conversation_id or "").startswith("desk:") else None
+        _thread = conversation_id if desk_of(conversation_id) else None
         _thread_channel = "web-chat" if _thread else None
 
         if principal:
@@ -371,13 +400,15 @@ class Executor:
                 result = await self._chat_response(session_id, message_to_send,
                                                    raw_content=_raw, artifacts=artifacts,
                                                    client_turn_id=client_turn_id,
-                                                   wait_seconds=wait_seconds)
+                                                   wait_seconds=wait_seconds,
+                                                   bus_message_id=bus_message_id)
             except SessionResetError:
                 session_id = await _resolve_clean_session()
                 result = await self._chat_response(session_id, message_to_send,
                                                    raw_content=_raw, artifacts=artifacts,
                                                    client_turn_id=client_turn_id,
-                                                   wait_seconds=wait_seconds)
+                                                   wait_seconds=wait_seconds,
+                                                   bus_message_id=bus_message_id)
             # COMMAND: extraction + execution (when allowed)
             if action.allow_commands:
                 result = await self._process_commands(result)
@@ -508,7 +539,8 @@ class Executor:
                               raw_content: str = None,
                               artifacts: Optional[TurnArtifacts] = None,
                               client_turn_id: str = None,
-                              wait_seconds: float = None) -> str:
+                              wait_seconds: float = None,
+                              bus_message_id: int = None) -> str:
         """Non-streaming: POST /messages (session-first v3), return full content.
 
         message is the enriched form (with caller identity, cross-channel
@@ -530,6 +562,10 @@ class Executor:
             body["raw_content"] = raw_content
         if client_turn_id:
             body["client_turn_id"] = client_turn_id
+        if bus_message_id is not None:
+            # The person's message on the bus: the gateway writes the answer to
+            # it when the turn ends, however long it runs (task 590).
+            body["bus_message_id"] = bus_message_id
         timeout = gateway_call_timeout()
         if wait_seconds is not None:
             body["wait_seconds"] = wait_seconds
@@ -1022,7 +1058,7 @@ class Executor:
     # --- Phase 2: catalog-driven tool loop (transparent agents) ---
 
     async def _maybe_run_tool_loop(
-        self, agent_slug: str, message: str, workspace: str = None,
+        self, agent_slug: str, message: str, chat_prefix: str = "", workspace: str = None,
         conversation_id: str = None, channel: str = None,
         person_identity: str = None,
         artifacts: Optional[TurnArtifacts] = None,
@@ -1074,6 +1110,9 @@ class Executor:
                                                  artifacts=artifacts)
             if mem and mem.context:
                 user_text = mem.context + message
+        # the chat's tail and @ rule go to the model, as on the gateway path,
+        # and never into what memory is searched with (code review, 2026-11-27)
+        user_text = chat_prefix + user_text
 
         # durable ledger sections ([internal mail] / [tool calls]). In
         # this orchestrated path brin owns the loop, so the snapshot is fresh per

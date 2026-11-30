@@ -146,3 +146,13 @@ def test_a_reply_inside_such_work_is_not_owed():
     origin = {"channel": "internal", "conversation": "desk:d1"}
     thanks = {"origin": origin, "reply_to_message_id": 4}
     assert asyncio.run(runner._owed_answers(Client([_row(8, thanks)]), "bo")) == set()
+
+
+def test_the_answer_to_its_own_question_in_a_chat_is_owed_its_going_on():
+    # Milo asked @theo in the owner's chat, Theo answered there, Milo was woken
+    # to go on and wrote "Oat Whiskey. 974 bottles..." as plain text; it was
+    # thrown away as a reply to a reply, and the owner got nothing (2026-11-26).
+    origin = {"channel": "internal", "conversation": "desk:d1"}
+    answer = {"origin": origin, "reply_to_message_id": 4, "relayed_by_system": True,
+              "answers_your_chat_question": True}
+    assert asyncio.run(runner._owed_answers(Client([_row(9, answer)]), "bo")) == {9}

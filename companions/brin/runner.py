@@ -107,9 +107,30 @@ WORK_WAKE = (
     "send_message. {agent} shows it to the person with send_message to {desk}. "
     "\"Got it, passing it on\" is not passing it on. Once the result has reached the person, "
     "stop: do not improve it or start the next step until they decide. A message that "
-    "asks nothing of you needs no answer: do not answer it, end your turn. "
+    "asks nothing of you needs no answer: do not answer it, end your turn, except the "
+    "answer to your own question in the chat, marked below: go on with what the person "
+    "asked you there. Answer in the language of the chat."
+)
+
+
+# The answer to a question the agent itself asked a colleague with @ in a
+# person's chat. The work wake's "a message that asks nothing of you needs no
+# answer" made it end its turn there, and the person's request was left
+# half-done (owner's demo, 2026-11-26).
+GO_ON_WAKE = (
+    "You asked a colleague in the person's chat {desk}, and the answer is below. It is "
+    "already in the chat: the person has seen it. Go on with what the person asked you "
+    "there, using it. Answer with inbox_reply on its id: the node posts your words into "
+    "that chat. Do not repeat the colleague's answer, and do not thank them. "
     "Answer in the language of the chat."
 )
+
+
+# Each message that answers the agent's own @question in the chat says so
+# itself, whatever else the batch holds; GO_ON_WAKE is only the head for a
+# batch of nothing else (code review, 2026-11-27).
+GO_ON_MARK = ("[The answer to your own question in the chat: it is already there and "
+              "the person has seen it. Go on with what the person asked you, using it.]")
 
 
 def _for_a_person(batch):
@@ -120,9 +141,15 @@ def _for_a_person(batch):
 def _wake_text(batch, nw=None):
     if not batch:
         return WAKE
-    head = CHAT_WAKE if _for_a_person(batch) else WORK_WAKE.format(
-        desk="desk:%s" % (nw or {}).get("desk"), agent=(nw or {}).get("chat_agent") or "the chat's agent")
-    return head + "".join("\n\n#%s from %s:\n%s" % (m["id"], m.get("sender") or "", m.get("content") or "")
+    desk = "desk:%s" % (nw or {}).get("desk")
+    head = (CHAT_WAKE if _for_a_person(batch)
+            else GO_ON_WAKE.format(desk=desk)
+            if all(m.get("answers_your_chat_question") for m in batch)
+            else WORK_WAKE.format(desk=desk, agent=(nw or {}).get("chat_agent") or "the chat's agent"))
+    return head + "".join("\n\n#%s from %s:\n%s%s" % (
+        m["id"], m.get("sender") or "",
+        GO_ON_MARK + "\n" if m.get("answers_your_chat_question") else "",
+        m.get("content") or "")
                                for m in batch)
 
 
@@ -546,7 +573,9 @@ async def _owed_answers(client, agent):
     reply, a person's mention in a chat, or work a colleague passed on from a
     person's chat (origin): that person is waiting. A reply is owed nothing, a thanks
     above all, or two agents would never stop. awaiting_reply is one already seen and
-    unanswered, the reason the node woke it again."""
+    unanswered, the reason the node woke it again. The answer to its own @question
+    in a person's chat is owed its going on: the person waits for the rest (task
+    590; Milo's going on, written as plain text, was thrown away, 2026-11-26)."""
     r = await client.get("%s/api/messages/inbox" % CORE, params={"limit": INBOX_LIMIT},
                          headers=_agent_delegation_headers(agent), timeout=15.0)
     rows = r.json().get("conversation") or [] if r.status_code == 200 else []
@@ -554,6 +583,7 @@ async def _owed_answers(client, agent):
             if row.get("direction") == "inbound"
             and row.get("status") in OPEN_STATES + ("awaiting_reply",)
             and ((row.get("metadata") or {}).get("needs_reply") or (row.get("metadata") or {}).get("kind") == "chat"
+                 or (row.get("metadata") or {}).get("answers_your_chat_question") is True
                  or (str(((row.get("metadata") or {}).get("origin") or {}).get("conversation") or "").startswith("desk:")
                      and not row["metadata"].get("reply_to_message_id")))}
 

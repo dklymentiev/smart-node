@@ -34,6 +34,8 @@ def load(path, name):
     for mod, attrs in {
         "db": {}, "secrets_store": {}, "core_api_proof": {}, "cli_prompt": {},
         "turn_limits": {}, "anthropic_relay": {}, "openai_relay": {},
+        # what kind of turn a session runs (planner task 587)
+        "turn_kinds": {"kind_of": lambda *a, **k: None},
         # a reclaim revokes the session's model token (gateway model path)
         "model_tokens": {"revoke_session": lambda *a, **k: None},
         "backends": {"SessionBackend": object,

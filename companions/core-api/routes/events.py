@@ -134,9 +134,16 @@ def _sse(request: Request, q: asyncio.Queue, done) -> StreamingResponse:
             while not await request.is_disconnected():
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=25)
-                    yield f"data: {json.dumps(ev)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
+                    continue
+                # This reader missed events (a full queue, a listener that
+                # reconnected). End the stream: the reader reconnects and reads
+                # everything once, rather than going on as if nothing was lost
+                # (planner task 587).
+                if event_stream.lagged(q):
+                    return
+                yield f"data: {json.dumps(ev)}\n\n"
         finally:
             done()
 

@@ -28,7 +28,7 @@ const ctx = vm.createContext({
   setInterval: (fn, ms) => { timers.push({ at: now + ms, fn, every: ms }); return 1; },
   loadDesks() { calls.resync++; }, loadAgentState() {}, loadDeskWork() {}, loadLastSeen() {}, refreshOpenChat() {},
   loadContextStatuses() {}, onScreen: () => false, dshLoadLive() {}, soon() {}, watchDeskLive() {}, onDeskLive() {},
-  _live: {}, activeId: null, _peerTurn: new Map(), _dshRecent: {}, _dshDesks: new Map(), dshLoadNow() {},
+  _live: {}, _liveDesk: null, activeId: null, _peerTurn: new Map(), _dshRecent: {}, _dshDesks: new Map(), dshLoadNow() {},
 });
 function advance(ms) {
   const end = now + ms;

@@ -455,6 +455,9 @@ a.ccard__btn { text-decoration: none; }
 .sn-msg-err { color: var(--sn-danger, #e06c6c); font-size: 13px; }
 .sn-retry { margin-left: 8px; }
 .sn-used { margin-top: 6px; font: 400 12px/1.4 var(--sn-font); color: var(--sn-ink-faint); }
+/* sent / read by under the person's message (task 590) */
+.sn-read { margin-top: 4px; text-align: right; font: 400 11.5px/1.3 var(--sn-font); color: var(--sn-ink-faint); }
+.sn-read--seen { color: var(--sn-ink-mute); }
 
 /* ---- agent message tables (GFM) ---- */
 .sn-msg--agent table { border-collapse: collapse; margin: 8px 0; font-size: .92em; max-width: 100%; overflow-x: auto; display: block; }
@@ -1618,7 +1621,12 @@ a.ccard__btn { text-decoration: none; }
 .sn-msg--agent { position: relative; }
 /* /next2: Stop sits at the START of the line, inside it, so neither a long tool
    line nor a reply widening as it is written can move it; the console's chevron comes after it. */
-.sn-think > .turn-stop { position: absolute; top: 50%; left: 6px; transform: translateY(-50%); margin: 0; }
+.sn-think > .turn-stop { position: static; order: -1; flex: 0 0 auto; align-self: center; margin: -7px 2px -7px -6px; }
+/* who is working, before what on (task 590) */
+.sn-think__who { flex: 0 0 auto; font-weight: 600; color: var(--sn-ink); white-space: nowrap; }
+.sn-think__who:empty { display: none; }
+/* a reply with a head (avatar, name) does not repeat the name in its line */
+.sn-who + .sn-msg--agent .sn-think__who { display: none; }
 /* the line's own padding for it is at the end of this file, after the rules it overrides */
 /* The room kept under the last question for its answer (app.js, syncTail), and
    the answer fading in where its pending line was. */
@@ -1932,9 +1940,11 @@ a.ccard__btn { text-decoration: none; }
 
 /* /next2: room at the start of the live line for Stop, then the console chevron
    (see .sn-think > .turn-stop above). */
-.sn-msg--agent .sn-think { padding-left: 46px; padding-right: 14px; }
-.sn-msg--agent .sn-think.has-console { padding-left: 64px; }
-.sn-msg--agent .sn-think .sn-console__tgl { left: 40px; }
+/* Stop is an item of the line now (task 590: placed over the line it covered
+   the T of "Thinking" on a narrow screen); the chevron keeps its own room. */
+.sn-msg--agent .sn-think { padding-left: 14px; padding-right: 14px; }
+.sn-msg--agent .sn-think.has-console { padding-left: 36px; }
+.sn-msg--agent .sn-think .sn-console__tgl { left: 11px; }
 
 /* ---- /next2 skin: the owner's rule for a chat (light, 2026): the agent's reply
    is plain text on the page, the person's message a small pill on the right, no
@@ -1967,8 +1977,10 @@ a.ccard__btn { text-decoration: none; }
 /* One column in the middle, as in /next: without bubbles a full-width thread put
    the agent's text at the far left and the person's pills at the far right, a
    screen apart (owner's screenshot, 2026-10-30). */
-#thread { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; }
-.task .composer { width: min(760px, 90%); }   /* the same in Canvas: one place for the field */
+/* The thread and the field are 980 px (owner, 2026-11-27): a long answer or a
+   document used the 760 px column and grew very tall. */
+#thread { width: 100%; max-width: 980px; margin-left: auto; margin-right: auto; }
+.task .composer { width: min(980px, 90%); }   /* the same in Canvas: one place for the field */
 /* A run of the agent's messages is headed by a
    small round avatar and the name; the time of a message shows on hover only,
    beside it, taking no room (the day chip and the jump-to-latest pill already say

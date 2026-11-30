@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from starlette.requests import Request
 
 from db import init_pool, close_pool
+import delivery_guard
 import event_stream
 from events_emit import emit
 from db import cursor
@@ -57,12 +58,15 @@ async def lifespan(app: FastAPI):
     # Reminders fire from here: one process, no extra unit or cron to install.
     reminder_task = asyncio.create_task(reminders.fire_loop())
     system_chat_task = asyncio.create_task(system_chat.watch_loop())
+    # Every person message gets an outcome (docs/chat-contract.md): the guard.
+    guard_task = asyncio.create_task(delivery_guard.guard_loop())
     # The live event stream's one listener (event_stream.py).
     stream_task = asyncio.create_task(event_stream.listen_loop())
     log.info("core-api ready")
     yield
     reminder_task.cancel()
     system_chat_task.cancel()
+    guard_task.cancel()
     stream_task.cancel()
     close_pool()
 

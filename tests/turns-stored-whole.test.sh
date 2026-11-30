@@ -76,7 +76,10 @@ if python3 - "$D/messages.py" <<'PY'
 import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 assert "[:4000]" not in src, "a hard-coded 4000 cut is still in the file"
-assert src.count("_stored_turn(t.text)") == 3, "the voice and web-chat inserts do not all use the helper"
+# both voice paths, the web chat, and the answer to a person's message
+# (record-webchat with `answering`, task 590)
+assert src.count("_stored_turn(t.text)") == 4, "the voice and web-chat inserts do not all use the helper"
+assert src.count("INSERT INTO sn_core.messages") >= 4
 PY
 then ok "the web chat and both voice paths use the one helper, no hand-written cut is left"
 else bad "a turn still goes into the record through a hard-coded cut"; fi

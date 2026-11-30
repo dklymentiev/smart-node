@@ -826,3 +826,33 @@ def test_turn_claim_is_released_on_failure(monkeypatch):
     asyncio.run(main())
     assert sessions_v2_routes._TURN_WAITERS.get("s-fail", 0) == 0
     assert "s-fail" not in sessions_v2_routes._TURN_LOCKS
+
+
+def test_a_retired_message_is_listed_undelivered_until_it_is_sent_again(monkeypatch):
+    """D1 (task 590 review): a message queued behind a handoff found its session
+    retired after brin already had its 202. The gateway dropped it and nobody
+    sent it again. Now its bus id is listed as undelivered next to the desks in
+    progress, which brin's watcher reads, until the same message is sent again."""
+    from backends import cli_claude
+    service = FakeSessionService(status="completed")
+    monkeypatch.setattr(sessions_v2_routes, "session_service", service)
+    monkeypatch.setattr(cli_claude, "desks_in_progress", lambda: [])
+    sessions_v2_routes._UNDELIVERED.clear()
+
+    async def complete(*_args):
+        raise AssertionError("a retired session must never receive the turn")
+
+    monkeypatch.setattr(sessions_v2_routes, "_complete_turn_async", complete)
+    record = {"answering": 77, "desk": str(uuid.uuid4()), "agent": "milo"}
+
+    async def main():
+        future = asyncio.get_running_loop().create_future()
+        with pytest.raises(sessions_v2_routes.SessionRetiredError):
+            await sessions_v2_routes._run_queued_turn_async(
+                "s-lost", None, "hello", 1, future, None, record)
+        future.exception()
+        assert (await sessions_v2_routes.list_desks_in_progress())["undelivered"] == [77]
+        sessions_v2_routes._sent_again(77)
+        assert (await sessions_v2_routes.list_desks_in_progress())["undelivered"] == []
+
+    asyncio.run(main())

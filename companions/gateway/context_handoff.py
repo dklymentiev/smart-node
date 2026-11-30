@@ -16,6 +16,7 @@ import httpx
 import config
 import db
 import budget
+import turn_kinds
 
 
 logger = logging.getLogger(__name__)
@@ -380,7 +381,10 @@ async def maybe_handoff(session_service, session_id: str, sess: Dict[str, Any],
         # asyncio cancellation would release the send lock while leaving the
         # process writing to the same pipe; the next person's turn would then
         # consume the abandoned handoff response.
-        handoff_response = await backend.send(session_id, history, HANDOFF_PROMPT)
+        # Named for the chat: while this runs the page reads "Compacting
+        # context", not "Thinking" (planner task 587).
+        with turn_kinds.kind(session_id, "compacting"):
+            handoff_response = await backend.send(session_id, history, HANDOFF_PROMPT)
         handoff_text = (handoff_response.content or "").strip()
         if len(handoff_text) < 10:
             raise RuntimeError("provider returned an empty handoff")

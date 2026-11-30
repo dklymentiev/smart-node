@@ -108,7 +108,7 @@ async def desk_answer(payload):
     harness = brin.Harness()
     persisted = []
 
-    async def persist(_ctx, _agent, _message, content):
+    async def persist(_ctx, _agent, _message, content, **_kw):
         persisted.append(content)
 
     harness.persist = persist

@@ -716,8 +716,13 @@ function drawStored(m, opts) {
   if (el) stampTime(el, m.created_at);
   if (el && m.message_id != null) el.dataset.messageId = String(m.message_id);
   if (el && m.reminder) el.dataset.reminder = '1';
+  // an agent's deliberate silence, as the node marks it: never drawn
+  if (el && m.silent) el.dataset.silent = '1';
   if (el && m.system) el.dataset.author = 'system';
+  // who wrote it, as the node recorded it (task 590): a colleague's answer is theirs
+  if (el && !isUser && m.author && m.author !== 'person' && !m.system) el.dataset.authorFrom = String(m.author);
   if (el && m.tools) usedLine(el, m.tools);
+  if (el && isUser && Array.isArray(m.read_by)) readLine(el, m.read_by);
   return el;
 }
 
@@ -790,8 +795,8 @@ async function loadHistory(id) {
     else if (sc && (_opening || sc.clientHeight === 0)) pinBottom(sc);
     else if (sc) sc.scrollTop = atBottom ? sc.scrollHeight : keepTop;
     _histLen[id] = (messages || []).length;
-    const _last = (messages || []).filter((m) => m.role === 'assistant').pop();
-    if (_last) { _deskMeta[id] = { lastMsg: String(snHumanFailure(_last.content) || _last.content || '').replace(/[*_`#>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 80).trim(), lastAt: String(_last.created_at || '') }; renderTabs(); }
+    const _last = (messages || []).filter((m) => m.role === 'assistant' && !m.silent).pop();
+    if (_last) { _deskMeta[id] = deskLast(_last.content, _last.created_at, _last.author); renderTabs(); }
     const _dk = desks.find((d) => d.id === id);
     if (_dk && ['New chat', 'Untitled desk'].includes(_dk.title) && (messages || []).length > 0) {
       const _fu = (messages || []).find((m) => m.role === 'user');
@@ -1552,6 +1557,24 @@ const hasTurns = (id) => deskTurns(id).length > 0;
 const anyTurns = () => Object.values(_turns).some((l) => l.length > 0);
 const _sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// The words of a working reply's line. A label is a state, or "state: what it
+// is on" (liveLabelOf), split once (code review, 2026-11-27: each prefix was
+// cut off by its counted length).
+const LIVE_STATE_WORDS = { working: 'Thinking', writing: 'Writing the answer',
+  queued: 'Queued, answered after the current turn', stopping: 'Stopping',
+  reconnecting: 'Reconnecting', compacting: 'Compacting context',
+  'node-unavailable': 'The node is not answering' };
+function liveLabelWords(l) {
+  const i = l.indexOf(': ');
+  if (i < 0) return LIVE_STATE_WORDS[l] || l;
+  const state = l.slice(0, i), on = l.slice(i + 2);
+  return state === 'thinking' ? 'Thinking: ' + on
+    : state === 'thinking-after' ? 'Thinking over: ' + doingWords(on)
+    : state === 'no-liveness' ? 'No sign of life since ' + on
+    : state === 'working' ? doingWords(on) : l;
+}
+
+
 // The pending reply of a turn: one line of text with light passing over it, the way
 // AI chat apps show a turn in flight. Built ONCE per element and
 // only its text changes; rebuilding it would restart the shimmer every tick. Seconds
@@ -1561,7 +1584,9 @@ function thinkingIndicator(el, t0) {
   let start = t0 || Date.now();
   let label = 'working';
   let iv = null;
-  el.innerHTML = '<span class="sn-think"><span class="sn-think__label sn-shimmer"></span><span class="sn-think__time"></span></span>';
+  // who is working, then what on (task 590: the line did not say which agent)
+  el.innerHTML = '<span class="sn-think"><span class="sn-think__who"></span><span class="sn-think__label sn-shimmer"></span><span class="sn-think__time"></span></span>';
+  const who = el.querySelector('.sn-think__who');
   const lab = el.querySelector('.sn-think__label');
   const tim = el.querySelector('.sn-think__time');
   // The light over the label runs on the Web Animations API: base.css stops every
@@ -1569,16 +1594,9 @@ function thinkingIndicator(el, t0) {
   // agent is alive, not decoration. The kit's .sn-shimmer is
   // the gradient; the line is built once, so the light never starts over.
   if (lab.animate) lab.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 1800, iterations: Infinity });
-  const words = (l) => (l === 'working' ? 'Thinking'
-    : l === 'queued' ? 'Queued, answered after the current turn'
-    : l === 'stopping' ? 'Stopping'
-    : l === 'reconnecting' ? 'Reconnecting'
-    : l === 'node-unavailable' ? 'The node is not answering'
-    : /^no-liveness: /.test(l) ? 'No sign of life since ' + l.slice(13)
-    : /^working: /.test(l) ? doingWords(l.slice(9)) : l);
   const paint = () => {
     const s = Math.floor((Date.now() - start) / 1000);
-    const w = words(label);
+    const w = liveLabelWords(label);
     if (lab.textContent !== w) lab.textContent = w;
     if (lab.classList) lab.classList.toggle('is-offline', label === 'node-unavailable' || /^no-liveness: /.test(label));
     // A real separator in the text, not only the flex gap: without it the label and
@@ -1591,9 +1609,32 @@ function thinkingIndicator(el, t0) {
   iv = setInterval(paint, 1000);
   return {
     setLabel(l) { label = l; paint(); },
+    setWho(name) { const t = name ? name + ':' : ''; if (who && who.textContent !== t) who.textContent = t; },
     restart(t) { start = t || Date.now(); paint(); },
     stop() { if (iv) { clearInterval(iv); iv = null; } },
   };
+}
+
+// An agent as the chat names it: its title, else its slug (code review,
+// 2026-11-27: the same expression stood in six places).
+function agentName(slug) {
+  const a = slug && agentBySlug(slug);
+  return (a && a.title) || slug || '';
+}
+
+// A chat's last message for its row in the list: one short line, and who wrote
+// it as the node recorded it (code review, 2026-11-27: three copies built the
+// line, and the list read a colleague's name out of an old relay line).
+function deskLast(text, at, by) {
+  return { lastMsg: String(snHumanFailure(text) || text || '').replace(/[*_`#>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 80).trim(),
+    lastAt: String(at || ''), lastBy: by || null };
+}
+// The row's line: a colleague's answer under its name ("Nora: ..."), as in the
+// thread; the chat's own agent and the person need none.
+function deskLastLine(d, m) {
+  const last = (m && m.lastMsg) || '';
+  const by = m && m.lastBy;
+  return last && by && by !== deskAgent(d) && agentBySlug(by) ? agentName(by) + ': ' + last : last;
 }
 
 // Draw (or redraw, after a tab switch rebuilt the thread) the pending reply of a turn.
@@ -1606,9 +1647,46 @@ function turnBubble(turn, arrive) {
     return;
   }
   turn.think = turn.el ? thinkingIndicator(turn.el, turn.t0) : null;
+  if (turn.think) {
+    const slug = deskAgent(desks.find((x) => x.id === turn.deskId));
+    turn.think.setWho(agentName(slug));
+    // signed like a colleague's pending reply: chat-authors draws its head,
+    // avatar and name, from the author (task 590)
+    if (slug) turn.el.dataset.author = slug;
+  }
   paintTurn(turn);
   renderLiveText(turn);
   renderSteps(turn);
+}
+// What a running turn's line says, the chat agent's and a colleague's alike
+// (task 590): the tool it is calling; between tool calls, what the model is on.
+function liveLabelOf(x) {
+  if (x.action) return 'working: ' + x.action;
+  if (x.phase === 'writing') return 'writing';
+  if (x.phase === 'thinking' && x.thought) return 'thinking: ' + x.thought;
+  if (x.phase === 'thinking' && x.after) return 'thinking-after: ' + x.after;
+  return 'working';
+}
+// The line of a working reply, its own state first: an agent compacting its
+// context says so, the chat agent and a colleague alike.
+function liveLabelFor(x) {
+  return x.kind === 'compacting' ? 'compacting' : liveLabelOf(x);
+}
+// What a live push says about a working reply, as the reply keeps it.
+function liveOf(j) {
+  return { kind: j.kind || 'turn', phase: j.phase || null, thought: j.thought || '',
+    after: j.after || '', action: j.action ? j.action + (j.detail ? ': ' + j.detail : '') : null };
+}
+// One push of a working reply's live state onto what draws it: the chat agent's
+// turn and a colleague's bubble alike (code review, 2026-11-27: two copies had
+// drifted). Draws the text and the steps; true when the line must be repainted.
+function applyLivePush(t, j) {
+  if (typeof j.text === 'string' && j.text !== t.liveText) { t.liveText = j.text; renderLiveText(t); }
+  if (Array.isArray(j.steps)) { t.steps = j.steps.slice(-STEPS_KEPT); renderSteps(t); }
+  const now = liveOf(j);
+  const changed = Object.keys(now).some((k) => now[k] !== (t[k] == null ? liveOf({})[k] : t[k]));
+  Object.assign(t, now);
+  return changed;
 }
 function paintTurn(turn) {
   if (!turn.think) return;
@@ -1621,7 +1699,7 @@ function paintTurn(turn) {
       ? 'no-liveness: ' + new Date(turn.nodeUnavailableSince).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       : 'node-unavailable');
   }
-  else turn.think.setLabel(turn.action ? 'working: ' + turn.action : 'working');
+  else turn.think.setLabel(liveLabelFor(turn));
   paintTurnStop(turn);
 }
 
@@ -1639,20 +1717,8 @@ function paintTurnStop(turn) {
   if (!live) { if (b) b.remove(); turn.stopBtn = null; return; }
   if (b && b.dataset.action !== (queued ? 'cancel' : 'stop')) { b.remove(); b = null; }
   if (!b) {
-    b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'turn-stop' + (queued ? ' turn-stop--queued' : '');
-    b.dataset.action = queued ? 'cancel' : 'stop';
-    // The square says stop on its own; the word is the tooltip and the name a
-    // screen reader reads.
-    b.title = queued ? 'Cancel queued message' : 'Stop';
-    b.setAttribute('aria-label', b.title);
-    b.innerHTML = queued ? '&times;' : '<span class="turn-stop__sq"></span>';
-    b.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (queued) cancelQueuedTurn(turn.deskId, turn);
-      else stopTurn(turn.deskId);
-    });
+    b = stopButton(queued ? 'Cancel queued message' : 'Stop',
+      () => (queued ? cancelQueuedTurn(turn.deskId, turn) : stopTurn(turn.deskId)), queued);
   }
   // In the head of the agent's run, right of its name and time: a fixed place that neither a reply widening as it is written
   // nor a long tool line can move. Without a head (a phone, the page drawn
@@ -1669,6 +1735,21 @@ function paintTurnStop(turn) {
     : queued ? 'Cancel queued message' : 'Stop this answer';
 }
 
+// The Stop of a working reply, the chat agent's and a colleague's alike: the
+// square says stop on its own; the word is the tooltip and the name a screen
+// reader reads. A queued message's is a cross that cancels it.
+function stopButton(title, onStop, queued) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'turn-stop' + (queued ? ' turn-stop--queued' : '');
+  b.dataset.action = queued ? 'cancel' : 'stop';
+  b.title = title;
+  b.setAttribute('aria-label', title);
+  b.innerHTML = queued ? '&times;' : '<span class="turn-stop__sq"></span>';
+  b.addEventListener('click', (e) => { e.stopPropagation(); onStop(b); });
+  return b;
+}
+
 // The head (.sn-who: avatar, name, time) of the run a message belongs to.
 function runHeadOf(el) {
   for (let x = el && el.previousElementSibling; x; x = x.previousElementSibling) {
@@ -1683,15 +1764,29 @@ function paintChatControls() {
   deskTurns(activeId).forEach(paintTurnStop);
 }
 
+// A chat send asks only for the turn to be accepted (task 590): the answer, or
+// "accepted, working", comes back within a second or two, and the answer itself
+// arrives on the chat's events. A request still open long after that is a dead
+// line (a phone that slept, a half-open connection), and waiting on it held the
+// turn on "Thinking" for as long as the page lived. Let go then; the turn goes on
+// in runTurn's wait for the stored answer, which never resends (task 587).
+const CHAT_REQUEST_MS = 30000;
 async function postChat(deskId, text, ag, turn) {
-  const r = await fetch(`/api/desks/${encodeURIComponent(deskId)}/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ message: text, agent: ag || undefined,
-      client_turn_id: turn.clientTurnId }),
-  });
-  const data = await r.json().catch(() => ({}));
-  return { r, data };
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), CHAT_REQUEST_MS);
+  try {
+    const r = await fetch(`/api/desks/${encodeURIComponent(deskId)}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ message: text, agent: ag || undefined,
+        client_turn_id: turn.clientTurnId }),
+      signal: ac.signal,
+    });
+    const data = await r.json().catch(() => ({}));
+    return { r, data };
+  } finally {
+    clearTimeout(t);
+  }
 }
 
 // A chat call can fail two ways: an HTTP error from Studio/brin, OR a 200 whose
@@ -1747,22 +1842,8 @@ async function fetchHistory(deskId) {
 // just before it was sent (turn.base); server timestamps are not compared with
 // the browser clock, which need not agree with it.
 function replyFor(msgs, turn) {
-  const waiting = [];
-  const answer = new Map();
-  msgs.forEach((m, i) => {
-    if (m.role === 'user') waiting.push(i);
-    else if (m.role === 'assistant' && waiting.length) answer.set(waiting.shift(), m);
-  });
-  let mine = -1;
-  if (turn.base != null) {
-    mine = msgs.findIndex((m, i) => i >= turn.base && m.role === 'user' && m.content === turn.text);
-  } else {
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i].role === 'user' && msgs[i].content === turn.text) { mine = i; break; }
-    }
-  }
-  if (mine < 0) return null;
-  return answer.get(mine) || null;
+  // one pairing rule, tested on its own (chat-shell-model.js)
+  return window.SnChatShell.replyFor(msgs, turn);
 }
 
 // A turn whose request came back without its answer (the gateway's sync window
@@ -1794,6 +1875,9 @@ async function awaitReply(deskId, turn) {
   for (;;) {
     // the safety bound only matters if an event is lost
     await nextChatWord(deskId, 30000);
+    // the node's state now, not the copy the last event left: a turn that ended
+    // without an event kept this loop waiting for good (planner task 587)
+    await loadDeskWork();
     const msgs = await fetchHistory(deskId);
     const a = msgs && replyFor(msgs, turn);
     if (a) return a;
@@ -1829,7 +1913,11 @@ async function runTurn(deskId, turn, text, ag) {
   if (r && r.ok && data && data.failed) return { kind: 'error', message: data.content || 'The agent could not answer.' };
   if (r && r.ok && data && !data.working && !chatErrored(r, data)) {
     if (String(data.content || '').trim()) {
-      return { kind: 'ok', content: data.content, specialist: data.specialist };
+      // the stored row says what it is (an agent's silence is the node's mark):
+      // a quick NO_REPLY was drawn as text until the chat was read again (D7)
+      const _m0 = await fetchHistory(deskId);
+      const _s0 = _m0 && replyFor(_m0, turn);
+      return { kind: 'ok', content: data.content, specialist: data.specialist, silent: !!(_s0 && _s0.silent) };
     }
     // The sync response said ok but carried no text. On a long turn the body
     // can be dropped while the stored answer has already landed in history.
@@ -1838,7 +1926,7 @@ async function runTurn(deskId, turn, text, ag) {
     const _msgs = await fetchHistory(deskId);
     const _a = _msgs && replyFor(_msgs, turn);
     if (_a && String(_a.content || '').trim()) {
-      return { kind: 'ok', content: _a.content, specialist: _a.specialist || data.specialist };
+      return { kind: 'ok', content: _a.content, specialist: _a.specialist || data.specialist, silent: !!_a.silent };
     }
   }
   // No answer in hand. Never resend blindly: the turn may be running or done on
@@ -1851,7 +1939,8 @@ async function runTurn(deskId, turn, text, ag) {
   if (turn.think && !(data && data.working) && !_alive) turn.think.setLabel('reconnecting');
   const got = await awaitReply(deskId, turn);
   if (got && got.lost) return { kind: 'lost' };
-  if (got) return got.stopped ? { kind: 'stopped', content: got.content || '', by: null } : { kind: 'ok', content: got.content || '' };
+  if (got) return got.stopped ? { kind: 'stopped', content: got.content || '', by: null }
+    : { kind: 'ok', content: got.content || '', silent: !!got.silent };
   if (data && data.working) {
     return { kind: 'late', message: data.content || 'The agent is still working. The response will appear in this chat.' };
   }
@@ -1883,6 +1972,19 @@ function toolDone(name) {
   }
   const w = tool.replace(/_/g, ' ').trim();
   return w ? w.charAt(0).toUpperCase() + w.slice(1) : 'A tool';
+}
+// Sent and read under the person's message, as in a messenger (task 590). The
+// node says which agents were given it (history read_by); the page only words it.
+function readLine(el, readBy) {
+  const d = document.createElement('div');
+  if (!readBy.length) {
+    d.className = 'sn-read';
+    d.textContent = 'Sent';
+  } else {
+    d.className = 'sn-read sn-read--seen';
+    d.textContent = 'Read by ' + readBy.map(agentName).join(', ');
+  }
+  el.appendChild(d);
 }
 // What the agent really did this turn, under its answer, in the registry's words
 // (toolDoing): "Set a reminder". A claim with no such line is visible as one.
@@ -1918,6 +2020,13 @@ function failedReply(el, text) {
 function renderOutcome(el, outcome, ag) {
   const fmt = (raw, spec) => (window.snFormatter ? snFormatter.format(raw, { specialist: spec || ag }) : esc(raw));
   if (!outcome) return failedReply(el, 'Could not reach the agent.');
+  if (outcome.kind === 'ok' && outcome.silent) {
+    // the agent's silence, as the node marks it (NO_REPLY, or a turn that
+    // answered through its tools): not drawn, and not "did not reply" (D2)
+    el._raw = outcome.content || '';
+    el.dataset.silent = '1';
+    return;
+  }
   if (outcome.kind === 'ok') {
     const _hf = snHumanFailure(outcome.content);
     const html = _hf ? `<span class="sn-reconnect">${esc(_hf)}</span>`
@@ -1926,6 +2035,7 @@ function renderOutcome(el, outcome, ag) {
     if (!html.trim()) return failedReply(el, 'The agent did not reply.');
     el.innerHTML = html;
     el._raw = outcome.content;
+    if (outcome.silent) el.dataset.silent = '1';
     el.dataset.at = new Date().toISOString();
     stampTime(el);
     // The answer fades in over the line it replaces instead of snapping in.
@@ -2158,7 +2268,9 @@ function paintQueuedHistoryControls(deskId) {
   const local = new Set(deskTurns(deskId).map((t) => t.clientTurnId));
   const pending = new Map(((_deskWork[deskId] || {}).queued_turns || [])
     .filter((item) => !local.has(item.client_turn_id))
-    .map((item) => [String(item.message_id), item.client_turn_id]));
+    // the chat's rows carry bus ids since task 590; a gateway without them
+    // still names the transcript row
+    .map((item) => [String(item.bus_message_id ?? item.message_id), item.client_turn_id]));
   thread.querySelectorAll('.sn-msg--user[data-message-id]').forEach((row) => {
     const clientTurnId = pending.get(row.dataset.messageId);
     let button = row.querySelector('.queue-cancel');
@@ -2265,6 +2377,7 @@ async function loadDeskWork() {
       const running = deskTurns(id).find((t) => t.state === 'running');
       const act = w.action ? (w.action + (w.detail ? ': ' + w.detail : '')) : null;
       if (running && act !== running.action) { running.action = act; paintTurn(running); }
+      if (running && (w.kind || 'turn') !== (running.kind || 'turn')) { running.kind = w.kind || 'turn'; paintTurn(running); }
     }
     paintQueuedHistoryControls(activeId);
     paintDeskWork();
@@ -2463,10 +2576,10 @@ function updateSteerNotes(turn, steers) {
 }
 // The open chat's turn arrives pushed: the node sends its whole live
 // state (text so far, the current tool, the steps of the turn, steer statuses) on
-// every change, through /api/desks/:id/live. This replaced a 400 ms poll, which a
-// hidden or occluded tab stopped, so the reply sat on "Thinking" until it landed.
-// One stream, for the chat on screen; opening another chat moves it.
-let _live = { id: null, es: null };
+// every change, over the page's one WebSocket (liveSocket). This replaced a 400 ms
+// poll, which a hidden or occluded tab stopped, so the reply sat on "Thinking"
+// until it landed. The chat on screen is followed; opening another moves it.
+let _liveDesk = null;
 // Open only while something works in the chat on screen: the person's own turn,
 // or an agent the node reports at work there. On plain http a browser keeps six
 // connections to one host, and an idle tab holding this one besides the page's
@@ -2474,14 +2587,16 @@ let _live = { id: null, es: null };
 // agent starts (agent.turn_started) and the turn's end closes it again.
 function syncDeskLive() {
   const id = activeId;
-  const busy = id && (hasTurns(id) || (_deskWork[id] && _deskWork[id].in_progress));
+  // a colleague answering in it counts too (task 590): its line is pushed here
+  const busy = id && (hasTurns(id) || (_deskWork[id] && _deskWork[id].in_progress)
+    || (window.snColleaguesWorking && window.snColleaguesWorking(id)));
   watchDeskLive(busy ? id : null);
 }
 // The chat's turn rides the page's one WebSocket (liveSocket below): the page
 // says which chat it follows, and the socket carries that chat's turn as it moves.
 function watchDeskLive(id) {
-  if (_live.id === id) return;
-  _live = { id, es: null };
+  if (_liveDesk === id) return;
+  _liveDesk = id;
   liveSend({ watch: id || null });
 }
 const _peerTurn = new Set();   // chats whose turn another tab started, read once
@@ -2490,6 +2605,11 @@ function onDeskLive(id, j) {
   // a colleague answering in this chat: its pending bubble shows the turn
   if (j.colleague) { if (window.snColleagueLive) window.snColleagueLive(j.agent, j); return; }
   const turn = deskTurns(id).find((t) => t.state === 'running' || t.state === 'stopping');
+  // The node says the chat is free: read its state again, which ends whatever
+  // this page still shows working there (a turn it picked up, or one whose end
+  // event never came). This push used to be dropped, and a turn whose end no
+  // event announced showed "Thinking" for good (planner task 587).
+  if (!j.in_progress) soon('work', loadDeskWork);
   if (!turn) {
     // The turn was started in another tab or on another device: this tab has no
     // turn of its own, and the person's message reaches the history about a second
@@ -2501,18 +2621,14 @@ function onDeskLive(id, j) {
   }
   updateSteerNotes(turn, j.steers);
   if (!j.in_progress) return;
-  if (typeof j.text === 'string' && j.text !== turn.liveText) {
-    turn.liveText = j.text;
-    renderLiveText(turn);
-  }
   if (typeof j.can_steer === 'boolean') turn.canSteer = j.can_steer;
-  // the push carries the turn's whole ring of steps, not the new ones only
-  if (Array.isArray(j.steps)) {
-    turn.steps = j.steps.slice(-STEPS_KEPT);
-    renderSteps(turn);
+  // who is working (task 590)
+  if (j.agent && turn.think && turn.think.setWho) {
+    turn.think.setWho(agentName(j.agent));
+    if (turn.el && turn.el.dataset.author !== j.agent) turn.el.dataset.author = j.agent;
   }
-  const act = j.action ? (j.action + (j.detail ? ': ' + j.detail : '')) : null;
-  if (act !== turn.action) { turn.action = act; paintTurn(turn); }
+  // what it is on, the text so far and its steps: the one push rule
+  if (applyLivePush(turn, j)) paintTurn(turn);
 }
 
 var _detached = {};
@@ -2547,7 +2663,7 @@ function syncDetachedTurn() {
     // nothing (found 2026-10-30; production has the same gap)
     deskId: id,
     text: '', sentAt: Date.now(), t0: Date.now() - (w.elapsed || 0) * 1000,
-    action: null, el: null, think: null, state: 'running', detached: true,
+    action: null, el: null, think: null, state: 'running', detached: true, kind: w.kind || 'turn',
   };
   _detached[id] = turn;
   (_turns[id] = _turns[id] || []).push(turn);
@@ -2569,7 +2685,22 @@ function paintDeskWork() {
   });
 }
 loadDeskWork();
-// no poll: a turn starting or ending (agent.*) reads it again; so does the stream's (re)open
+// A turn starting or ending (agent.*, desk.work_changed) reads it again; so does the
+// stream's (re)open. Events say WHEN to look; they are not the state. While this
+// page shows anything working it also checks that against the node now and then,
+// so a lost or never-sent event can leave "Thinking" on screen for seconds, not
+// for good (planner task 587: 13 minutes over an idle agent). Nothing shown
+// working, or the page hidden: no request at all.
+const RECONCILE_MS = 15000;
+function reconcileWork() {
+  // a colleague at work in the open chat counts too: its bubble was refreshed
+  // only by events, and a lost one left it on screen (D7)
+  const colleagues = !!(window.snColleaguesWorking && window.snColleaguesWorking(activeId));
+  if (document.hidden || !(anyTurns() || colleagues)) return;
+  loadDeskWork();
+  if (colleagues && window.snPollWaiting) window.snPollWaiting();
+}
+setInterval(reconcileWork, RECONCILE_MS);
 // A hidden page does not poll; coming back to it must not show marks from before.
 // A PWA suspended by the OS returns with a dead or zombie WebSocket (readyState=OPEN
 // but no packets flow), and the onclose backoff's setTimeout(open, wait) is frozen with
@@ -2978,8 +3109,8 @@ async function refreshOpenChat() {
     _histLen[id] = (_histLen[id] || 0) + add.length;
     if (window.snAuthorsPaint) window.snAuthorsPaint();
     paintChatControls();
-    const _last = add[add.length - 1];
-    _deskMeta[id] = { lastMsg: String(snHumanFailure(_last.content) || _last.content || '').replace(/[*_`#>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 80).trim(), lastAt: String(_last.created_at || '') };
+    const _last = add.filter((m) => !m.silent).pop();
+    if (_last) _deskMeta[id] = deskLast(_last.content, _last.created_at, _last.author);
     renderTabs();
   } catch {}
 }
@@ -2994,6 +3125,12 @@ async function refreshOpenChat() {
 // A burst of events reads each thing once: the call runs 250 ms after the last ask.
 const _soonT = {};
 function soon(key, fn) { clearTimeout(_soonT[key]); _soonT[key] = setTimeout(fn, 250); }
+// The events after which which chats are working may have changed: brin's turns
+// (agent.*) and the gateway's own flips of a chat's state, which cover every send
+// on its session, the context handoff included (desk.work_changed, task 587).
+function busTouchesWork(t) {
+  return t.startsWith('agent.') || t === 'desk.work_changed';
+}
 function onScreen(sel) { const el = $(sel); return !!el && el.style.display !== 'none'; }
 // One WebSocket for the page (Studio /api/live): the bus's events and the open
 // chat's turn. Two event streams per tab counted against the six connections a
@@ -3022,16 +3159,16 @@ function liveSend(o) { if (_ws && _ws.readyState === 1) _ws.send(JSON.stringify(
       _liveHeardAt = Date.now();
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       // the bus answered: read everything once, and follow the open chat's turn again
-      if (msg.kind === 'open') { wait = 1000; if (_live.id) liveSend({ watch: _live.id }); resync(); return; }
+      if (msg.kind === 'open') { wait = 1000; if (_liveDesk) liveSend({ watch: _liveDesk }); resync(); return; }
       if (msg.kind === 'live') { try { onDeskLive(msg.desk, msg.data); } catch {} return; }
       if (msg.kind !== 'event') return;
       const ev = msg;
       const t = String(ev.type || '');
-      if (t.startsWith('desk.')) soon('desks', loadDesks);         // created, renamed, closed, deleted
+      // created, renamed, closed, deleted; a work flip changes no desk row
+      if (t.startsWith('desk.') && t !== 'desk.work_changed') soon('desks', loadDesks);
       if (ev.desk && ev.desk === activeId) soon('chat', refreshOpenChat);
-      if (t.startsWith('agent.')) {
-        soon('state', loadAgentState); soon('work', loadDeskWork); soon('seen', loadLastSeen);
-      }
+      if (t.startsWith('agent.')) { soon('state', loadAgentState); soon('seen', loadLastSeen); }
+      if (busTouchesWork(t)) soon('work', loadDeskWork);
       if (t === 'agent.turn_started' && ev.desk === activeId) watchDeskLive(activeId);
       if (t === 'agent.turn_completed' && ev.desk) _peerTurn.delete(ev.desk);
       if (t === 'agent.turn_completed' && ev.desk === activeId) soon('ctx', () => loadContextStatuses(activeId));
@@ -5862,7 +5999,7 @@ let _apActivityLoaded = false;
 let _apKnow = null;   // this agent's knowledge items (null = not loaded)
 let _apMem = null;    // this agent's memory docs (null = not loaded)
 let _knKinds = null;  // cached source kinds + availability
-const apDisp = (s) => { const a = agentBySlug(s); return (a && a.title) || s || '?'; };
+const apDisp = (s) => agentName(s) || '?';
 async function loadAgentMail(slug, autoCounterpart) {
   const box = $('#apMail'); if (!box) return;
   box.innerHTML = skRows(5, true);
@@ -6068,6 +6205,8 @@ function tlLabel(e) {
     return t === 'tool.failed' ? 'Failed: ' + what + (e.error ? ' (' + e.error + ')' : '') : what;
   }
   if (t === 'agent.woken') return 'Woken by the runner';
+  if (t === 'agent.released') return 'Free again';
+  if (t === 'agent.broken') return 'Could not be woken' + (e.error ? ' (' + e.error + ')' : '');
   if (t === 'agent.wake_requested') return 'Wake requested';
   if (t === 'agent.wake_failed') return 'Wake failed';
   if (t === 'agent.turn_started') return e.via === 'desk' ? 'Started answering in a chat' : e.via === 'fast-dispatch' ? 'Started answering a message' : 'Started a turn';

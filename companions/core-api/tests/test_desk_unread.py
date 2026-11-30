@@ -63,17 +63,19 @@ def _new_desk(as_) -> str:
 
 
 def _turn(sql, tenant, desk, role, text, conv=None, at="clock_timestamp()"):
-    """One gateway turn in the desk's session (agent-prefixed key by default)."""
-    conv = conv or f"dev:desk:{desk}"
-    sid = sql("SELECT id FROM sn_core.ai_sessions WHERE metadata->>'conversation' = "
-              f"{_q(conv)} LIMIT 1")
-    if not sid:
-        sid = sql("INSERT INTO sn_core.ai_sessions (tenant_id, type, model, provider, status, metadata) "
-                  f"VALUES ({tenant}, 'chat', 'sonnet', 'cli', 'active', "
-                  f"jsonb_build_object('conversation', {_q(conv)})) RETURNING id")
-    seq = sql(f"SELECT COALESCE(max(seq), -1) + 1 FROM sn_core.ai_session_messages WHERE session_id = '{sid}'")
-    sql("INSERT INTO sn_core.ai_session_messages (session_id, seq, role, content_type, content, created_at) "
-        f"VALUES ('{sid}', {seq}, '{role}', 'text/plain', {_q(text)}, {at})")
+    """One chat turn as the node records it since task 590: a web-chat row on
+    the bus (the person's when sent, the agent's answer at the turn's end).
+    `conv` is kept for the callers; a chat's rows have one thread whatever key
+    its gateway session had."""
+    direction, sender, recipient = (("inbound", "web:owner", "dev") if role == "user"
+                                    else ("outbound", "dev", "web:owner"))
+    mid = sql("SET search_path TO sn_core, sn_config, public; "
+              "INSERT INTO sn_core.messages (channel_type, channel_id, external_id, thread_id, "
+              "direction, sender, recipient, content, content_type, metadata, tenant_id, received_at) "
+              f"VALUES ('web-chat', 'web:owner', '<{uuid.uuid4()}@test>', 'desk:{desk}', '{direction}', "
+              f"'{sender}', '{recipient}', {_q(text)}, 'text/plain', "
+              f"jsonb_build_object('source', 'web-chat', 'desk', '{desk}'), {tenant}, {at}) RETURNING id")
+    sql(f"UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = {mid}")
 
 
 def _relay(sql, tenant, desk, text, processed=True):
@@ -191,3 +193,14 @@ def test_an_empty_mark_is_refused(node):
     desk = _new_desk(as_)
     r = as_("owner").patch(f"/api/desks/{desk}", json={"read_upto": None})
     assert r.status_code == 400, r.text
+
+
+def test_an_old_relay_reads_as_its_colleague_in_the_list(node):
+    """Code review pass 3 (2026-11-27): the list read the colleague's name out of
+    an old relay's first line, in the Studio. The node names it."""
+    sql, as_, tenant = node
+    desk = _new_desk(as_)
+    _relay(sql, tenant, desk, "Answer from ann:\n\nI checked it.")
+    row = _unread(as_, desk)
+    assert row["last_text"] == "I checked it."
+    assert row["last_author"] == "ann"

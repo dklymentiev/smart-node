@@ -139,6 +139,7 @@ const say = (good, name) => console.log((good ? 'ok ' : 'FAIL ') + name);
     const nextChatWord = async () => {};  // the page waits on the event stream, not a timer
     const fetchHistory = async () => { historyReads++; return []; };
     const replyFor = () => null;
+    const loadDeskWork = async () => {};  // the wait reads the node's work state; not what this test is about
     const _deskWork = {};
     const _deskWorkKnown = true;
     let historyReads = 0;

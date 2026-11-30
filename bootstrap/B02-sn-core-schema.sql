@@ -1536,6 +1536,17 @@ CREATE TABLE IF NOT EXISTS sn_core.messages (
 CREATE INDEX IF NOT EXISTS idx_messages_recipient
     ON sn_core.messages USING btree (recipient);
 
+-- The chat's hot reads (task 590 review D8). The answer to a person's message is
+-- found by `answering` (one answer per message, record-webchat), and a chat's
+-- @calls by kind, reason and the chat they were made in (the once-per-direction
+-- rule, read receipts, the waiting list). Both filtered on metadata with no index.
+CREATE INDEX IF NOT EXISTS idx_messages_answering
+    ON sn_core.messages USING btree ((metadata ->> 'answering'))
+    WHERE channel_type = 'web-chat' AND direction = 'outbound';
+CREATE INDEX IF NOT EXISTS idx_messages_chat_calls
+    ON sn_core.messages USING btree ((metadata -> 'origin' ->> 'conversation'), recipient)
+    WHERE metadata ->> 'kind' = 'chat' AND metadata ->> 'reason' = 'mentioned';
+
 -- The recipient SET. A message goes to a group, not to one address:
 -- reply-all, adding a person to a thread, and later several agents in one chat.
 -- The set is channel-agnostic and lives here, in the journal every channel
@@ -3052,6 +3063,7 @@ INSERT INTO sn_config.permissions (name, description, object_axis) VALUES
     ('messages.deliver_desk', 'Deliver a message to a desk (admin tool).', 'desk'),
     ('internal.messages.inbound', 'Record an inbound message (webhook/receiver callback; never granted to agents).', 'none'),
     ('internal.messages.voice.write', 'Record voice turn / call-ended / webchat input (receiver callback; never granted to agents).', 'none'),
+    ('internal.desks.tail.read', 'Read what arrived in a chat since its agent last saw it, for its next turn (node service; never granted to agents).', 'none'),
     ('internal.messages.routing', 'Resolve which agent may read a (channel, recipient) pair (routing lookup by a node service; held by no role).', 'none'),
     ('planner.proxy', 'Call the node planner via core-api proxy. Planner enforces its own authorization on each sub-operation.', 'none'),
     ('models.read', 'List models and providers.', 'none'),

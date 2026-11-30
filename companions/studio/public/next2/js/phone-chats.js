@@ -99,12 +99,8 @@
       const r = _rt.apply(this, arguments);
       for (const el of document.querySelectorAll('#tabs .tab[data-id]')) {
         const m = (typeof _deskMeta !== 'undefined' && _deskMeta[el.dataset.id]) || {};
-        // A colleague's relayed answer reads as theirs: "John: ..." (as in the thread).
-        const last = String(m.lastMsg || '').replace(/\s+/g, ' ').trim()
-          .replace(/^Answer from ([\w.-]+):\s*/i, (x, n) => {
-            const a = agentBySlug(n.toLowerCase());
-            return ((a && a.title) || n.charAt(0).toUpperCase() + n.slice(1)) + ': ';
-          });
+        // a colleague's answer reads as theirs: "John: ..." (as in the thread)
+        const last = deskLastLine(desks.find((x) => x.id === el.dataset.id), m);
         if (!last) continue;
         const rows = el.querySelector('.tab__rows') || el;
         const s = document.createElement('span');

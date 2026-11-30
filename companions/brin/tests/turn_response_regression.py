@@ -49,6 +49,15 @@ def stub(name, **attributes):
     return module
 
 
+async def no_tail(*_args, **_kwargs):
+    return "", None
+
+
+async def no_person(*_args, **_kwargs):
+    """The bus refuses the person's message: no id, nobody called."""
+    return None, []
+
+
 async def nothing(*_args, **_kwargs):
     return None
 
@@ -204,6 +213,8 @@ class Harness:
         async def persist(*a, **kw):
             await self.persist(*a, **kw)
 
+        from core.chat_record import desk_of
+
         namespace = dict(DirectAgent=DirectAgent, os=os, uuid=uuid, time=time, asyncio=asyncio,
                          refresh_turn_ceiling=nothing,
                          executor=self.executor, MessageRequest=types.SimpleNamespace,
@@ -213,7 +224,11 @@ class Harness:
                              name=user, history_dir="unused", workspace=user.split(":")[1])),
                          session_history=types.SimpleNamespace(get_or_start_session=lambda *a, **kw: None,
                                                                append=lambda *a, **kw: None),
-                         try_fast_path=nothing, _persist_webchat_turn=persist,
+                         try_fast_path=nothing, record_pair=persist, desk_of=desk_of,
+                         # the bus refuses the person's message here, so the
+                         # turn keeps the one-pair write this test counts
+                         record_person=no_person, called_note=lambda _c: "", record_answer=nothing,
+                         fetch_tail=no_tail,
                          _desk_ensure=nothing, _desk_turn_begin=nothing,
                          _desk_event=nothing, _desk_turn_end=nothing, _COULD_NOT_ANSWER="failed")
         tree = ast.parse((brin / "main.py").read_text())
@@ -272,7 +287,7 @@ class IsolationTests(unittest.TestCase):
         harness = Harness(http_agents, child_turn)
         alpha_finished, release_alpha = asyncio.Event(), asyncio.Event()
 
-        async def persist(_ctx, agent, *_args):
+        async def persist(_ctx, agent, *_args, **_kw):
             if agent == "alpha":
                 alpha_finished.set()
                 await release_alpha.wait()

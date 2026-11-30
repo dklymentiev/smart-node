@@ -139,6 +139,7 @@ TRUSTED_ORIGIN_PERMISSIONS = frozenset({
     "internal.events.write",
     "internal.messages.inbound",
     "internal.messages.voice.write",
+    "internal.desks.tail.read",
     "internal.messages.routing",
     "notifications.notify",
     "crons.runs.write",

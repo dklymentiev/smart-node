@@ -33,6 +33,7 @@ from lib.system_chat import tell_owner
 from lib.channel_routing import channel_receivers, block_ambiguous_inbound
 from message_identity import stamp as stamp_identity
 from permissions import requires
+from routes.desks import NOT_TAKEN_BACK as _NOT_TAKEN_BACK
 
 log = logging.getLogger("core-api.messages")
 
@@ -1083,15 +1084,11 @@ def reply_to_message(
             org = (src["metadata"] or {}).get("origin")
             if org:
                 r_meta["origin"] = org
-            _relay_to = None if (_answers_an_answer(meta) or _already_relayed(cur, src["id"])) \
-                else _relay_desk_for(cur, org, src["sender"], meta, answering=src["recipient"])
-            # An answer to a request deep in work from a chat: the person sees it, the
-            # work itself, whatever the asker then says; and the asker is still woken.
-            _deep = False
-            if (not _relay_to and meta.get("needs_reply") and not _already_relayed(cur, src["id"])
-                    and isinstance(org, dict) and str(org.get("conversation") or "").startswith("desk:")
-                    and _desk_owner(cur, org["conversation"])[0]):
-                _relay_to, _deep = org["conversation"], True
+            _relay_to, _deep, _own = _answer_route(cur, src["id"], meta, src["sender"],
+                                                   src["recipient"])
+            if _own:
+                # the runner wakes it to go on, not with the work wake
+                r_meta["answers_your_chat_question"] = True
             if _relay_to:
                 r_meta["relayed_by_system"] = True
             cur.execute(
@@ -1115,12 +1112,9 @@ def reply_to_message(
                           "preview": (body.body or "")[:120],
                           "in_reply_to_message": src["id"]})
             if _relay_to:
-                # Own line: the agent answering a message from itself (a front
-                # line it is also on) or from the system about its own chat (a due
-                # reminder); its chat needs no "Answer from" in front of it.
-                own = src["sender"] in (src["recipient"], "system")
                 _system_relay(cur, _relay_to, rid, src["recipient"], org,
-                              body.body, src["tenant_id"], own=own)
+                              body.body, src["tenant_id"],
+                              skip=(src["sender"],) if _deep else ())
                 # The chat is the answer's delivery, whoever asked. For a person
                 # who mentioned the agent there is no agent inbox (left 'new',
                 # the watcher dead-lettered it as no-agent on every answer). For
@@ -1439,7 +1433,84 @@ def _relay_desk_for(cur, origin, asker, meta=None, answering=None):
         return conv
     if exists and _chat_mention_desk(meta) == conv and _desk_owned_by(cur, conv, asker):
         return conv
+    # an agent's @name in the chat, written by the node (task 590)
+    if exists and _chat_mention_desk(meta) == conv and meta.get("by_agent") is True:
+        return conv
     return None
+
+
+def _goes_on_in_chat(cur, meta, origin):
+    """An agent going on after the answer to its own @question in a chat:
+    'desk:<id>' to post what it says into that chat, else None (task 590).
+
+    It was woken by the colleague's answer and answers that answer; a reply to a
+    reply is never relayed (the thanks loop of 2026-10-29), so its words reached
+    the colleague only and woke it again, and the person saw nothing. The answer
+    it goes on from says so itself (answers_your_chat_question, written with it)."""
+    if not meta.get("answers_your_chat_question") or not isinstance(origin, dict):
+        return None
+    conv = str(origin.get("conversation") or "")
+    return conv if conv.startswith("desk:") and _desk_owner(cur, conv)[0] else None
+
+
+def _answer_route(cur, asked_id, asked_meta, asker, answerer):
+    """Where an answer to message `asked_id` goes, however it was written
+    (/reply, or /send taken as the reply it is): (chat, wakes_asker, own_question).
+
+    chat: the 'desk:<id>' the answer is posted into, or None. wakes_asker: the
+    agent that asked is woken by it too, not only shown it in the chat.
+    own_question: it answers the asker's own @question there (task 590). One
+    rule for both ways of answering: they had hand-written copies, and an answer
+    by send_message to a colleague's @call never reached the chat (code review,
+    2026-11-27)."""
+    origin = asked_meta.get("origin")
+    goes_on = _goes_on_in_chat(cur, asked_meta, origin)
+    if goes_on:
+        return goes_on, False, False
+    relayed = _already_relayed(cur, asked_id)
+    chat = None if (_answers_an_answer(asked_meta) or relayed) else _relay_desk_for(
+        cur, origin, asker, asked_meta, answering=answerer)
+    # An answer to a request deep in work from a chat: the person sees it, the
+    # work itself, whatever the asker then says; and the asker is still woken.
+    wakes = False
+    if (not chat and asked_meta.get("needs_reply") and not relayed
+            and isinstance(origin, dict) and str(origin.get("conversation") or "").startswith("desk:")
+            and _desk_owner(cur, origin["conversation"])[0]):
+        chat, wakes = origin["conversation"], True
+    # An agent's own @question in a chat: the answer is shown there and wakes the
+    # agent that asked, which goes on with the person's request. Its next call of
+    # the same colleague before the person writes again wakes nobody.
+    own = bool(chat and asked_meta.get("by_agent") is True)
+    return chat, wakes or own, own
+
+def _speaks_in_chat(cur, origin, sender):
+    """'desk:<id>' when a send is made from a chat its sender is in, else None.
+
+    An agent in a chat talks in the chat (owner, 2026-11-26): its mail to a
+    colleague from there is its @call in that chat, not a second channel with
+    rules of its own (the demo of that day: Milo asked Theo by mail, the answer
+    came into the chat, and Milo was never woken to go on). The origin is what
+    the caller says, so it counts only for an agent that is in the chat: the
+    person wrote to it there, the chat is recorded as its, or it was called in."""
+    if not isinstance(origin, dict):
+        return None
+    conv = str(origin.get("conversation") or "")
+    if not conv.startswith("desk:"):
+        return None
+    exists, owner = _desk_owner(cur, conv)
+    if not exists:
+        return None
+    if owner == sender:
+        return conv
+    cur.execute(
+        "SELECT 1 FROM sn_core.messages m "
+        "WHERE (m.thread_id = %s AND m.channel_type = 'web-chat' AND m.direction = 'inbound' "
+        "       AND m.recipient = %s) "
+        "   OR (m.recipient = %s AND m.metadata->>'kind' = 'chat' "
+        "       AND m.metadata->>'reason' = 'mentioned' "
+        "       AND m.metadata->'origin'->>'conversation' = %s) "
+        "LIMIT 1", (conv, sender, sender, conv))
+    return conv if cur.fetchone() else None
 
 
 def _answers_an_answer(meta):
@@ -1740,12 +1811,12 @@ def _after_voice_answer(cur, answer_id, origin):
     return None
 
 
-def _system_relay(cur, desk, answer_id, answered_by, origin, text, tenant_id, own=False):
+def _system_relay(cur, desk, answer_id, answered_by, origin, text, tenant_id, *,
+                  calls=True, skip=()):
     """Write the answer into the asker's desk as the SYSTEM. It is an ordinary
     intent row: the watcher still decides, and passes it because the sender is
-    'system'. The first line names who answered (rule 3 of the ruling), except
-    on the agent's own line (own=True): the chat IS that agent, so "Answer from
-    <itself>" only stood in front of a reminder it was telling the person."""
+    'system'. Who answered is the row's record (provenance answered_by), not a
+    line in its text (task 590)."""
     cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
     ext = email.utils.make_msgid(domain=_NODE_DOMAIN)
     cur.execute(
@@ -1754,20 +1825,31 @@ def _system_relay(cur, desk, answer_id, answered_by, origin, text, tenant_id, ow
         "   recipient, content, content_type, metadata, provenance_chain, tenant_id) "
         "VALUES ('internal', %s, %s, %s, 'inbound', 'system', %s, %s, 'text/plain', %s, %s, %s) "
         "RETURNING id",
-        (desk, ext, ext, desk, text if own else "Answer from %s:\n\n%s" % (answered_by, text),
+        # The colleague's words alone: who answered is the row's record
+        # (provenance answered_by), read by the chat as the sender (task 590).
+        (desk, ext, ext, desk, text,
          Json({"source": "system-relay", "relay_of": answer_id}),
          Json({"acting_service": "relay", "source_message_id": answer_id,
                "answered_by": answered_by, "origin": origin}),
          tenant_id),
     )
     rid = cur.fetchone()["id"]
+    # @name in the answer calls that agent in the chat (task 590). Not from a
+    # reminder (calls=False): it speaks in the agent's name, not as the agent.
+    # Not whoever this answer already wakes (skip): its "@asker" called the
+    # asker a second time, and the chain ran to six turns (D5, task 590 review).
+    woke, calls = calls, []
+    if woke and str(desk).startswith("desk:") and answered_by:
+        from routes.desks import mention_from_chat
+        calls = mention_from_chat(cur, str(desk)[len("desk:"):], answered_by, text, skip=skip)
+        cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
     emit(cur, actor="component:relay", event_type="message.relayed",
          entity_type="message", entity_id=str(rid),
          payload={"source_message_id": answer_id, "answered_by": answered_by,
                   "target_conversation": desk,
                   # the chat by its id, as the live stream finds an event's chat
                   "desk": str(desk).removeprefix("desk:")})
-    return rid
+    return rid, calls
 
 
 @router.post("/send", response_model=dict)
@@ -1948,75 +2030,115 @@ def send_message(
                 # read the new request back to the caller as the result.
                 _question = _open_question_from(cur, principal.username, body.to,
                                                 principal.tenant_id)
-            if _question:
-                # treated as the reply it is. Same fields /reply writes.
-                q_meta = _question["metadata"] or {}
-                q_ext = _question["external_id"] or ""
-                _thread = _question["thread_id"] or q_ext or ext
-                _meta.update({"reply_to_message_id": _question["id"],
-                              "in_reply_to": q_ext, "references": q_ext,
-                              "origin": q_meta.get("origin"), "coerced_reply": True})
-                _relay_to = None if (_answers_an_answer(q_meta)
-                                     or _already_relayed(cur, _question["id"])) \
-                    else _relay_desk_for(cur, q_meta.get("origin"), body.to)
+            # An agent in a chat talks in the chat (owner, 2026-11-26): a new
+            # question from a chat turn is the sender's @call there, written as
+            # its message in the chat; the chat's rules (everyone sees it, the
+            # asker goes on after the answer, one wake per direction) follow.
+            _in_chat = None
+            if (not _question and not _to_a_desk and (principal.role or "") == "agent"
+                    and body.to != principal.username):
+                _in_chat = _speaks_in_chat(cur, body.origin, principal.username)
+            if _in_chat:
+                _said = body.body.strip()
+                if not re.match(r"@%s\b" % re.escape(body.to), _said, re.I):
+                    _said = "@%s %s" % (body.to, _said)
+                _rid, _calls = _system_relay(cur, _in_chat, None, principal.username,
+                                             body.origin, _said, principal.tenant_id)
+                _mine = [c for c in _calls if c["agent"].lower() == body.to.lower()]
+                _woken = any(c["woken"] for c in _mine)
+                # What happened, said plainly (D4, task 590 review): the old note
+                # promised the colleague would see a call that woke nobody, and
+                # gave "already called" as the reason for a disabled colleague.
+                if _woken:
+                    _note = ("asked in the chat as @%s; the answer comes into the chat, "
+                             "and you are woken with it" % body.to)
+                elif not _mine:
+                    _note = ("written in the chat, but @%s is not an active agent here "
+                             "(disabled or unknown): nobody was called" % body.to)
+                else:
+                    _note = ("written in the chat, but it did not reach @%s: you already "
+                             "called @%s since the person last wrote, and one call per "
+                             "colleague is allowed until the person writes again. Wait "
+                             "for its answer, or tell the person what you still need"
+                             % (body.to, body.to))
+                result = {"ok": True, "id": _rid, "channel_type": "internal",
+                          "direction": "inbound", "sender": principal.username,
+                          "to": body.to, "in_chat": _in_chat, "called": _woken,
+                          "note": _note}
+            else:
+                if _question:
+                    # treated as the reply it is. Same fields /reply writes.
+                    q_meta = _question["metadata"] or {}
+                    q_ext = _question["external_id"] or ""
+                    _thread = _question["thread_id"] or q_ext or ext
+                    _meta.update({"reply_to_message_id": _question["id"],
+                                  "in_reply_to": q_ext, "references": q_ext,
+                                  "origin": q_meta.get("origin"), "coerced_reply": True})
+                    _relay_to, _wakes, _own = _answer_route(cur, _question["id"], q_meta,
+                                                            body.to, principal.username)
+                    if _relay_to:
+                        _meta["relayed_by_system"] = True
+                    if _own:
+                        _meta["answers_your_chat_question"] = True
+                cur.execute(
+                    "INSERT INTO sn_core.messages "
+                    "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
+                    "   recipient, content, content_type, metadata, provenance_chain, tenant_id) "
+                    "VALUES ('internal', %s, %s, %s, 'inbound', %s, %s, %s, 'text/plain', %s, %s, %s) "
+                    "RETURNING id",
+                    (body.to, ext, _thread, principal.username, body.to, body.body,
+                     Json(_meta), Json(_prov), principal.tenant_id),
+                )
+                new_id = cur.fetchone()["id"]
+                if _question:
+                    cur.execute(
+                        "UPDATE sn_core.message_state SET status = 'processed', "
+                        "processed_at = now(), updated_at = now() WHERE message_id = %s",
+                        (_question["id"],),
+                    )
+                # A message back to the asker answers what it asked. Agents answer
+                # with send as often as with reply, and a request left open after
+                # that would remind an agent that has already answered and then
+                # report it to the asker as silent.
+                cur.execute(
+                    "UPDATE sn_core.message_state ms SET status = 'processed', "
+                    "       processed_at = now(), updated_at = now() "
+                    "FROM sn_core.messages m "
+                    "WHERE ms.message_id = m.id AND m.channel_type = 'internal' "
+                    "  AND m.direction = 'inbound' AND m.sender = %s AND m.recipient = %s "
+                    "  AND m.tenant_id = %s AND ms.status = 'awaiting_reply'",
+                    (body.to, principal.username, principal.tenant_id),
+                )
                 if _relay_to:
-                    _meta["relayed_by_system"] = True
-            cur.execute(
-                "INSERT INTO sn_core.messages "
-                "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
-                "   recipient, content, content_type, metadata, provenance_chain, tenant_id) "
-                "VALUES ('internal', %s, %s, %s, 'inbound', %s, %s, %s, 'text/plain', %s, %s, %s) "
-                "RETURNING id",
-                (body.to, ext, _thread, principal.username, body.to, body.body,
-                 Json(_meta), Json(_prov), principal.tenant_id),
-            )
-            new_id = cur.fetchone()["id"]
-            if _question:
-                cur.execute(
-                    "UPDATE sn_core.message_state SET status = 'processed', "
-                    "processed_at = now(), updated_at = now() WHERE message_id = %s",
-                    (_question["id"],),
-                )
-            # A message back to the asker answers what it asked. Agents answer
-            # with send as often as with reply, and a request left open after
-            # that would remind an agent that has already answered and then
-            # report it to the asker as silent.
-            cur.execute(
-                "UPDATE sn_core.message_state ms SET status = 'processed', "
-                "       processed_at = now(), updated_at = now() "
-                "FROM sn_core.messages m "
-                "WHERE ms.message_id = m.id AND m.channel_type = 'internal' "
-                "  AND m.direction = 'inbound' AND m.sender = %s AND m.recipient = %s "
-                "  AND m.tenant_id = %s AND ms.status = 'awaiting_reply'",
-                (body.to, principal.username, principal.tenant_id),
-            )
-            if _relay_to:
-                _system_relay(cur, _relay_to, new_id, principal.username,
-                              _meta.get("origin"), body.body, principal.tenant_id)
-                # Delivered in the chat: not news for the agent that asked (see /reply).
-                cur.execute(
-                    "UPDATE sn_core.message_state SET status = 'processed', "
-                    "processed_at = now(), updated_at = now() WHERE message_id = %s",
-                    (new_id,),
-                )
-            if _question:
-                _after_voice_answer(cur, new_id, _meta.get("origin"))
-            # An agent-to-agent send is inbound FOR THE RECIPIENT, so it is
-            # recorded exactly as /inbound records one. Without this the
-            # internal bus was the one message path leaving no trace at all --
-            # a handoff between two agents was invisible everywhere -- and the
-            # note at /inbound claiming these "emit from comm.sh" was untrue:
-            # the communication component only ever sees channel messages,
-            # never a row core-api writes.
-            emit(cur, actor=f"agent:{principal.username}",
-                 event_type="message.inbound",
-                 entity_type="message", entity_id=str(new_id),
-                 payload={"from": principal.username, "to": body.to,
-                          "channel": "internal",
-                          "preview": (body.body or "")[:120]})
-            result = {"ok": True, "id": new_id, "channel_type": "internal",
-                      "direction": "inbound", "sender": principal.username,
-                      "to": body.to, "external_id": ext}
+                    _system_relay(cur, _relay_to, new_id, principal.username,
+                                  _meta.get("origin"), body.body, principal.tenant_id,
+                                  skip=(body.to,) if (_question and _wakes) else ())
+                    # Delivered in the chat: not news for the agent that asked (see
+                    # /reply), unless the route says the answer wakes it.
+                    if not (_question and _wakes):
+                        cur.execute(
+                            "UPDATE sn_core.message_state SET status = 'processed', "
+                            "processed_at = now(), updated_at = now() WHERE message_id = %s",
+                            (new_id,),
+                        )
+                if _question:
+                    _after_voice_answer(cur, new_id, _meta.get("origin"))
+                # An agent-to-agent send is inbound FOR THE RECIPIENT, so it is
+                # recorded exactly as /inbound records one. Without this the
+                # internal bus was the one message path leaving no trace at all --
+                # a handoff between two agents was invisible everywhere -- and the
+                # note at /inbound claiming these "emit from comm.sh" was untrue:
+                # the communication component only ever sees channel messages,
+                # never a row core-api writes.
+                emit(cur, actor=f"agent:{principal.username}",
+                     event_type="message.inbound",
+                     entity_type="message", entity_id=str(new_id),
+                     payload={"from": principal.username, "to": body.to,
+                              "channel": "internal",
+                              "preview": (body.body or "")[:120]})
+                result = {"ok": True, "id": new_id, "channel_type": "internal",
+                          "direction": "inbound", "sender": principal.username,
+                          "to": body.to, "external_id": ext}
         else:
             # External outbound: resolve the originating agent's mailbox on this
             # channel; the outbound-pass transmits the queued row.
@@ -2356,10 +2478,97 @@ class _WebchatTurn(BaseModel):
 
 
 class _WebchatRecord(BaseModel):
-    identity: str                   # the operator identity brin holds (ctx user_id)
+    # The person, as brin holds them (ctx user_id). An answer (answering) needs
+    # none: it is the person's whose message it answers.
+    identity: str | None = None
     turns: list[_WebchatTurn]
     session_id: str | None = None   # the conversation/desk id -> the thread key
     agent: str | None = None        # the agent this desk served; resolved when absent
+    # The end of a turn: the id of the person's row it answers (written when the
+    # person sent it) and how the turn ended. Set by the gateway, which owns the
+    # turn to its end, however long it ran (task 590).
+    answering: int | None = None
+    turn_state: str | None = None
+    # The tools the turn called, by name: the chat's line under the answer is
+    # read from the bus row (task 590 step 2).
+    tools: list[str] | None = None
+    # On a person's message recorded when sent: the newest chat row the agent
+    # was shown with it (the chat tail, task 590 step 3). The next turn's tail
+    # starts after it.
+    seen_up_to: datetime | None = None
+    # The person's message's own id (the Studio's client turn id). brin's write
+    # can time out while this one commits; the next write with the same id finds
+    # the row instead of adding it again and calling its @names again (D6).
+    client_turn_id: str | None = None
+
+
+#: How a recorded turn ended. "stopped": cut short by Stop or the turn cap, with
+#: what there was; "errored": it died, and the row says so in plain words;
+#: "cancelled": a queued message the person took back before the agent read it.
+_TURN_STATES = ("completed", "stopped", "errored", "cancelled")
+
+
+def _record_answer(cur, body: "_WebchatRecord", agent: str, turns, extra=None) -> dict:
+    """Write the answer to one person's row, once.
+
+    Everything about where it goes is read from the row it answers: the thread,
+    the person's address, the tenant. A second write for the same row (a retry of
+    the end of a turn) returns the first answer instead of adding another."""
+    state = body.turn_state or "completed"
+    if state not in _TURN_STATES:
+        return {"ok": False, "recorded": 0, "ids": [], "reason": f"unknown turn_state {state!r}"}
+    if any((t.role or "").lower().startswith("u") for t in turns):
+        return {"ok": False, "recorded": 0, "ids": [], "reason": "an answer has no person turns"}
+    cur.execute(
+        "SELECT id, sender, thread_id, tenant_id FROM sn_core.messages "
+        "WHERE id = %s AND channel_type = 'web-chat' AND direction = 'inbound'",
+        (body.answering,))
+    asked = cur.fetchone()
+    if asked is None:
+        return {"ok": False, "recorded": 0, "ids": [], "reason": "no such person message"}
+    cur.execute("SELECT pg_advisory_xact_lock(%s)", (int(body.answering),))
+    cur.execute(
+        "SELECT id, metadata FROM sn_core.messages WHERE channel_type = 'web-chat' "
+        "AND direction = 'outbound' AND metadata->>'answering' = %s ORDER BY id",
+        (str(body.answering),))
+    found = cur.fetchall()
+    # The delivery guard's "not delivered" gives way to a real end that comes
+    # after it (review round 3): the answer is written, and the chat shows it in
+    # place of the mark (desk_rows); the bus is append-only, so the mark stays
+    # on record.
+    if not (extra or {}).get("not_delivered"):
+        found = [r for r in found if not (r["metadata"] or {}).get("not_delivered")]
+    already = [r["id"] for r in found]
+    if already:
+        return {"ok": True, "recorded": 0, "ids": already, "thread_id": asked["thread_id"]}
+    ids = []
+    for t in turns:
+        ext = email.utils.make_msgid(domain=f"web.{_NODE_DOMAIN}")
+        cur.execute(
+            "INSERT INTO sn_core.messages "
+            "(channel_type, channel_id, external_id, thread_id, direction, sender, "
+            " recipient, content, content_type, metadata, tenant_id) "
+            "VALUES ('web-chat', %s, %s, %s, 'outbound', %s, %s, %s, 'text/plain', %s, %s) "
+            "RETURNING id",
+            (asked["sender"], ext, asked["thread_id"], agent, asked["sender"],
+             _stored_turn(t.text),
+             Json({**(extra or {}), "source": "web-chat", "desk": body.session_id,
+                   "answering": body.answering, "turn_state": state,
+                   **({"tools": [str(n)[:128] for n in body.tools[:50]]}
+                      if body.tools is not None else {})}),
+             asked["tenant_id"]),
+        )
+        mid = cur.fetchone()["id"]
+        cur.execute(
+            "UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = %s",
+            (mid,))
+        ids.append(mid)
+    # @name in a completed answer calls that agent in the chat (task 590)
+    if state == "completed" and str(asked["thread_id"] or "").startswith("desk:"):
+        from routes.desks import mention_from_chat
+        for t in turns:
+            mention_from_chat(cur, str(asked["thread_id"])[len("desk:"):], agent, t.text)
+    return {"ok": True, "recorded": len(ids), "ids": ids, "thread_id": asked["thread_id"]}
 
 
 @router.post("/record-webchat", response_model=dict,
@@ -2375,8 +2584,13 @@ def record_webchat(body: _WebchatRecord):
     ident = (body.identity or "").strip()
     agent = (body.agent or "").strip()
     turns = [t for t in (body.turns or []) if (t.text or "").strip()]
+    if not turns and body.answering is not None and (body.turn_state or "completed") in ("completed", "stopped"):
+        # An answer with no words is still the turn's outcome: a completed turn
+        # that answered through its tools is the agent's silence, a stop before
+        # any word is a stop. Dropped, the person's message had none (D2).
+        turns = [_WebchatTurn(role="assistant", text="")]
     if not turns:
-        return {"ok": False, "recorded": 0}
+        return {"ok": False, "recorded": 0, "ids": []}
     with cursor(commit=True) as cur:
         cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
         if not agent:
@@ -2386,8 +2600,10 @@ def record_webchat(body: _WebchatRecord):
                         "AND archived_at IS NULL ORDER BY id LIMIT 1")
             row0 = cur.fetchone()
             if row0 is None:
-                return {"ok": False, "recorded": 0, "reason": "no agent on this node"}
+                return {"ok": False, "recorded": 0, "ids": [], "reason": "no agent on this node"}
             agent = row0["slug"]
+        if body.answering is not None:
+            return _record_answer(cur, body, agent, turns)
         # Resolve the person address. Prefer the web-chat user_channel keyed by
         # the identity brin passed; fall back to the node owner's web-chat
         # channel; last, a synthetic address so the row still lands rather than
@@ -2447,9 +2663,36 @@ def record_webchat(body: _WebchatRecord):
         # read_thread can walk them; fall back to the person when brin sends no
         # session id.
         thread = ("desk:%s" % body.session_id) if body.session_id else ("web:%s" % addr)
+        # A person's message recorded alone is recorded when it is sent (brin,
+        # task 590): its time is the send time. A pair is written at the end.
+        at_send = all((t.role or "").lower().startswith("u") for t in turns)
+        # A pair (brin could not write the person's row at send): the person's
+        # turns here, the answer as any answer is written (_record_answer), so it
+        # names what it answers and its @name calls (code review, 2026-11-27).
+        people = [t for t in turns if (t.role or "").lower().startswith("u")]
+        said = [t for t in turns if not (t.role or "").lower().startswith("u")]
         n = 0
-        for t in turns:
+        ids = []
+        called = []
+        # The person's @names call those colleagues here, where the message is
+        # taken into the chat: the same code as an agent's @names, and the turn
+        # is told whom it called (2026-11-27: the Studio called them, and the
+        # chat's agent called them again).
+        desk_id = (body.session_id or "") if re.fullmatch(r"[0-9a-f-]{36}", body.session_id or "") else None
+        key = (body.client_turn_id or "").strip()[:128] or None
+        for t in (people if people and said else turns):
             is_user = (t.role or "").lower().startswith("u")
+            if is_user and key:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{thread}|{key}",))
+                cur.execute(
+                    "SELECT id FROM sn_core.messages WHERE thread_id = %s "
+                    "AND channel_type = 'web-chat' AND direction = 'inbound' "
+                    "AND metadata->>'client_turn_id' = %s ORDER BY id LIMIT 1",
+                    (thread, key))
+                hit = cur.fetchone()
+                if hit:
+                    ids.append(hit["id"])
+                    continue
             sender = addr if is_user else agent
             recipient = agent if is_user else addr
             direction = "inbound" if is_user else "outbound"
@@ -2462,7 +2705,11 @@ def record_webchat(body: _WebchatRecord):
                 "RETURNING id",
                 (addr, ext, thread, direction, sender, recipient,
                  _stored_turn(t.text),
-                 Json({"source": "web-chat", "desk": body.session_id}), tenant),
+                 Json({"source": "web-chat", "desk": body.session_id,
+                       **({"at_send": True} if at_send else {}),
+                       **({"client_turn_id": key} if is_user and key else {}),
+                       **({"seen_up_to": body.seen_up_to.isoformat()}
+                          if at_send and is_user and body.seen_up_to else {})}), tenant),
             )
             mid = cur.fetchone()["id"]
             if is_user:
@@ -2478,13 +2725,30 @@ def record_webchat(body: _WebchatRecord):
                 (mid,),
             )
             n += 1
-    return {"ok": True, "recorded": n, "thread_id": thread}
+            ids.append(mid)
+            if is_user and desk_id:
+                from routes.desks import mention_from_chat
+                called += [c["agent"] for c in
+                           mention_from_chat(cur, desk_id, ident or addr, t.text, turn_agent=agent)
+                           if c["agent"] not in called]
+        if people and said:
+            out = _record_answer(cur, body.model_copy(update={"answering": ids[-1],
+                                                              "turn_state": "completed"}),
+                                 agent, said)
+            n += out.get("recorded", 0)
+            ids += out.get("ids", [])
+    return {"ok": True, "recorded": n, "ids": ids, "thread_id": thread, "called": called}
 
 
 # `metadata.source` of the messages the node itself writes to a person from an
 # agent's mailbox. Not a filter on what an agent says: an agent's own mail carries
 # no source, or one of the channels ("web-chat", "voice-transcript").
 _SYSTEM_NOTICE_SOURCES = ("notify", "event-digest", "budget-exhaustion")
+
+
+# A chat message the person took back while it waited in the queue stays on the
+# bus (the bus is append-only), with a "cancelled" end written to it. It was
+# never said to the agent, so it is not part of what the person said (task 590).
 
 
 @router.get("/by-contact", response_model=dict)
@@ -2600,7 +2864,7 @@ def messages_by_contact(identity: str = None, contact_id: int = None, limit: int
             "      FROM sn_core.messages m "
             "      JOIN sn_core.message_state ms ON ms.message_id = m.id "
             "      WHERE (m.sender = ANY(%s) OR m.recipient = ANY(%s)) AND " + party +
-            "        AND " + refused + thread_sql + age_sql + notice_sql + ") t "
+            "        AND " + refused + thread_sql + age_sql + notice_sql + _NOT_TAKEN_BACK + ") t "
             "WHERE rn <= %s ORDER BY id DESC",
             (handles, handles, *party_params, *refused_params, *thread_params,
              *age_params, max(4, min(limit, 12))),
@@ -3077,11 +3341,9 @@ def chat_history_for_message(
         raise HTTPException(400, "message %s is not a mention in a Studio chat" % message_id)
     if m["recipient"] != principal.username and (principal.role or "") not in _READS_WHOLE_NODE:
         raise HTTPException(404, "message not found")
-    # Imported here: routes.desks is a sibling router, and this is its one reader.
-    from types import SimpleNamespace
-    from routes.desks import desk_history
-    turns = desk_history(conv[len("desk:"):],
-                         SimpleNamespace(tenant_id=m["tenant_id"]))["messages"]
+    from routes.desks import desk_rows
+    with cursor() as cur:
+        turns = desk_rows(cur, conv[len("desk:"):], m["tenant_id"])
     total = len(turns)
     end = total if before is None else max(0, min(int(before), total))
     start = max(0, end - limit)
@@ -3092,13 +3354,14 @@ def chat_history_for_message(
         if len(content) > _CHAT_TURN_CHARS:
             content = content[:_CHAT_TURN_CHARS] + "\n[... cut, %d characters in all]" % len(content)
         out.append({"index": i, "role": t.get("role"), "content": content,
-                    "created_at": t.get("created_at")})
+                    "author": t.get("author"), "created_at": t.get("created_at")})
     return {
         "chat": conv, "chat_title": m.get("title"), "chat_agent": meta.get("desk_agent"),
         "person": meta.get("studio_user"), "total": total, "turns": out,
         "older": ("call again with before=%d for older turns" % start) if start > 0 else None,
-        "note": ("role 'user' is the person; role 'assistant' is the chat's agent, or a "
-                 "colleague's answer when it starts with 'Answer from <name>'."),
+        "note": ("author names who wrote each turn, as the node recorded it: 'person', "
+                 "the chat's agent, a colleague, or 'system'. An older colleague's answer "
+                 "may still start with 'Answer from <name>'."),
     }
 
 
@@ -3219,7 +3482,7 @@ def sweep_reply_obligations(cur):
             # The system asked on a person's behalf: they are the one left waiting.
             _system_relay(cur, chat, mid, row["recipient"], meta.get("origin"),
                           "Not done, no answer came: %s" % (meta.get("reminder_text") or "message #%d" % mid),
-                          row["tenant_id"], own=True)
+                          row["tenant_id"], calls=False)
         elif row["sender"] == "system":
             # Its chat is gone, and the person asked for this.
             tell_owner(cur, row["tenant_id"],

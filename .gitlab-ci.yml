@@ -1,0 +1,48 @@
+# The release gate on every merge request (task 590 review, part 3).
+#
+# tests/run-source.sh is the source-level gate tools/release.sh runs before a
+# tag. Here it runs on every merge request and on main, so a red check is seen
+# before the merge, not at the release. Exit 2 means "no failures, but some
+# tests could not run on this machine" (they need a live node, a /work checkout
+# or docker); it passes the job, and the job's log lists them. The chat check
+# (tests/chat-group-590.test.sh) must run here in full: its "cannot run" fails
+# the job.
+#
+# To block a red merge, the project needs "Pipelines must succeed" under
+# Settings > Merge requests (only_allow_merge_if_pipeline_succeeds).
+
+stages: [gate]
+
+source-gate:
+  stage: gate
+  image: python:3.11-bookworm   # the node runs python 3.11
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    GIT_DEPTH: "0"            # the tests read older refs (git show REF:path)
+    PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql nodejs sudo rsync jq >/dev/null
+    # core-api's own pinned requirements (the versions the node runs), and what the tests use
+    - python -m venv /opt/gate && /opt/gate/bin/pip install -q -r companions/core-api/requirements.txt "starlette==0.38.6" "httpx==0.28.1" "python-multipart==0.0.32" sse-starlette python-dotenv requests pytest jsonschema
+    - git fetch -q --tags origin
+    # disposable_pg and the role tests start their own postgres, which refuses root
+    - useradd -m gate && chown -R gate "$CI_PROJECT_DIR"
+  script:
+    - |
+      # GitLab runs this with -e and pipefail: take the gate's exit code by hand
+      set +e
+      sudo -u gate env PATH=/opt/gate/bin:/usr/lib/postgresql/15/bin:$PATH         SN_TEST_PYTHON=/opt/gate/bin/python CORE_API_PY=/opt/gate/bin/python         bash tests/run-source.sh > gate.log 2>&1
+      rc=$?
+      set -e
+      cat gate.log
+      if grep -q "chat-group-590.test.sh: CANNOT RUN" gate.log; then
+        echo "the chat check could not run here: that is a failure on CI"; exit 1
+      fi
+      echo "run-source exit $rc (0 all pass, 2 no failures but some tests need a live node)"
+      [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
+  artifacts:
+    when: always
+    paths: [gate.log]
+    expire_in: 2 weeks

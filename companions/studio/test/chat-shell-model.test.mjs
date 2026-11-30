@@ -14,14 +14,6 @@ vm.runInThisContext(src);
 const M = globalThis.window.SnChatShell;
 delete globalThis.window;
 
-test('a relayed answer names its author; anything else names nobody', () => {
-  assert.equal(M.relayAuthor('Answer from John:\n\n6'), 'john');
-  assert.equal(M.relayAuthor('  Answer from ops.desk: done'), 'ops.desk');
-  assert.equal(M.relayAuthor('The answer from john: no'), null);
-  assert.equal(M.relayAuthor(''), null);
-  assert.equal(M.relayAuthor(null), null);
-});
-
 test('members: the chat agent first, colleagues once each, strangers left out', () => {
   const agents = new Set(['foreman', 'john', 'ann', 'ops']);
   assert.deepEqual(M.chatMembers('foreman', ['john', 'ann', 'John', 'bob', 'foreman', 'ops'], (s) => agents.has(s)),
@@ -120,4 +112,35 @@ test('a newer message moves a row; an older or unknown time does not', () => {
   assert.equal(M.newerThan('2026-10-15T09:00:00Z', '2026-10-15T10:00:00Z'), false);
   assert.equal(M.newerThan('2026-10-15T09:00:00Z', null), true);
   assert.equal(M.newerThan(null, '2026-10-15T10:00:00Z'), false);
+});
+
+test('@name in a message: only an agent of this node, never a mail address', () => {
+  const agents = new Set(['theo', 'milo']);
+  const is = (s) => agents.has(s);
+  assert.deepEqual(M.atSpans('Milo, ask @theo how many.', is),
+    [{ text: 'Milo, ask ' }, { text: '@theo', at: 'theo' }, { text: ' how many.' }]);
+  assert.deepEqual(M.atSpans('@Milo and @nobody', is),
+    [{ text: '@Milo', at: 'milo' }, { text: ' and @nobody' }]);
+  assert.deepEqual(M.atSpans('mail theo@example.com or @theo.', is),
+    [{ text: 'mail theo@example.com or ' }, { text: '@theo', at: 'theo' }, { text: '.' }]);
+  assert.deepEqual(M.atSpans('no names here', is), [{ text: 'no names here' }]);
+  assert.deepEqual(M.atSpans('', is), []);
+});
+
+test('a turn\'s answer is the chat agent\'s, never a colleague\'s answer that came first (D7)', () => {
+  const msgs = [
+    { role: 'user', content: 'ask @theo about gin', kind: 'turn' },
+    { role: 'assistant', content: '5,091 bottles.', kind: 'relay', author: 'theo' },
+    { role: 'assistant', content: 'Theo says 5,091.', kind: 'turn' },
+  ];
+  assert.equal(M.replyFor(msgs, { text: 'ask @theo about gin' }).content, 'Theo says 5,091.');
+  assert.equal(M.replyFor(msgs.slice(0, 2), { text: 'ask @theo about gin' }), null,
+    'no answer of its own yet: still waiting, not the colleague\'s');
+  const two = [
+    { role: 'user', content: 'a', kind: 'turn' }, { role: 'user', content: 'b', kind: 'turn' },
+    { role: 'assistant', content: 'A', kind: 'turn' }, { role: 'assistant', content: 'B', kind: 'turn' },
+  ];
+  assert.equal(M.replyFor(two, { text: 'b' }).content, 'B');
+  assert.equal(M.replyFor(two, { text: 'b', base: 1 }).content, 'B');
+  assert.equal(M.replyFor([], { text: 'x' }), null);
 });

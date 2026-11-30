@@ -1009,6 +1009,15 @@ def agent_stop(slug: Annotated[str, PathParam(min_length=2, max_length=41)],
     return {"ok": gateway == "ok", **result}
 
 
+def _runtime_changed(cur, slug: str, event_type: str, **payload) -> None:
+    """Say that an agent's runtime state changed. Every open page shows who works
+    (event_stream.py) and reads the state again on an agent event: a wake had one
+    (agent.woken), its end and a breakdown none, so a chat kept saying "working"
+    (task 590). The actor is the state machine that changed it, whoever asked."""
+    emit(cur, actor="system:agent-runtime", event_type=event_type,
+         entity_type="agent", entity_id=slug, payload=payload)
+
+
 class RuntimeAction(BaseModel):
     action: str                 # claim | unhand | release | broken | budget_suspend
     ref: str | None = None
@@ -1076,12 +1085,15 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
             # says whether work arrived mid-run and the flag was therefore left
             # standing, rather than a flat ok.
             cur.execute("SELECT sn_core.release_agent(%s) AS still_pending", (slug,))
-            return {"ok": True, "still_pending": bool(cur.fetchone()["still_pending"])}
+            still = bool(cur.fetchone()["still_pending"])
+            _runtime_changed(cur, slug, "agent.released", ref=body.ref)
+            return {"ok": True, "still_pending": still}
         if body.action == "broken":
             cur.execute("INSERT INTO sn_core.agent_runtime (agent_slug,status,last_error,updated_at) "
                         "VALUES (%s,'broken',%s,now()) ON CONFLICT (agent_slug) DO UPDATE SET "
                         "status='broken', last_error=EXCLUDED.last_error, updated_at=now()",
                         (slug, body.error))
+            _runtime_changed(cur, slug, "agent.broken", error=body.error)
             # Nobody is asked for this agent's work any more, and nothing else says so.
             cur.execute("SELECT title, tenant_id FROM sn_config.agents WHERE slug = %s", (slug,))
             a = cur.fetchone()
@@ -1104,6 +1116,7 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
                 "  current_ref=NULL, last_error=NULL, updated_at=now()",
                 (slug, reset_at),
             )
+            _runtime_changed(cur, slug, "agent.released", budget_suspended_until=reset_at)
             # atomically claim the exhaustion notification for any
             # hard-limit budget that is over its limit and has not yet been notified
             # this period. First runner to call wins; others get notification_claimed=false.
@@ -1251,7 +1264,9 @@ def agents_with_pending_work():
             "          WHERE d.id::text = COALESCE(m.metadata->>'desk_id', "
             "                                      substr(m.metadata->'origin'->>'conversation', 6))) AS chat_agent, "
             "         COALESCE((m.metadata->>'kind' = 'chat' AND m.metadata->>'reason' = 'mentioned') "
-            "                  OR m.metadata->>'source' = 'reminder', false) AS direct "
+            "                  OR m.metadata->>'source' = 'reminder', false) AS direct, "
+            #  the answer to the agent's own @question in a chat (task 590)
+            "         COALESCE(m.metadata->>'answers_your_chat_question' = 'true', false) AS answers_your_chat_question "
             "  FROM sn_core.messages m "
             "  JOIN sn_core.message_state ms ON ms.message_id=m.id AND ms.status='new' "
             "  JOIN sn_config.agents a ON a.slug=m.recipient "
@@ -1259,7 +1274,7 @@ def agents_with_pending_work():
             "    AND a.enabled AND a.archived_at IS NULL "
             "  UNION "
             "  SELECT a.slug, m.id, true AS person, m.sender, m.content, false, NULL, "
-            "         ms.handed_at, ms.handed_count, ms.tags, NULL, NULL, false FROM sn_core.messages m "
+            "         ms.handed_at, ms.handed_count, ms.tags, NULL, NULL, false, false FROM sn_core.messages m "
             "  JOIN sn_core.message_state ms ON ms.message_id=m.id AND ms.status='new' "
             "  JOIN sn_config.channels c ON c.slug=m.channel_type "
             "  JOIN sn_config.agent_channels ac ON ac.channel_id=c.id AND ac.instance_ref=m.recipient AND ac.enabled "
@@ -1287,7 +1302,7 @@ def agents_with_pending_work():
             # them to the agent in the wake, since it cannot read the agent's
             # inbox itself (an agent identity is taken only on the unix socket).
             "         json_agg(json_build_object('id', mid, 'sender', sender, 'content', content, 'desk', desk, 'owner', owner, "
-            "                                    'chat_agent', chat_agent, 'direct', direct) "
+            "                                    'chat_agent', chat_agent, 'direct', direct, 'answers_your_chat_question', answers_your_chat_question) "
             "                  ORDER BY mid) FILTER (WHERE mention) AS mentions "
             "  FROM pend GROUP BY agent"
             # The second half of the signal. Messages are not the only

@@ -32,6 +32,7 @@ EXPECTED = {
     ("GET", "/api/desks/unread"): ("desks.read", False),
     ("POST", "/api/desks/{desk_id}/mentions"): ("messages.send", False),
     ("GET", "/api/desks/{desk_id}/waiting"): ("desks.read", False),
+    ("GET", "/api/desks/{desk_id}/tail"): ("internal.desks.tail.read", False),
 }
 
 

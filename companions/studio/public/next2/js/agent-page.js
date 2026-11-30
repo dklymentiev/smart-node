@@ -89,7 +89,7 @@
     const turn = ((D.con || {}).turns || [])[0];
     if (!turn) return empty('Free. Waiting for the next request.');
     const step = (turn.steps || []).slice(-1)[0];
-    const doing = turn.action ? doingWords(turn.action + (turn.detail ? ': ' + turn.detail : '')) : step ? plainStep(step.text) : 'Thinking';
+    const doing = turn.kind === 'compacting' ? 'Compacting context' : turn.action ? doingWords(turn.action + (turn.detail ? ': ' + turn.detail : '')) : step ? plainStep(step.text) : 'Thinking';
     const conv = String(turn.conversation || ''), desk = conv.includes(':desk:') ? conv.split(':desk:')[1] : '';
     // a wake for a chat runs outside the chat; the message it took is the seen one
     const taken = (D.queue || []).find((x) => x.seen && x.what === 'chat');
@@ -132,7 +132,7 @@
     // which the person asked for ... 22:50: <text>"); a person needs the text
     const pv = reminderText(String(e.preview || '').replace(/\s+/g, ' ').trim());
     const x = e.type || '';
-    if (x.startsWith('auth.') || x === 'agent.turn_started' || x === 'agent.turn_completed' || x === 'agent.woken') return null;
+    if (x.startsWith('auth.') || x === 'agent.turn_started' || x === 'agent.turn_completed' || x === 'agent.woken' || x === 'agent.released') return null;
     if (x === 'tool.invoked') return { t: toolDoing(e.op || 'a tool') };
     if (x === 'tool.failed') return { t: `Could not: ${toolDoing(e.op || 'a tool')}`, s: e.error || '' };
     if (x === 'message.inbound') {
@@ -183,7 +183,7 @@
     const turn = ((D.con || {}).turns || [])[0];
     if (!turn) return null;
     const step = (turn.steps || []).slice(-1)[0];
-    const doing = turn.action ? doingWords(turn.action + (turn.detail ? ': ' + turn.detail : '')) : step ? plainStep(step.text) : 'Thinking';
+    const doing = turn.kind === 'compacting' ? 'Compacting context' : turn.action ? doingWords(turn.action + (turn.detail ? ': ' + turn.detail : '')) : step ? plainStep(step.text) : 'Thinking';
     const conv = String(turn.conversation || ''), desk = conv.includes(':desk:') ? conv.split(':desk:')[1] : '';
     const taken = (D.queue || []).find((x) => x.seen && x.what === 'chat');
     const to = desk || (taken && taken.desk) || '', chat = desk ? deskTitle(desk) : taken ? taken.chat : '';

@@ -79,13 +79,13 @@ test('a chat mention reaches the colleagues; a message for colleagues only skips
     mentions.length = 0;
     assert.equal((await post('/reply', { agent: 'bob', message: 'hi' })).status, 404);
 
-    // A mention inside an ordinary message: the colleague is told, and the chat's
-    // agent still gets the message.
+    // A mention inside an ordinary message: the message goes to the chat, and the
+    // node calls @ann where it records it (2026-11-27: the Studio called her as
+    // well, and the chat's agent, told only the text, called her again).
     mentions.length = 0;
     const c = await post('/chat', { message: 'Foreman, ask @ann and @foreman about it' });
     assert.equal(c.status, 200);
-    assert.equal(c.headers.get('x-sn-mentioned'), 'ann');
-    assert.deepEqual(mentions.map((m) => [m.agent, !!m.direct]), [['ann', false], ['foreman', false]]);
+    assert.deepEqual(mentions, []);
     assert.equal(brinCalls.length, 1);
 
     // A chat message that starts with @colleague: for the colleagues only, as a
@@ -113,4 +113,12 @@ test('a chat mention reaches the colleagues; a message for colleagues only skips
     await close(brin);
     rmSync(avatars, { recursive: true, force: true });
   }
+});
+
+
+test('the Studio makes no @call of its own in an ordinary message', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(serverJs, 'utf8');
+  assert.doesNotMatch(src, /function writeMention/);
+  assert.doesNotMatch(src, /X-SN-Mentioned/);
 });

@@ -64,10 +64,19 @@ _CANCEL_TOMBSTONES: Dict[tuple, Dict[str, Any]] = {}
 _CANCEL_TTL = 600
 
 
+def _chat_of(conversation) -> tuple:
+    """(agent, desk id) of a chat session's conversation: "<agent>:desk:<id>",
+    or "desk:<id>" with no agent named; (None, None) for anything else. The one
+    reading here (code review, 2026-11-27)."""
+    head, sep, desk = str(conversation or "").rpartition("desk:")
+    if not sep or not desk:
+        return None, None
+    return (head[:-1] if head.endswith(":") else None) or None, desk
+
+
 def _desk_from_session(sess: dict) -> Optional[str]:
     metadata = sess.get("metadata") or {}
-    conversation = str(metadata.get("conversation") or metadata.get("user") or "")
-    return conversation.rsplit("desk:", 1)[-1] if "desk:" in conversation else None
+    return _chat_of(metadata.get("conversation") or metadata.get("user"))[1]
 
 
 def _prune_cancel_tombstones() -> None:
@@ -408,6 +417,110 @@ async def _complete_turn_async(
     }
 
 
+#: What a chat shows for a turn that died: the person needs to know it ended,
+#: not what killed it (that goes to the journal as turn.failed).
+_ERRORED_TURN_LINE = "This turn ended with an error before an answer was ready."
+#: What a chat shows for a message the person took back while it was queued.
+_CANCELLED_TURN_LINE = "Cancelled before the agent read it."
+
+
+def _turn_record(req: "SendMessageRequest", sess: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Where the end of this turn goes on the bus, or None.
+
+    Only a chat session that the caller gave the person's bus message for: the
+    gateway does not invent a chat row for a runner wake or a maintenance send."""
+    if req.bus_message_id is None:
+        return None
+    agent, desk = _chat_of((sess.get("metadata") or {}).get("conversation"))
+    if not (agent and desk):
+        return None
+    return {"answering": int(req.bus_message_id), "desk": desk, "agent": agent}
+
+
+#: Person messages (bus ids) dropped because their session was retired by a
+#: context handoff while they waited (D1, task 590 review). The caller that got
+#: a 409 sends them again at once; one that already had its 202 learns of it
+#: here: brin's watcher reads the list next to the desks in progress, sends the
+#: message again, or writes "not delivered". Kept for ten minutes, and gone as
+#: soon as the same message is sent again.
+_UNDELIVERED: Dict[int, float] = {}
+_UNDELIVERED_TTL_S = 600.0
+
+
+def _undelivered() -> List[int]:
+    cut = time.monotonic() - _UNDELIVERED_TTL_S
+    for bus_id in [b for b, at in _UNDELIVERED.items() if at < cut]:
+        _UNDELIVERED.pop(bus_id, None)
+    return sorted(_UNDELIVERED)
+
+
+def _sent_again(bus_id: Optional[int]) -> None:
+    if bus_id is not None:
+        _UNDELIVERED.pop(int(bus_id), None)
+
+
+#: Tries for one turn record, and the timeout of each: the answer is the chat of
+#: record and a hiccup must not lose it, but the session's next turn waits.
+_RECORD_ATTEMPTS = 3
+_RECORD_TIMEOUT_S = 10.0
+
+
+async def _post_record_webchat(body: Dict[str, Any]) -> bool:
+    """POST one record to core-api; True when it was taken. Retried briefly: the
+    answer is the chat of record, a hiccup must not lose it."""
+    if not _CORE_API_URL:
+        logger.error("the end of a chat turn cannot be written: CORE_API_URL is not set")
+        return False
+    import httpx as _httpx
+    import core_api_proof
+    for attempt in range(_RECORD_ATTEMPTS):
+        try:
+            async with _httpx.AsyncClient(timeout=_RECORD_TIMEOUT_S) as client:
+                # As ITSELF, like its prompt reads: the service credential,
+                # nobody acted for (not the owner-notice proof).
+                r = await client.post(
+                    f"{_CORE_API_URL}/api/messages/record-webchat",
+                    headers=core_api_proof.service_headers(), json=body)
+            if r.status_code == 200 and (r.json() or {}).get("ok"):
+                return True
+            logger.warning("record-webchat refused the end of a turn: %s %s",
+                           r.status_code, r.text[:200])
+            return False
+        except Exception as exc:  # noqa: BLE001 -- retried, then logged
+            logger.warning("record-webchat attempt %d failed: %s", attempt + 1, exc)
+            if attempt < _RECORD_ATTEMPTS - 1:
+                await asyncio.sleep(1 + attempt * 2)
+    return False
+
+
+async def _record_turn_end(record: Optional[Dict[str, Any]], state: str, text: str,
+                           tools: Optional[List[str]] = None) -> None:
+    """Write the answer to the person's message. Never raises: the turn's result
+    is already decided, and a failure here is logged for the operator."""
+    if not record:
+        return
+    body = {"session_id": record["desk"], "agent": record["agent"],
+            "answering": record["answering"], "turn_state": state,
+            # The error line is for an errored turn only: a completed turn may
+            # have answered through its tools and a stop may come before any
+            # word (D2, task 590 review). core-api records those as they are.
+            "turns": [{"role": "assistant",
+                       "text": text or (_ERRORED_TURN_LINE if state == "errored" else "")}]}
+    if tools is not None:
+        body["tools"] = tools
+    try:
+        if not await _post_record_webchat(body):
+            logger.error("the end of a chat turn is not on the bus: desk=%s answering=%s",
+                         record["desk"], record["answering"])
+    except Exception:  # noqa: BLE001
+        logger.exception("recording the end of a chat turn failed")
+
+
+def _end_state(result: Dict[str, Any]) -> str:
+    outcome = result.get("outcome")
+    return {"ok": "completed", "stopped": "stopped"}.get(outcome, "errored")
+
+
 async def _run_queued_turn_async(
     session_id: str,
     backend,
@@ -415,6 +528,7 @@ async def _run_queued_turn_async(
     user_msg_id: int,
     result_future: "asyncio.Future[Dict[str, Any]]",
     pending: Optional[Dict[str, Any]] = None,
+    record: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Run one turn under the session's turn claim, then do its maintenance.
 
@@ -474,6 +588,13 @@ async def _run_queued_turn_async(
             )
             if not result_future.done():
                 result_future.set_result(result)
+            # The answer is the chat of record: on the bus before the
+            # maintenance below, which can take minutes (task 590).
+            state = _end_state(result)
+            said = (result.get("response") or {}).get("content") or ""
+            called = [c.get("name") for c in ((result.get("response") or {}).get("tool_calls") or [])
+                      if isinstance(c, dict) and c.get("name")]
+            await _record_turn_end(record, state, said, called)
 
             if result.get("stopped_by") == "turn_seconds":
                 return
@@ -492,9 +613,14 @@ async def _run_queued_turn_async(
             )
     except Exception as exc:
         if not result_future.done():
-            result_future.set_exception(exc)
+            # On the bus before the caller hears of it: brin writes its own line
+            # for a failure it is told of, and the first end written is kept.
             if not isinstance(exc, SessionRetiredError):
                 _record_turn_failure(session_id, exc)
+                await _record_turn_end(record, "errored", "")
+            elif record:
+                _UNDELIVERED[int(record["answering"])] = time.monotonic()
+            result_future.set_exception(exc)
         else:
             # The answer was already delivered; this is maintenance failing.
             # context_handoff audits its own failures, so a log line is enough.
@@ -646,6 +772,14 @@ class SendMessageRequest(BaseModel):
     )
     tool_call_id: Optional[str] = None
     client_turn_id: Optional[uuid.UUID] = None
+    bus_message_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "The person's message on the bus (sn_core.messages), written by the "
+            "caller before the turn. On a chat session the gateway writes the "
+            "answer to it when the turn ends, however long it ran."
+        ),
+    )
 
 
 class CancelQueuedRequest(BaseModel):
@@ -886,6 +1020,14 @@ async def list_desks_in_progress():
                           "session_id": sid, "in_progress": True, "can_steer": False,
                           "action": None, "elapsed": 0})
             seen.add(sid)
+    _describe_queued(items)
+    return {"desks": items, "undelivered": _undelivered()}
+
+
+def _describe_queued(items: List[Dict[str, Any]]) -> None:
+    """What waits behind each listed turn. A queued turn names its person's row
+    twice: in the transcript (message_id) and on the bus (bus_message_id), which
+    is what the chat's rows carry since task 590."""
     for item in items:
         item["queued"] = _queued_turns(item["session_id"])
         item["running_turn_id"] = next(
@@ -894,11 +1036,12 @@ async def list_desks_in_progress():
             None,
         )
         item["queued_turns"] = [
-            {"client_turn_id": p["client_turn_id"], "message_id": p["message_id"]}
+            {"client_turn_id": p["client_turn_id"], "message_id": p["message_id"],
+             **({"bus_message_id": p["bus_message_id"]}
+                if p.get("bus_message_id") is not None else {})}
             for p in _PENDING_TURNS.values()
             if p["session_id"] == item["session_id"] and p["state"] == "queued"
         ]
-    return {"desks": items}
 
 
 class AgentStopRequest(BaseModel):
@@ -1062,6 +1205,11 @@ async def cancel_queued_desk_turn(req: CancelQueuedRequest):
         _CANCEL_TOMBSTONES[key] = {"status": "cancelled", "expires": time.monotonic() + _CANCEL_TTL}
         _PENDING_TURNS.pop(key, None)
         pending["task"].cancel()
+        # The gateway owns the turn to its end, this one too: brin may have had
+        # its 202 long ago (code review, 2026-11-27). Written beside the answer.
+        _end = asyncio.create_task(_record_turn_end(pending.get("record"), "cancelled",
+                                                    _CANCELLED_TURN_LINE))
+        _end.add_done_callback(_log_turn_task_error)
         return {"status": "cancelled"}
     _CANCEL_TOMBSTONES[key] = {"status": "pending", "expires": time.monotonic() + _CANCEL_TTL}
     return {"status": "pending"}
@@ -1198,6 +1346,9 @@ async def send_message(session_id: str, req: SendMessageRequest):
         cancelled = _CANCEL_TOMBSTONES.get(key)
         if cancelled and cancelled["status"] in ("pending", "cancelled"):
             cancelled["status"] = "cancelled"
+            _end = asyncio.create_task(_record_turn_end(_turn_record(req, sess), "cancelled",
+                                                        _CANCELLED_TURN_LINE))
+            _end.add_done_callback(_log_turn_task_error)
             return {"cancelled": True}
 
     # Stage 6: pre-send budget check. Blocks immediately if any HARD-limit
@@ -1258,17 +1409,19 @@ async def send_message(session_id: str, req: SendMessageRequest):
     # instead of being refused.
     result_future: "asyncio.Future[Dict[str, Any]]" = asyncio.get_running_loop().create_future()
     pending = None
+    record = _turn_record(req, sess)
+    _sent_again(req.bus_message_id)
     if key:
-        conversation = str((sess.get("metadata") or {}).get("conversation") or "")
-        agent = conversation.split(":desk:", 1)[0] if ":desk:" in conversation else None
+        agent = _chat_of((sess.get("metadata") or {}).get("conversation"))[0]
         pending = {"desk_id": desk_id, "client_turn_id": client_turn_id,
                    "session_id": session_id, "message_id": user_msg_id,
+                   "bus_message_id": req.bus_message_id,
                    "agent": agent, "future": result_future,
-                   "state": "queued", "counted": False}
+                   "state": "queued", "counted": False, "record": record}
         _PENDING_TURNS[key] = pending
     turn_task: asyncio.Task = asyncio.create_task(
         _run_queued_turn_async(
-            session_id, backend, req.content, user_msg_id, result_future, pending,
+            session_id, backend, req.content, user_msg_id, result_future, pending, record,
         )
     )
     if pending:

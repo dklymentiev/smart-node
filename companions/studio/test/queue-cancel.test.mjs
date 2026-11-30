@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import vm from 'node:vm';
 
 const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'public/next2/js/app.js'), 'utf8');
 const source = src.match(/^async function cancelQueuedTurn\([\s\S]*?^}/m)?.[0];
 const requestSource = src.match(/^async function requestQueuedCancellation\([\s\S]*?^}/m)?.[0];
 const repaintSource = src.match(/^function paintQueuedHistoryControls\([\s\S]*?^}/m)?.[0];
 const removeSource = src.match(/^function removeCancelledTurn\([\s\S]*?^}/m)?.[0];
+// replyFor pairs through the chat shell model (one pairing rule, D7)
+const model = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'public/next2/js/chat-shell-model.js'), 'utf8');
+const win = {};
+vm.runInNewContext(model, { window: win });
 const replySource = src.match(/^function replyFor\([\s\S]*?^}/m)?.[0];
 assert.ok(source, 'queue cancellation handler exists');
 assert.ok(requestSource, 'gateway cancellation request exists');
@@ -21,9 +26,9 @@ test('cancelling the first identical message keeps the second reply findable', (
   const turns = [first, second];
   const owned = { 'desk-a': turns };
   const { removeCancelledTurn, replyFor } = new Function(
-    'deskTurns', '_turns', '_histLen', 'activeId', 'paintChatControls', 'paintDeskWork',
+    'deskTurns', '_turns', '_histLen', 'activeId', 'paintChatControls', 'paintDeskWork', 'window',
     `${removeSource}\n${replySource}\nreturn { removeCancelledTurn, replyFor };`,
-  )(() => turns, owned, {}, 'other-desk', () => {}, () => {});
+  )(() => turns, owned, {}, 'other-desk', () => {}, () => {}, win);
   const stored = [
     { role: 'user', content: 'same text' },
     { role: 'assistant', content: 'second answer' },

@@ -189,5 +189,42 @@ class WakeLanguageTest(unittest.TestCase):
         self.assertTrue(runner.WAKE.isascii(), runner.WAKE)
 
 
+
+class GoOnWakeTest(unittest.TestCase):
+    """An agent that asked a colleague with @ in a chat is woken by the answer;
+    the work wake told it "a message that asks nothing of you needs no answer",
+    and it ended its turn without going on (owner's demo, 2026-11-26)."""
+
+    def test_the_answer_to_its_own_question_wakes_it_to_go_on_in_the_chat(self):
+        batch = [{"id": 9, "sender": "theo", "content": "5,091 bottles.", "direct": False,
+                  "answers_your_chat_question": True}]
+        text = runner._wake_text(batch, {"desk": "d1", "chat_agent": None})
+        self.assertIn("go on with what the person asked", text.lower())
+        self.assertIn("inbox_reply", text)
+        self.assertIn("already in the chat", text)
+        self.assertNotIn("needs no answer", text)
+        self.assertIn("#9 from theo", text)
+
+    def test_other_colleague_mail_keeps_the_work_wake(self):
+        batch = [{"id": 9, "sender": "theo", "content": "a draft", "direct": False}]
+        self.assertIn("needs no answer", runner._wake_text(batch, {"desk": "d1"}))
+
+
+class GoOnInAMixedBatchTest(unittest.TestCase):
+    """The go-on wake was chosen for a whole batch: with a draft beside the
+    answer, the work wake's "asks nothing of you ... end your turn" came back
+    for the answer too (code review, 2026-11-27). The answer is marked itself."""
+
+    def test_the_answer_is_marked_and_excepted_beside_other_work(self):
+        batch = [{"id": 9, "sender": "theo", "content": "5,091 bottles.", "direct": False,
+                  "answers_your_chat_question": True},
+                 {"id": 10, "sender": "jess", "content": "a draft", "direct": False}]
+        text = runner._wake_text(batch, {"desk": "d1", "chat_agent": "milo"})
+        nine = text[text.index("#9 from theo"):text.index("#10 from jess")]
+        self.assertIn(runner.GO_ON_MARK, nine)
+        self.assertNotIn(runner.GO_ON_MARK, text[text.index("#10 from jess"):])
+        self.assertIn("except the answer to your own question", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,9 @@ def query(sql, args=()):
 # and access.read (super-admin each): 136 + 4 permissions, 289 + 5 grants.
 # Then agents.memory.read/forget and admin.agent_memory (super-admin, admin) and
 # reminders.read/write (super-admin, admin, user): 140 + 5, 294 + 12.
-assert query("SELECT count(*) FROM sn_config.permissions") == 146
+# 147 since task 590: internal.desks.tail.read (a chat's tail for its agent's
+# next turn, node service only)
+assert query("SELECT count(*) FROM sn_config.permissions") == 147
 assert query("SELECT count(*) FROM sn_config.role_permissions") == 306
 assert query("SELECT count(*) FROM sn_config.permissions WHERE name IN ('knowledge.read', 'knowledge.write', 'projects.read', 'projects.write', 'projects.members.write', 'projects.reprovision', 'projects.archive', 'users.read', 'messages.read', 'messages.send', 'desks.read', 'attachments.read') AND object_axis = 'none'") == 12
 assert query("SELECT count(*) FROM sn_core.actor_roles WHERE role='super-admin'") == 1

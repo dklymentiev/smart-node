@@ -35,6 +35,38 @@ _desk_owner: dict[str, tuple[int, int] | None] = {}
 WAKE_TYPES = {"message.inbound", "agent.wake_requested", "reminder.sent"}
 _wakers: set[asyncio.Queue] = set()
 
+# Readers that missed events (planner task 587). A dropped event used to be
+# silent: the page's socket stayed healthy, so it never read again and showed a
+# chat as working long after it had stopped. A reader that missed anything is
+# marked here, and its stream handler ends the stream; the Studio's socket then
+# closes and the page reconnects and reads everything once.
+_lagged: set[asyncio.Queue] = set()
+# Put on a lagged queue that has room, so a reader waiting on it wakes now.
+RESYNC = {"type": "stream.resync"}
+
+
+def _lag(q: asyncio.Queue) -> None:
+    _lagged.add(q)
+    try:
+        q.put_nowait(RESYNC)
+    except asyncio.QueueFull:
+        pass    # a full queue wakes its reader anyway
+
+
+def lagged(q: asyncio.Queue) -> bool:
+    """True once, if this reader missed events since it was last asked."""
+    if q in _lagged:
+        _lagged.discard(q)
+        return True
+    return False
+
+
+def _reconnected() -> None:
+    """The listener was down: what was written meanwhile is lost to everyone."""
+    for subs in list(_subscribers.values()):
+        for q in list(subs):
+            _lag(q)
+
 
 def subscribe_wakes() -> asyncio.Queue:
     q: asyncio.Queue = asyncio.Queue(maxsize=64)
@@ -56,6 +88,7 @@ def unsubscribe(tenant_id: int, user_id: int, q: asyncio.Queue) -> None:
     subs = _subscribers.get((tenant_id, user_id))
     if subs:
         subs.discard(q)
+        _lagged.discard(q)
         if not subs:
             _subscribers.pop((tenant_id, user_id), None)
 
@@ -113,19 +146,20 @@ def _deliver(conn, payload: str) -> None:
                     try:
                         q.put_nowait(ev)
                     except asyncio.QueueFull:
-                        pass
+                        _lag(q)
         return
     owner = _owner(conn, desk)
     for q in _subscribers.get(owner, ()) if owner else ():
         try:
             q.put_nowait({"id": note.get("id"), "type": note.get("type"), "desk": desk})
         except asyncio.QueueFull:
-            pass  # a stalled reader misses events; its page reloads on reconnect
+            _lag(q)  # a stalled reader misses events: end its stream so its page reads again
 
 
 async def listen_loop() -> None:
     """Run for the life of the process; reconnect after a dropped connection."""
     loop = asyncio.get_running_loop()
+    first = True
     while True:
         conn = None
         try:
@@ -134,6 +168,9 @@ async def listen_loop() -> None:
             with conn.cursor() as cur:
                 cur.execute(f"LISTEN {CHANNEL}")
             log.info("listening on %s", CHANNEL)
+            if not first:
+                _reconnected()   # what was written while we were away is lost to every reader
+            first = False
             ready = asyncio.Event()
             loop.add_reader(conn.fileno(), ready.set)
             try:
