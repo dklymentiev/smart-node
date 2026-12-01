@@ -196,8 +196,11 @@ check("the router: POST approve/modify/reject; modify and reject need a note; a 
 # 7. the Studio -------------------------------------------------------------------
 a = open(f"{D}/app.js").read(); s = open(f"{D}/server.js").read()
 gd = a[a.find("async function gateDecide"):][:2500]
+# one request records a decision, for the task page and the Approvals page alike
+pd = a[a.find("async function postTaskDecision"):][:800]
 check("the Studio posts the decision to the planner's door and never PATCHes approved_at",
-      "/api/tasks/${encodeURIComponent(id)}/${decision}" in gd and "approved_at" not in gd
+      "/api/tasks/${encodeURIComponent(id)}/${decision}" in pd and "method: 'POST'" in pd
+      and "postTaskDecision(id, decision," in gd and "approved_at" not in gd + pd
       and 'id="tdModify"' in a)
 check("the Studio server proxies approve, modify and reject",
       "for (const decision of ['approve', 'modify', 'reject'])" in s and "/api/v1/tasks/" in s)

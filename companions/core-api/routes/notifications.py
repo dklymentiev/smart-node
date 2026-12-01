@@ -345,16 +345,7 @@ def notify(
                 sent.append(slug)
 
             elif slug == "telegram":
-                ext = email.utils.make_msgid(domain=_NODE_DOMAIN)
-                meta = {"source": "notify"}
-                cur.execute(
-                    "INSERT INTO sn_core.messages "
-                    "  (channel_type, channel_id, external_id, thread_id, direction, "
-                    "   sender, recipient, content, content_type, metadata, tenant_id) "
-                    "VALUES ('telegram', %s, %s, %s, 'outbound', %s, %s, %s, 'text/plain', %s, %s)",
-                    (_TELEGRAM_SENDER, ext, address, _TELEGRAM_SENDER, address, text,
-                     Json(meta), user["tenant_id"]),
-                )
+                queue_telegram(cur, address, text, user["tenant_id"])
                 sent.append(slug)
 
             elif slug == "slack":
@@ -377,6 +368,25 @@ def notify(
                             slug, user["id"])
 
     return {"sent": sent, "refused": refused, "user_id": user["id"], "woke": woke}
+
+
+def queue_telegram(cur, address: str, text: str, tenant_id: int,
+                   sender: str = _TELEGRAM_SENDER, agent: str | None = None) -> None:
+    """One outbound Telegram row to a person's chat; the communication
+    outbound-pass sends it. From the node's bot, or from an agent's own bot
+    (sender, with agent named: the contact gate then checks that agent's grant
+    to the person, as for any message the agent writes). The cursor's
+    transaction holds it."""
+    cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
+    ext = email.utils.make_msgid(domain=_NODE_DOMAIN)
+    meta = {"source": "notify", **({"agent": agent} if agent else {})}
+    cur.execute(
+        "INSERT INTO sn_core.messages "
+        "  (channel_type, channel_id, external_id, thread_id, direction, "
+        "   sender, recipient, content, content_type, metadata, tenant_id) "
+        "VALUES ('telegram', %s, %s, %s, 'outbound', %s, %s, %s, 'text/plain', %s, %s)",
+        (sender, ext, address, sender, address, text, Json(meta), tenant_id),
+    )
 
 
 _TASK_WAKE_REASONS = {

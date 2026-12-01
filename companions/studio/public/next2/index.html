@@ -42,6 +42,7 @@
           <div class="agent" id="navDash" title="Dashboard"><i data-lucide="layout-dashboard"></i><span>Dashboard</span></div>
           <div class="agent" id="navCalendar" title="Calendar"><i data-lucide="calendar"></i><span>Calendar</span></div>
           <div class="agent" id="navChats" title="Chats"><i data-lucide="messages-square"></i><span>Chats</span></div>
+          <div class="agent" id="navApprovals" title="Approvals"><i data-lucide="badge-check"></i><span>Approvals</span></div>
           <div class="agent" id="navDocs" title="Documents" data-needs="documents"><i data-lucide="file-text"></i><span>Documents</span></div>
           <div class="agent" id="navAgents" title="Agents"><i data-lucide="users"></i><span>Agents</span></div>
           <div class="agent" id="navWorkflows" title="Workflows" data-needs="workflows"><i data-lucide="git-branch"></i><span>Workflows</span></div>
@@ -194,6 +195,10 @@
     <!-- Settings: the owner's notification channels and the node panel, on the
          kit's page grammar as the agent page -->
     <!-- a path whose module is not on this node -->
+    <section class="agentsv apv" id="approvalsView" style="display:none">
+      <div class="tasksv__bar"><div class="tasksv__head"><h1 class="tasksv__title">Approvals</h1></div></div>
+      <div class="apv-body" id="apvBody"></div>
+    </section>
     <section class="agp" id="missingView" style="display:none">
       <div class="sn-page">
         <div class="sn-page__head"><h1 class="sn-page__title" id="missingT"></h1></div>
@@ -319,6 +324,7 @@
   <nav class="sn-tabbar" id="tabbar" aria-label="Sections">
     <button type="button" class="sn-tabbar__i" data-for="#navDash"><i data-lucide="layout-dashboard"></i><span>Dashboard</span></button>
     <button type="button" class="sn-tabbar__i" data-for="#navChats"><i data-lucide="messages-square"></i><span>Chats</span></button>
+    <button type="button" class="sn-tabbar__i" data-for="#navApprovals"><i data-lucide="badge-check"></i><span>Approvals</span></button>
     <button type="button" class="sn-tabbar__i" data-for="#navCalendar"><i data-lucide="calendar"></i><span>Calendar</span></button>
     <button type="button" class="sn-tabbar__i" data-for="#navAgents"><i data-lucide="users"></i><span>Agents</span></button>
     <button type="button" class="sn-tabbar__i" data-for="#navSettings"><i data-lucide="settings"></i><span>Settings</span></button>
@@ -355,5 +361,7 @@
 <script src="/next2/js/chat-unread.js?v=__V__"></script>
 <script src="/next2/js/calendar.js?v=__V__"></script>
 <script src="/next2/js/agent-page.js?v=__V__"></script>
+<script src="/hitl/hitl-form.js?v=__V__"></script>
+<script src="/next2/js/approvals.js?v=__V__"></script>
 </body>
 </html>

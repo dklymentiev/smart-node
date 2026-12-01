@@ -1,5 +1,5 @@
 """A chat's "working" state changes are journalled from the one place that
-owns it (planner task 587).
+owns it.
 
 The Studio shows a chat as working while the gateway's process table says a
 send is in flight on that chat's session, and only an event tells the page

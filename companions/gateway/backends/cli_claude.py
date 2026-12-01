@@ -352,7 +352,7 @@ def _journal_desk_work(session_id: str, in_progress: bool) -> None:
     turns (agent.turn_started / agent.turn_completed), but every other send on
     a chat's session -- the context handoff first among them -- journalled
     nothing, so a page that saw such a send running never heard that it ended
-    and showed "Thinking" over an idle agent (planner task 587). This is
+    and showed "Thinking" over an idle agent. This is
     written on both edges of EVERY send, from the place that owns the flag, so
     no send path can be missed. Only chat sessions: the event is the page's.
     """
@@ -391,7 +391,7 @@ def _bind_conversation(session_id: str, conversation: str) -> None:
     A session spawned inside send() (a respawn; after a runtime restart, every
     session) learns its chat here, after send() journalled its start edge for
     no chat at all. From this moment desks_in_progress() lists the chat as
-    working, so the start is journalled now (planner task 587).
+    working, so the start is journalled now.
     """
     known = _SESSION_CONVERSATION.get(session_id)
     _SESSION_CONVERSATION[session_id] = conversation
@@ -529,7 +529,7 @@ _TURN_STEPS: Dict[str, "deque"] = {}
 _TURN_STEP_SEQ: Dict[str, int] = {}
 _STEPS_MAX = 40
 _TURN_TEXT: Dict[str, str] = {}
-# What the model is on between tool calls (task 590): "thinking" with its latest
+# What the model is on between tool calls: "thinking" with its latest
 # reasoning line, or "writing" the answer; with the time it began, so a tool
 # call after it wins the line and the line after a tool wins it back.
 _TURN_PHASE: Dict[str, dict] = {}
@@ -719,7 +719,7 @@ def get_turn_activity(session_id: str) -> dict:
     now = time.monotonic()
     elapsed = int(now - started)
     # "turn" (the person's) or the maintenance it is ("compacting"): the page
-    # words the line by it (planner task 587)
+    # words the line by it
     work = turn_kinds.kind_of(session_id) or "turn"
     status = _TURN_STATUS.get(session_id)
     phase = _TURN_PHASE.get(session_id)
@@ -1322,7 +1322,7 @@ async def _spawn(model_suffix: str,
     ]
     # The answer as it is written, and the model's reasoning as it goes: the
     # chat shows what the agent is on every second or two, not only at tool
-    # calls (task 590). flint streams its own text_delta already.
+    # calls. flint streams its own text_delta already.
     if not is_flint:
         cmd.append("--include-partial-messages")
     # Tie the CLI's own session to the gateway session id: --session-id persists
@@ -2143,7 +2143,7 @@ class ClaudeCliBackend(SessionBackend):
                     # --include-partial-messages (claude CLI): reasoning and the
                     # answer as they come. The whole message follows and is what
                     # the turn's content is built from; this only feeds the
-                    # live line (task 590).
+                    # live line.
                     ev = data.get("event") or {}
                     d = ev.get("delta") or {}
                     if ev.get("type") == "content_block_delta":

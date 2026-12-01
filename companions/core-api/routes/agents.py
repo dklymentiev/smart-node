@@ -36,6 +36,7 @@ from lib import owner_alert
 from events_emit import emit
 from lib.system_chat import tell_owner
 from lib import agent_fs
+from lib import chat_reads
 from lib import default_grants
 from lib.channel_routing import block_ambiguous_inbound
 from schemas.agent import AgentCreate, AgentRead, AgentUpdate
@@ -1012,10 +1013,11 @@ def agent_stop(slug: Annotated[str, PathParam(min_length=2, max_length=41)],
 def _runtime_changed(cur, slug: str, event_type: str, **payload) -> None:
     """Say that an agent's runtime state changed. Every open page shows who works
     (event_stream.py) and reads the state again on an agent event: a wake had one
-    (agent.woken), its end and a breakdown none, so a chat kept saying "working"
-    (task 590). The actor is the state machine that changed it, whoever asked."""
+    (agent.woken), its end and a breakdown none, so a chat kept saying "working".
+    The actor is the state machine that changed it, whoever asked."""
     emit(cur, actor="system:agent-runtime", event_type=event_type,
          entity_type="agent", entity_id=slug, payload=payload)
+
 
 
 class RuntimeAction(BaseModel):
@@ -1066,8 +1068,12 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
                     cur.execute(
                         "UPDATE sn_core.message_state SET handed_at = now(), handed_ref = %s, "
                         "       handed_count = handed_count + 1 "
-                        " WHERE message_id = ANY(%s) AND status = 'new'",
+                        " WHERE message_id = ANY(%s) AND status = 'new' RETURNING message_id",
                         (body.ref, body.handed))
+                    # a chat's @calls among them: the person's messages they
+                    # carry are read now, not when the answer ends
+                    chat_reads.calls_taken(cur, slug, [r["message_id"] for r in cur.fetchall()],
+                                           body.ref)
             return {"claimed": claimed}
         if body.action == "unhand":
             # The wake of this claim failed before the agent saw anything: what it
@@ -1078,6 +1084,8 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
                 "       handed_at = CASE WHEN handed_count <= 1 THEN NULL ELSE handed_at END "
                 " WHERE handed_ref = %s AND handed_count > 0 AND status = 'new'",
                 (body.ref,))
+            if body.ref:
+                chat_reads.take_back(cur, slug, body.ref)
             return {"ok": True}
         if body.action == "release":
             # Same reasoning as claim: one implementation, in the database.
@@ -1265,7 +1273,7 @@ def agents_with_pending_work():
             "                                      substr(m.metadata->'origin'->>'conversation', 6))) AS chat_agent, "
             "         COALESCE((m.metadata->>'kind' = 'chat' AND m.metadata->>'reason' = 'mentioned') "
             "                  OR m.metadata->>'source' = 'reminder', false) AS direct, "
-            #  the answer to the agent's own @question in a chat (task 590)
+            #  the answer to the agent's own @question in a chat
             "         COALESCE(m.metadata->>'answers_your_chat_question' = 'true', false) AS answers_your_chat_question "
             "  FROM sn_core.messages m "
             "  JOIN sn_core.message_state ms ON ms.message_id=m.id AND ms.status='new' "

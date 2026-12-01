@@ -1536,7 +1536,7 @@ CREATE TABLE IF NOT EXISTS sn_core.messages (
 CREATE INDEX IF NOT EXISTS idx_messages_recipient
     ON sn_core.messages USING btree (recipient);
 
--- The chat's hot reads (task 590 review D8). The answer to a person's message is
+-- The chat's hot reads (D8, docs/chat-contract.md). The answer to a person's message is
 -- found by `answering` (one answer per message, record-webchat), and a chat's
 -- @calls by kind, reason and the chat they were made in (the once-per-direction
 -- rule, read receipts, the waiting list). Both filtered on metadata with no index.
@@ -1593,6 +1593,155 @@ BEGIN
     END IF;
 END
 $messages_pk$;
+
+-- Read receipts of a chat. One row per (person's message, agent):
+-- that agent was given the message at read_at. The single record of "read";
+-- the chat.message_read event only tells open pages to look again. Written by
+-- core-api alone (chat_reads.py) at the moment of handing: the gateway giving
+-- the chat's agent its turn, the agent's answer, a colleague's wake claiming
+-- the @call that carried the message. `ref` is the claim that wrote it: a wake
+-- that failed before the agent saw anything (unhand) takes its reads back.
+-- Created here with a one-time backfill from what the node recorded before
+-- (answers, the gateway's read events, taken @calls); a re-apply skips both.
+-- Here, below messages_pkey, for its reference to sn_core.messages.
+DO $$
+BEGIN
+    IF to_regclass('sn_core.message_reads') IS NOT NULL THEN
+        RETURN;
+    END IF;
+    CREATE TABLE sn_core.message_reads (
+        message_id bigint NOT NULL REFERENCES sn_core.messages(id) ON DELETE CASCADE,
+        agent text NOT NULL,
+        desk text NOT NULL,
+        read_at timestamptz NOT NULL DEFAULT now(),
+        ref text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (message_id, agent)
+    );
+    -- the person's messages: their web-chat turns, and a message sent to
+    -- colleagues only (the @call row that is its turn in the chat)
+    CREATE TEMP TABLE _person ON COMMIT DROP AS
+        -- never_seen: its turn was taken back, died, or was "not delivered",
+        -- and never answered since (lib/chat_reads.py NEVER_SEEN): the chat's
+        -- agent never read it, whatever later turns carried
+        SELECT m.id, m.thread_id AS conv, m.recipient, m.received_at,
+               (EXISTS (SELECT 1 FROM sn_core.messages c WHERE c.thread_id = m.thread_id
+                         AND c.channel_type = 'web-chat' AND c.direction = 'outbound'
+                         AND c.metadata->>'answering' = m.id::text
+                         AND (c.metadata->>'turn_state' IN ('cancelled', 'errored')
+                              OR c.metadata ? 'not_delivered'))
+                AND NOT EXISTS (SELECT 1 FROM sn_core.messages c WHERE c.thread_id = m.thread_id
+                         AND c.channel_type = 'web-chat' AND c.direction = 'outbound'
+                         AND c.metadata->>'answering' = m.id::text
+                         AND c.metadata->>'turn_state' IN ('completed', 'stopped')
+                         AND NOT (c.metadata ? 'not_delivered'))) AS never_seen
+          FROM sn_core.messages m
+         WHERE m.thread_id LIKE 'desk:%' AND m.channel_type = 'web-chat'
+           AND m.direction = 'inbound' AND m.metadata->>'source' = 'web-chat'
+           AND NOT EXISTS (SELECT 1 FROM sn_core.messages c
+                            WHERE c.thread_id = m.thread_id AND c.channel_type = 'web-chat'
+                              AND c.metadata->>'answering' = m.id::text
+                              AND c.metadata->>'turn_state' = 'cancelled')
+        UNION ALL
+        SELECT k.id, k.metadata->'origin'->>'conversation', k.recipient, k.received_at, false
+          FROM sn_core.messages k
+         WHERE k.metadata->>'kind' = 'chat' AND k.metadata->>'direct' = 'true'
+           AND k.metadata ? 'text'
+           AND k.metadata->'origin'->>'conversation' LIKE 'desk:%';
+    CREATE INDEX ON _person (conv, received_at);
+    INSERT INTO sn_core.message_reads (message_id, agent, desk, read_at, ref)
+    SELECT id, who, substr(conv, 6), min(at), 'backfill' FROM (
+        -- the chat's agent answered it or a later message (not a stop-gap
+        -- "not delivered", not a taken-back or errored turn)
+        SELECT p.id, p.conv, a.sender AS who, a.received_at AS at
+          FROM _person p JOIN sn_core.messages a
+            ON a.thread_id = p.conv AND a.channel_type = 'web-chat'
+           AND a.direction = 'outbound' AND a.metadata->>'source' = 'web-chat'
+           AND a.sender = p.recipient AND NOT p.never_seen
+           AND COALESCE(a.metadata->>'turn_state', 'completed') IN ('completed', 'stopped')
+           AND NOT (a.metadata ? 'not_delivered')
+           AND CASE WHEN a.metadata ? 'answering'
+                    THEN (a.metadata->>'answering')::bigint >= p.id
+                    ELSE a.received_at >= p.received_at END
+        UNION ALL
+        -- the gateway gave the chat's agent it or a later message
+        SELECT p.id, p.conv, e.payload->>'agent', e.ts
+          FROM _person p JOIN sn_core.events e
+            ON e.event_type = 'chat.message_read' AND e.actor = 'component:gateway'
+           AND e.entity_type = 'desk' AND e.entity_id = substr(p.conv, 6)
+           AND e.payload->>'agent' = p.recipient AND NOT p.never_seen
+           AND (e.payload->>'message_id')::bigint >= p.id
+        UNION ALL
+        -- a colleague took an @call of this chat: the person's message it
+        -- was made for (the latest one at or before it)
+        SELECT p.id, p.conv, k.recipient, COALESCE(ks.handed_at, ks.processed_at, ks.updated_at)
+          FROM sn_core.messages k
+          JOIN sn_core.message_state ks ON ks.message_id = k.id
+          JOIN LATERAL (SELECT q.id, q.conv FROM _person q
+                         WHERE q.conv = k.metadata->'origin'->>'conversation'
+                           AND q.received_at <= k.received_at
+                         ORDER BY q.received_at DESC, q.id DESC LIMIT 1) p ON true
+         WHERE k.metadata->>'kind' = 'chat' AND k.metadata->>'reason' = 'mentioned'
+           AND k.metadata->'origin'->>'conversation' LIKE 'desk:%'
+           AND NOT (k.metadata ? 'suppressed')
+           AND (ks.handed_at IS NOT NULL OR ks.status <> 'new')
+    ) r
+    WHERE who IS NOT NULL AND at IS NOT NULL
+    GROUP BY id, who, conv
+    ON CONFLICT DO NOTHING;
+END;
+$$;
+CREATE INDEX IF NOT EXISTS idx_message_reads_ref
+    ON sn_core.message_reads (ref) WHERE ref IS NOT NULL;
+
+-- Approvals waiting on a person: one row per HITL request, kept
+-- so the Studio can show what waits for whom (the Approvals page, a card in a
+-- chat) and hear when it changes. The HITL server stays the authority on the
+-- request and its signed answer; this row is what the delivery worker reports
+-- of it at its two moments (first sight, settled), through the HITL delivery
+-- port of core-api. It carries no secret: decide_link is the recipient's own
+-- link, shown only to that recipient.
+CREATE TABLE IF NOT EXISTS sn_core.approvals (
+    request_id text PRIMARY KEY,
+    kind text NOT NULL DEFAULT 'hitl',
+    task_id bigint,
+    agent text NOT NULL,
+    recipient text NOT NULL,
+    recipient_actor_id text NOT NULL,
+    title text NOT NULL DEFAULT '',
+    text text NOT NULL DEFAULT '',
+    decide_link text,
+    expires_at timestamptz,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'answered', 'expired')),
+    answer jsonb,
+    decided_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_recipient
+    ON sn_core.approvals (recipient_actor_id, status);
+-- the answers the person chooses from, [{value, label}] (a table made before
+-- this column has it added here)
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS choices jsonb;
+-- where the person answers. 'studio': in the Studio, confirmed by
+-- their sign-in, and for an important ('fresh') request by a re-confirmation
+-- bound to that very answer; 'device': on the HITL server's signing page.
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'device'
+    CHECK (mode IN ('studio', 'device'));
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS assurance text;
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS confirmed_by text;
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS confirmed_actor text;
+-- the request's form as the agent sent it, {title, asked_by,
+-- blocks, answers}: the Studio draws it with the HITL engine's own renderer and
+-- checks an answer against its answers. NULL for a request made before.
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS manifest jsonb;
+-- when the node put the request in front of the person (the card in their
+-- chat with the agent, the notice on their channels): once per request. The
+-- rows already there when the column comes count as announced (their agents
+-- told the person themselves); a new row starts NULL.
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS announced_at timestamptz DEFAULT now();
+ALTER TABLE sn_core.approvals ALTER COLUMN announced_at DROP DEFAULT;
 
 -- the identity verdict recorded AT ARRIVAL, one row per message, beside
 -- messages (which is itself append-only by trigger). Proof exists only at the

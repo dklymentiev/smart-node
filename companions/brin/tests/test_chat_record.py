@@ -1,4 +1,4 @@
-"""brin writes the person's message when it is sent (planner task 590).
+"""brin writes the person's message when it is sent.
 
 A desk turn reached sn_core.messages only when it ended inside the synchronous
 window: brin wrote the person's message and the answer together, after the
@@ -248,6 +248,14 @@ class TestAgentsAreToldToUseAt(unittest.TestCase):
         self.assertIn("everyone", CHAT_AT_RULE)
         self.assertIn("send_message", CHAT_AT_RULE)
 
+    def test_a_chat_turn_is_told_how_to_show_an_object(self):
+        # one sn-object block per object, a task or an approval by id
+        from core.executor import CHAT_OBJECT_RULE
+        for kind in ("table", "video", "page", "image", "task", "approval", "sn-object", "request_id"):
+            self.assertIn(kind, CHAT_OBJECT_RULE)
+        src = (pathlib.Path(executor.__file__)).read_text(encoding="utf-8")
+        self.assertIn("CHAT_AT_RULE + CHAT_OBJECT_RULE if desk_of(conversation_id)", src)
+
     def test_the_rule_is_the_turns_not_the_bus_writers(self):
         from core import chat_record
         self.assertFalse(hasattr(chat_record, "CHAT_AT_RULE"))
@@ -316,7 +324,7 @@ class TheTurnKnowsWhomTheMessageCalled(unittest.TestCase):
 
 
 class OneMessageOnceTest(unittest.TestCase):
-    """D6 (task 590 review): brin's write of the person's message can time out
+    """D6 (docs/chat-contract.md): brin's write of the person's message can time out
     while core-api still commits it; brin then wrote the message again with the
     pair at the end, and its @names called the colleagues again. Both writes now
     carry the message's client turn id, and core-api keeps one row per id."""
@@ -342,7 +350,7 @@ class OneMessageOnceTest(unittest.TestCase):
 
 
 class TailCannotBeForgedTest(unittest.TestCase):
-    """D3 (task 590 review): a row's text went into the tail as it was, so a
+    """D3 (docs/chat-contract.md): a row's text went into the tail as it was, so a
     relayed text could forge a sender line ("theo: ...") or close the fence and
     speak outside it. Each message is now one sender line; its other lines are
     marked as its continuation, and the fence markers in a text are removed."""

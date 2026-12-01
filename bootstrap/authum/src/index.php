@@ -34,6 +34,11 @@ $config = [
     'users_file' => '/app/auth/users.json',
     'ratelimit_dir' => '/app/data/ratelimit',
     'max_login_attempts' => (int)(getenv('AUTHUM_MAX_LOGIN_ATTEMPTS') ?: 5),
+    // Per name: wide enough that a stranger trickling wrong
+    // passwords at a name cannot keep its owner out (a passkey and a recovery
+    // code are counted apart anyway), narrow enough that guessing a node's
+    // generated password from many addresses stays hopeless.
+    'max_name_attempts' => (int)(getenv('AUTHUM_MAX_NAME_ATTEMPTS') ?: 20),
     'lockout_duration' => (int)(getenv('AUTHUM_LOCKOUT_DURATION') ?: 300),
     // Password login. ON by default and it must stay that way: a node whose
     // operator has not registered a passkey has no other way in, and flipping
@@ -47,6 +52,15 @@ $config = [
     // set this back to on and recreate the container. That is the recovery
     // path; there is no email reset and no recovery code, on purpose.
     'password_login' => strtolower(getenv('AUTHUM_PASSWORD_LOGIN') ?: 'on') !== 'off',
+    // The proxies in front of the node's own proxy, as address ranges (task
+    // 4486): a CDN such as Cloudflare. The installer writes the same list into
+    // the proxy's trusted addresses and here. The client is the right-most
+    // address in X-Forwarded-For that is not one of these.
+    'trusted_proxies' => array_values(array_filter(preg_split('/[\s,]+/', (string)getenv('AUTHUM_TRUSTED_PROXIES')))),
+    // Recovery codes: how many are made at once, and how fresh a sign-in must
+    // be to make new ones.
+    'recovery_codes' => 10,
+    'fresh_signin' => 600,
 ];
 
 // Generate CSP nonce for inline scripts
@@ -461,6 +475,35 @@ function saveJson(string $file, array $data): bool {
 /**
  * Check if current session is authenticated.
  */
+/**
+ * Signed in for everything: not with a recovery code. A recovery
+ * code opens only this service's settings, to add a passkey; the node's pages,
+ * a re-confirmation and every other setting need a real sign-in.
+ */
+function isFullSession(): bool {
+    return isAuthenticated() && ($_SESSION['auth_method'] ?? '') !== 'recovery';
+}
+
+/**
+ * Ten readable one-time codes for when every passkey is lost, and their hashes.
+ */
+function makeRecoveryCodes(int $n): array {
+    $alphabet = '23456789abcdefghjkmnpqrstuvwxyz';
+    $codes = [];
+    for ($k = 0; $k < $n; $k++) {
+        $groups = [];
+        for ($g = 0; $g < 3; $g++) {
+            $part = '';
+            for ($c = 0; $c < 4; $c++) {
+                $part .= $alphabet[random_int(0, strlen($alphabet) - 1)];
+            }
+            $groups[] = $part;
+        }
+        $codes[] = implode('-', $groups);
+    }
+    return $codes;
+}
+
 function isAuthenticated(): bool {
     global $config;
     if (empty($_SESSION['authenticated']) || empty($_SESSION['user'])) {
@@ -486,6 +529,115 @@ function isAuthenticated(): bool {
 /**
  * Send JSON response and exit.
  */
+/**
+ * Check a passkey assertion: the challenge this session was given (at most
+ * 120 s old), the page it was made on, the stored public key, the RP ID, the
+ * sign counter, and -- when asked -- that the person was verified (Face ID, a
+ * fingerprint, a PIN), not only present. One function for signing in and for
+ * re-confirming an answer, so the two can never check differently.
+ *
+ * @return array ok + credentialId, credential, signCount; or ok=false + reason, error, code
+ */
+function checkAssertion(array $input, ?string $storedChallenge, int $challengeTime,
+                        callable $originOk, bool $requireUserVerified): array {
+    global $config;
+    $no = fn(string $reason, string $error, int $code = 401): array =>
+        ['ok' => false, 'reason' => $reason, 'error' => $error, 'code' => $code];
+
+    if (!$storedChallenge || time() - $challengeTime > 120) {
+        return $no('challenge_expired', 'Challenge expired');
+    }
+    // authenticatorData proves the browser actually did the WebAuthn ceremony
+    if (empty($input['credentialId']) || empty($input['authenticatorData'])
+        || empty($input['clientDataJSON']) || empty($input['signature'])) {
+        return $no('missing_webauthn_data', 'Invalid authentication data', 400);
+    }
+    $clientDataRaw = base64_decode((string)$input['clientDataJSON'], true);
+    if ($clientDataRaw === false) {
+        return $no('invalid_base64', 'Invalid authentication data', 400);
+    }
+    $clientData = json_decode($clientDataRaw, true);
+    if (!is_array($clientData)) {
+        return $no('invalid_client_data', 'Invalid client data', 400);
+    }
+    // stored as base64, clientData carries base64url
+    $expectedChallenge = rtrim(strtr($storedChallenge, '+/', '-_'), '=');
+    if (($clientData['challenge'] ?? '') !== $expectedChallenge) {
+        return $no('challenge_mismatch', 'Challenge verification failed');
+    }
+    if (!$originOk((string)($clientData['origin'] ?? ''))) {
+        return $no('origin_mismatch', 'Origin verification failed');
+    }
+    if (($clientData['type'] ?? '') !== 'webauthn.get') {
+        return $no('invalid_type', 'Invalid client data type', 400);
+    }
+    $credentials = loadJson($config['credentials_file']);
+    $id = (string)$input['credentialId'];
+    if (!isset($credentials[$id])) {
+        return $no('unknown_credential', 'Authentication failed');
+    }
+    $credential = $credentials[$id];
+    $publicKeyPem = $credential['publicKey'] ?? '';
+    if (empty($publicKeyPem)) {
+        // legacy credential without a public key: it has to be registered again
+        return $no('missing_public_key', 'Credential requires re-registration');
+    }
+    $authenticatorData = base64_decode((string)$input['authenticatorData'], true);
+    $signature = base64_decode((string)$input['signature'], true);
+    if ($authenticatorData === false || $signature === false) {
+        return $no('invalid_base64_data', 'Invalid authentication data encoding', 400);
+    }
+    if (!verifyRpIdHash($authenticatorData, $config['rp_id'])) {
+        return $no('rpid_mismatch', 'RP ID verification failed');
+    }
+    // flags byte, bit 2 (0x04): the authenticator verified the person
+    if ($requireUserVerified && (strlen($authenticatorData) < 33 || (ord($authenticatorData[32]) & 0x04) === 0)) {
+        return $no('user_not_verified', 'Confirm with Face ID, a fingerprint or your device PIN');
+    }
+    $newSignCount = extractSignCount($authenticatorData);
+    if (!verifySignCount($newSignCount, $credential['signCount'] ?? 0)) {
+        return $no('signcount_invalid', 'Possible cloned authenticator detected');
+    }
+    if (!verifyWebAuthnSignature($publicKeyPem, $authenticatorData, $clientDataRaw, $signature)) {
+        return $no('signature_invalid', 'Signature verification failed');
+    }
+    return ['ok' => true, 'credentialId' => $id, 'credential' => $credential, 'signCount' => $newSignCount];
+}
+
+/**
+ * The page a re-confirmation may be made on: the Studio's, exactly -- the
+ * address Authum sends people to after sign-in (AUTHUM_DEFAULT_REDIRECT). One
+ * page, as sign-in has one (its own), so no other page under the domain can
+ * ask for the same passkey prompt.
+ */
+function studioOrigin(string $origin): bool {
+    global $config;
+    $u = parse_url($config['default_redirect']);
+    $studio = ($u['scheme'] ?? '') . '://' . ($u['host'] ?? '') . (isset($u['port']) ? ':' . $u['port'] : '');
+    return $origin !== '' && $origin === $studio;
+}
+
+/**
+ * How this session was signed in, in the words the node uses
+ * (Remote-Auth-Method): passkey, password, or link (a one-time sign-in link).
+ */
+function signInMethod(): string {
+    return ['webauthn' => 'passkey', 'password' => 'password', 'onetime' => 'link']
+        [$_SESSION['auth_method'] ?? ''] ?? '-';
+}
+
+/**
+ * A re-confirmation still good, as Remote-Reconfirm: "<bind> <time> <how>",
+ * or "-". The bind names the very answer it was made for.
+ */
+function reconfirmFact(): string {
+    $r = $_SESSION['reconfirmed'] ?? null;
+    if (!is_array($r) || time() - (int)($r['time'] ?? 0) > 120) {
+        return '-';
+    }
+    return $r['bind'] . ' ' . (int)$r['time'] . ' ' . $r['how'];
+}
+
 function jsonResponse(array $data, int $code = 200): never {
     http_response_code($code);
     header('Content-Type: application/json');
@@ -499,6 +651,15 @@ function jsonResponse(array $data, int $code = 200): never {
 function getRedirectUrl(): ?string {
     $url = $_GET['rd'] ?? $_SERVER['HTTP_X_ORIGINAL_URL'] ?? null;
     return validateRedirectUrl($url);
+}
+
+/**
+ * Where a sign-in lands (owner, 2026-11-29): the page that sent the person
+ * here, or else the Studio -- not this service's own page.
+ */
+function afterSignIn(): string {
+    global $config;
+    return getRedirectUrl() ?? $config['default_redirect'];
 }
 
 /**
@@ -557,7 +718,7 @@ function verifyCsrfToken(?string $token): bool {
 /**
  * Check if identifier is rate limited.
  */
-function checkRateLimit(string $identifier, string $action): bool {
+function checkRateLimit(string $identifier, string $action, ?int $max = null): bool {
     global $config;
 
     $dir = $config['ratelimit_dir'];
@@ -575,7 +736,7 @@ function checkRateLimit(string $identifier, string $action): bool {
         fn($t) => $t > $now - $config['lockout_duration']
     );
 
-    return count($attempts) < $config['max_login_attempts'];
+    return count($attempts) < ($max ?? $config['max_login_attempts']);
 }
 
 /**
@@ -620,7 +781,8 @@ function logAuth(string $event, array $context = []): void {
     $log = array_merge([
         'time' => date('c'),
         'event' => $event,
-        'ip' => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '-',
+        // the same address the attempt limits count (one rule for who the client is)
+        'ip' => getClientIp(),
         'user' => $_SESSION['user'] ?? '-',
     ], $context);
     error_log('[authum] ' . json_encode($log));
@@ -630,13 +792,55 @@ function logAuth(string $event, array $context = []): void {
  * Get client IP address from headers.
  * Note: Trusts X-Forwarded-For, should only be used behind trusted proxy.
  */
-function getClientIp(): string {
-    $ip = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
-    // Take first IP if multiple (proxy chain)
-    if (strpos($ip, ',') !== false) {
-        $ip = trim(explode(',', $ip)[0]);
+/**
+ * Whether an address lies in a range written as address/bits (IPv4 or IPv6).
+ */
+function ipInRange(string $ip, string $range): bool {
+    [$net, $bits] = array_pad(explode('/', $range, 2), 2, null);
+    $a = @inet_pton($ip);
+    $b = @inet_pton((string)$net);
+    if ($a === false || $b === false || strlen($a) !== strlen($b)) {
+        return false;
     }
-    return $ip;
+    $bits = $bits === null ? strlen($a) * 8 : (int)$bits;
+    $whole = intdiv($bits, 8);
+    if (substr($a, 0, $whole) !== substr($b, 0, $whole)) {
+        return false;
+    }
+    $rest = $bits % 8;
+    if ($rest === 0) {
+        return true;
+    }
+    $mask = chr((0xff << (8 - $rest)) & 0xff);
+    return (($a[$whole] & $mask) === ($b[$whole] & $mask));
+}
+
+/**
+ * The client's address, the one every attempt limit and the sign-in log use.
+ * The node's proxy appends the address it was reached from to
+ * X-Forwarded-For; anything to the left of it was written by whoever sent the
+ * request. So the client is the right-most entry that is not a trusted proxy:
+ * a CDN's edge is skipped, an address a client typed is never
+ * reached. Before, the left-most entry was taken -- behind Cloudflare that was
+ * the edge (every visitor shared one limit), and a client could write it.
+ */
+function getClientIp(): string {
+    global $config;
+    $chain = array_values(array_filter(array_map('trim', explode(',', (string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''))),
+        fn($a) => filter_var($a, FILTER_VALIDATE_IP) !== false));
+    for ($i = count($chain) - 1; $i >= 0; $i--) {
+        $trusted = false;
+        foreach ($config['trusted_proxies'] as $range) {
+            if (ipInRange($chain[$i], $range)) {
+                $trusted = true;
+                break;
+            }
+        }
+        if (!$trusted) {
+            return $chain[$i];
+        }
+    }
+    return $chain[0] ?? ($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
 }
 
 // ============================================================================
@@ -647,8 +851,10 @@ $action = $_GET['action'] ?? null;
 
 // Forward Auth - Traefik calls this to check if user is authenticated
 if ($action === 'verify') {
-    if (isAuthenticated()) {
+    if (isFullSession()) {
         header('Remote-User: ' . $_SESSION['user']);
+        header('Remote-Auth-Method: ' . signInMethod());
+        header('Remote-Reconfirm: ' . reconfirmFact());
         http_response_code(200);
         exit;
     }
@@ -800,116 +1006,22 @@ if ($action === 'authenticate' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         jsonResponse(['success' => false, 'error' => 'No credential'], 400);
     }
 
-    // Verify challenge exists and is recent
-    $storedChallenge = $_SESSION['webauthn_challenge'] ?? null;
-    $challengeTime = $_SESSION['webauthn_challenge_time'] ?? 0;
-
-    if (!$storedChallenge || time() - $challengeTime > 120) {
+    $check = checkAssertion(
+        $input,
+        $_SESSION['webauthn_challenge'] ?? null,
+        (int)($_SESSION['webauthn_challenge_time'] ?? 0),
+        // Sign-in happens on Authum's own page: its origin, exactly.
+        fn(string $origin): bool => $origin === rtrim($config['auth_url'], '/'),
+        false
+    );
+    if (!$check['ok']) {
         recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'challenge_expired']);
-        jsonResponse(['success' => false, 'error' => 'Challenge expired'], 401);
+        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => $check['reason']]);
+        jsonResponse(['success' => false, 'error' => $check['error']], $check['code']);
     }
-
-    // Verify authenticatorData was provided (proves browser actually did WebAuthn ceremony)
-    if (empty($input['authenticatorData']) || empty($input['clientDataJSON']) || empty($input['signature'])) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'missing_webauthn_data']);
-        jsonResponse(['success' => false, 'error' => 'Invalid authentication data'], 400);
-    }
-
-    // Decode and verify clientDataJSON
-    $clientDataRaw = base64_decode($input['clientDataJSON'], true);
-    if ($clientDataRaw === false) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'invalid_base64']);
-        jsonResponse(['success' => false, 'error' => 'Invalid authentication data'], 400);
-    }
-
-    $clientData = json_decode($clientDataRaw, true);
-    if (!$clientData) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'invalid_client_data']);
-        jsonResponse(['success' => false, 'error' => 'Invalid client data'], 400);
-    }
-
-    // Verify challenge (stored as base64, clientData has base64url)
-    $expectedChallenge = rtrim(strtr($storedChallenge, '+/', '-_'), '=');
-    if (($clientData['challenge'] ?? '') !== $expectedChallenge) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'challenge_mismatch']);
-        jsonResponse(['success' => false, 'error' => 'Challenge verification failed'], 401);
-    }
-
-    // Verify origin matches auth URL (not rpId - rpId can be parent domain)
-    $expectedOrigin = rtrim($config['auth_url'], '/');
-    if (($clientData['origin'] ?? '') !== $expectedOrigin) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'origin_mismatch']);
-        jsonResponse(['success' => false, 'error' => 'Origin verification failed'], 401);
-    }
-
-    // Verify type is webauthn.get
-    if (($clientData['type'] ?? '') !== 'webauthn.get') {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'invalid_type']);
-        jsonResponse(['success' => false, 'error' => 'Invalid client data type'], 400);
-    }
-
+    $credential = $check['credential'];
+    $newSignCount = $check['signCount'];
     $credentials = loadJson($config['credentials_file']);
-    if (!isset($credentials[$input['credentialId']])) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'unknown_credential']);
-        jsonResponse(['success' => false, 'error' => 'Authentication failed'], 401);
-    }
-
-    $credential = $credentials[$input['credentialId']];
-
-    // Verify cryptographic signature using stored public key
-    $publicKeyPem = $credential['publicKey'] ?? '';
-    if (empty($publicKeyPem)) {
-        // Legacy credential without public key - require re-registration
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'missing_public_key']);
-        jsonResponse(['success' => false, 'error' => 'Credential requires re-registration'], 401);
-    }
-
-    // Decode binary data with strict validation
-    $authenticatorData = base64_decode($input['authenticatorData'], true);
-    $signature = base64_decode($input['signature'], true);
-
-    if ($authenticatorData === false || $signature === false) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'invalid_base64_data']);
-        jsonResponse(['success' => false, 'error' => 'Invalid authentication data encoding'], 400);
-    }
-
-    // Verify rpIdHash matches our RP ID
-    if (!verifyRpIdHash($authenticatorData, $config['rp_id'])) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'rpid_mismatch']);
-        jsonResponse(['success' => false, 'error' => 'RP ID verification failed'], 401);
-    }
-
-    // Verify signCount to detect cloned authenticators
-    $newSignCount = extractSignCount($authenticatorData);
-    $storedSignCount = $credential['signCount'] ?? 0;
-
-    if (!verifySignCount($newSignCount, $storedSignCount)) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', [
-            'method' => 'webauthn',
-            'reason' => 'signcount_invalid',
-            'stored' => $storedSignCount,
-            'received' => $newSignCount
-        ]);
-        jsonResponse(['success' => false, 'error' => 'Possible cloned authenticator detected'], 401);
-    }
-
-    if (!verifyWebAuthnSignature($publicKeyPem, $authenticatorData, $clientDataRaw, $signature)) {
-        recordFailedAttempt($clientIp, 'webauthn');
-        logAuth('auth_failed', ['method' => 'webauthn', 'reason' => 'signature_invalid']);
-        jsonResponse(['success' => false, 'error' => 'Signature verification failed'], 401);
-    }
 
     // Signature verified - authentication successful
 
@@ -937,7 +1049,85 @@ if ($action === 'authenticate' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     logAuth('auth_success', ['method' => 'webauthn', 'credential' => substr($input['credentialId'], 0, 20)]);
 
-    jsonResponse(['success' => true, 'redirect' => getRedirectUrl()]);
+    jsonResponse(['success' => true, 'redirect' => afterSignIn()]);
+}
+
+// Re-confirm one answer. An important decision in the Studio is
+// confirmed again by the signed-in person, with what they sign in with: a
+// passkey (the person verified, not only present) or, where passwords sign in,
+// the password. It is bound to that answer (bind = sha256 of request, choice
+// and comment, computed by the Studio and again by the node) and good for 120 s.
+// Reached by the Studio through its own host (/_authum/), so the session
+// cookie comes along and no other site can call it with a password it lacks.
+if ($action === 'reconfirm_challenge' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+    if (!isFullSession()) {
+        jsonResponse(['success' => false, 'error' => 'Not signed in'], 401);
+    }
+    $bind = (string)($_GET['bind'] ?? '');
+    if (!preg_match('/^[0-9a-f]{64}$/', $bind)) {
+        jsonResponse(['success' => false, 'error' => 'Invalid binding'], 400);
+    }
+    $challenge = base64_encode(random_bytes(32));
+    $_SESSION['reconfirm'] = ['challenge' => $challenge, 'bind' => $bind, 'time' => time()];
+    $user = $_SESSION['user'];
+    $mine = array_keys(array_filter(loadJson($config['credentials_file']),
+        fn($c) => ($c['user'] ?? 'admin') === $user));
+    $users = loadJson($config['users_file']);
+    jsonResponse([
+        'challenge' => $challenge,
+        'rpId' => $config['rp_id'],
+        'credentialIds' => $mine,
+        'password' => $config['password_login'] && !empty($users[$user]['password']),
+    ]);
+}
+
+if ($action === 'reconfirm' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!isFullSession()) {
+        jsonResponse(['success' => false, 'error' => 'Not signed in'], 401);
+    }
+    $user = $_SESSION['user'];
+    $limitKey = getClientIp() . '|' . $user;
+    if (!checkRateLimit($limitKey, 'reconfirm')) {
+        logAuth('reconfirm_ratelimited', []);
+        jsonResponse(['success' => false, 'error' => 'Too many attempts. Try again later.'], 429);
+    }
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $pending = $_SESSION['reconfirm'] ?? null;
+    if (!is_array($pending) || !hash_equals((string)$pending['bind'], (string)($input['bind'] ?? ''))) {
+        recordFailedAttempt($limitKey, 'reconfirm');
+        jsonResponse(['success' => false, 'error' => 'Nothing to confirm'], 400);
+    }
+    if (isset($input['password'])) {
+        $users = loadJson($config['users_file']);
+        $hash = $users[$user]['password'] ?? '';
+        if (!$config['password_login'] || time() - (int)$pending['time'] > 120
+            || $hash === '' || !password_verify((string)$input['password'], $hash)) {
+            recordFailedAttempt($limitKey, 'reconfirm');
+            logAuth('reconfirm_failed', ['method' => 'password']);
+            jsonResponse(['success' => false, 'error' => 'Wrong password'], 401);
+        }
+        $how = 'password';
+    } else {
+        $check = checkAssertion($input, $pending['challenge'], (int)$pending['time'], 'studioOrigin', true);
+        if ($check['ok'] && (($check['credential']['user'] ?? 'admin') !== $user)) {
+            $check = ['ok' => false, 'reason' => 'other_user', 'error' => 'Authentication failed', 'code' => 401];
+        }
+        if (!$check['ok']) {
+            recordFailedAttempt($limitKey, 'reconfirm');
+            logAuth('reconfirm_failed', ['method' => 'webauthn', 'reason' => $check['reason']]);
+            jsonResponse(['success' => false, 'error' => $check['error']], $check['code']);
+        }
+        $credentials = loadJson($config['credentials_file']);
+        $credentials[$check['credentialId']]['lastUsed'] = date('Y-m-d H:i:s');
+        $credentials[$check['credentialId']]['signCount'] = $check['signCount'];
+        saveJson($config['credentials_file'], $credentials);
+        $how = 'passkey';
+    }
+    unset($_SESSION['reconfirm']);
+    $_SESSION['reconfirmed'] = ['bind' => $pending['bind'], 'time' => time(), 'how' => $how];
+    clearRateLimit($limitKey, 'reconfirm');
+    logAuth('reconfirm_success', ['method' => $how]);
+    jsonResponse(['success' => true]);
 }
 
 // One-time sign-in link. The node writes /app/auth/onetime.json
@@ -984,13 +1174,19 @@ if ($action === 'password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     $input = json_decode(file_get_contents('php://input'), true);
-    $username = $input['username'] ?? '';
+    $username = (string)($input['username'] ?? '');
     $password = $input['password'] ?? '';
+    // and per name: tries spread over many addresses still stop
+    if (!checkRateLimit('user:' . strtolower($username), 'password', $config['max_name_attempts'])) {
+        logAuth('auth_ratelimited', ['method' => 'password', 'by' => 'name']);
+        jsonResponse(['success' => false, 'error' => 'Too many attempts. Try again later.'], 429);
+    }
 
     $users = loadJson($config['users_file']);
 
     // Constant-time comparison to prevent timing attacks
-    $hash = $users[$username]['password'] ?? '$argon2id$v=19$m=65536,t=4,p=1$dummysalt$dummyhashvalue';
+    // a real hash of nothing anyone knows: an unknown name costs a full check too
+    $hash = $users[$username]['password'] ?? '$2y$10$rGTN5i28j5.8Reetn0OUD.ZXt4zQ1kE/c7M1PvBOvwkTScoF2KGda';
     $validUser = isset($users[$username]);
     $validPassword = password_verify($password, $hash);
 
@@ -1006,12 +1202,14 @@ if ($action === 'password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
         // Clear rate limit on success
         clearRateLimit($clientIp, 'password');
+        clearRateLimit('user:' . strtolower($username), 'password');
 
         logAuth('auth_success', ['method' => 'password']);
 
-        jsonResponse(['success' => true, 'redirect' => getRedirectUrl()]);
+        jsonResponse(['success' => true, 'redirect' => afterSignIn()]);
     } else {
         recordFailedAttempt($clientIp, 'password');
+        recordFailedAttempt('user:' . strtolower($username), 'password');
         logAuth('auth_failed', ['method' => 'password', 'username' => $username]);
         jsonResponse(['success' => false, 'error' => 'Invalid credentials'], 401);
     }
@@ -1075,10 +1273,81 @@ if ($action === 'logout' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     exit;
 }
 
+// Recovery codes. Made on the settings page, shown once, kept as
+// hashes. Making new ones replaces the old and needs a fresh real sign-in.
+if ($action === 'recovery_codes' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $back = function (string $code): never { header('Location: /?page=settings&rc=' . $code); exit; };
+    if (!isFullSession()) {
+        header('Location: /');
+        exit;
+    }
+    if (!verifyCsrfToken($_POST['csrf_token'] ?? '')) {
+        $back('token');
+    }
+    if (time() - (int)($_SESSION['auth_time'] ?? 0) > $config['fresh_signin']) {
+        $back('fresh');
+    }
+    $user = $_SESSION['user'];
+    $codes = makeRecoveryCodes($config['recovery_codes']);
+    $users = loadJson($config['users_file']);
+    $users[$user] = $users[$user] ?? [];
+    $users[$user]['recovery_codes'] = array_map(fn($c) => password_hash($c, PASSWORD_BCRYPT), $codes);
+    $users[$user]['recovery_made'] = date('c');
+    if (!saveJson($config['users_file'], $users)) {
+        $back('save');
+    }
+    $_SESSION['new_recovery_codes'] = $codes;
+    logAuth('recovery_codes_made');
+    $back('ok');
+}
+
+// Sign in with a recovery code: it burns, and the session opens only the
+// settings page, to add a passkey (isFullSession).
+if ($action === 'recovery' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $clientIp = getClientIp();
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $username = (string)($input['username'] ?? '');
+    $code = strtolower(trim((string)($input['code'] ?? '')));
+    if (!checkRateLimit($clientIp, 'recovery')) {
+        logAuth('auth_ratelimited', ['method' => 'recovery']);
+        jsonResponse(['success' => false, 'error' => 'Too many attempts. Try again later.'], 429);
+    }
+    $users = loadJson($config['users_file']);
+    // an unknown name is checked against as many hashes as a known one
+    $left = $users[$username]['recovery_codes'] ?? array_fill(0, $config['recovery_codes'],
+        '$2y$10$rGTN5i28j5.8Reetn0OUD.ZXt4zQ1kE/c7M1PvBOvwkTScoF2KGda');
+    $hit = null;
+    foreach ($left as $i => $hash) {
+        if (password_verify($code, $hash)) {
+            $hit = $i;
+            break;
+        }
+    }
+    if ($hit === null || !isset($users[$username])) {
+        recordFailedAttempt($clientIp, 'recovery');
+        logAuth('auth_failed', ['method' => 'recovery', 'username' => $username]);
+        jsonResponse(['success' => false, 'error' => 'That code does not work'], 401);
+    }
+    unset($left[$hit]);
+    $users[$username]['recovery_codes'] = array_values($left);
+    if (!saveJson($config['users_file'], $users)) {
+        jsonResponse(['success' => false, 'error' => 'Could not save'], 500);
+    }
+    session_regenerate_id(true);
+    $_SESSION['authenticated'] = true;
+    $_SESSION['user'] = $username;
+    $_SESSION['auth_time'] = time();
+    $_SESSION['last_seen'] = time();
+    $_SESSION['auth_method'] = 'recovery';
+    clearRateLimit($clientIp, 'recovery');
+    logAuth('auth_success', ['method' => 'recovery', 'left' => count($left)]);
+    jsonResponse(['success' => true, 'redirect' => '/?page=settings']);
+}
+
 // Change the password of the person signed in: the current one, then the new one twice.
 // The form is on the settings page; the answer comes back there as ?pw=<code>.
 if ($action === 'change_password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (!isAuthenticated()) {
+    if (!isFullSession()) {
         header('Location: /');
         exit;
     }
@@ -1129,7 +1398,7 @@ if ($action === 'credentials' && isAuthenticated()) {
 }
 
 // Delete credential
-if ($action === 'delete-credential' && $_SERVER['REQUEST_METHOD'] === 'POST' && isAuthenticated()) {
+if ($action === 'delete-credential' && $_SERVER['REQUEST_METHOD'] === 'POST' && isFullSession()) {
     $input = json_decode(file_get_contents('php://input'), true);
     $credentialId = $input['credentialId'] ?? '';
 
@@ -1214,6 +1483,20 @@ if (($_GET['page'] ?? '') === 'settings') {
                   'token' => 'The page was too old. Try again.', 'save' => 'The password could not be saved.'];
         $pwCode = $_GET['pw'] ?? '';
         ?>
+        <?php
+        $recovering = ($_SESSION['auth_method'] ?? '') === 'recovery';
+        $newCodes = $_SESSION['new_recovery_codes'] ?? null;
+        unset($_SESSION['new_recovery_codes']);
+        $codesLeft = count((loadJson($config['users_file'])[$currentUser]['recovery_codes'] ?? []));
+        $rcSay = ['fresh' => 'Sign out and sign in again first: new codes need a fresh sign-in.',
+                  'token' => 'The page was too old. Try again.', 'save' => 'The codes could not be saved.'];
+        $rcCode = $_GET['rc'] ?? '';
+        ?>
+        <?php if ($recovering): ?>
+        <p class="sn-card recover-note">You signed in with a recovery code. Add a passkey below, then sign out
+            and sign in with it. Until then this page is all a recovery code opens.</p>
+        <?php endif; ?>
+        <?php if (!$recovering): ?>
         <section class="sn-section">
             <h2 class="sn-section__title">Password</h2>
             <form class="sn-card pw-form" method="POST" action="?action=change_password">
@@ -1225,6 +1508,27 @@ if (($_GET['page'] ?? '') === 'settings') {
                     <button type="submit" class="sn-btn sn-btn--primary">Change password</button></div>
             </form>
         </section>
+
+        <section class="sn-section">
+            <h2 class="sn-section__title">Recovery codes</h2>
+            <div class="sn-card">
+                <?php if ($newCodes): ?>
+                <p>Keep these somewhere safe, apart from your devices: a password manager or paper. Each works
+                    once and opens only this page, to add a passkey. They are not shown again.</p>
+                <pre class="recover-codes"><?= htmlspecialchars(implode("
+", $newCodes)) ?></pre>
+                <?php else: ?>
+                <p><?= $codesLeft ? $codesLeft . ' unused codes.' : 'No codes yet.' ?> A code gets you back in when every
+                    passkey is lost. Making new codes cancels the old ones.</p>
+                <?php endif; ?>
+                <form method="POST" action="?action=recovery_codes" class="pw-row">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
+                    <span class="pw-say<?= $rcCode && $rcCode !== 'ok' ? ' is-err' : '' ?>"><?= htmlspecialchars($rcSay[$rcCode] ?? '') ?></span>
+                    <button type="submit" class="sn-btn sn-btn--ghost">Make new codes</button>
+                </form>
+            </div>
+        </section>
+        <?php endif; ?>
 
         <section class="sn-section">
             <h2 class="sn-section__title">Passkeys</h2>
@@ -1390,7 +1694,7 @@ $redirectUrl = getRedirectUrl();
 //
 // With rd present the bounce is still right: a proxy or a fresh login sent them
 // here to be returned somewhere specific. Without it, they came on purpose.
-if (isAuthenticated() && $redirectUrl) {
+if (isFullSession() && $redirectUrl) {
     header('Location: ' . $redirectUrl);
     exit;
 }
@@ -1443,7 +1747,10 @@ $csrfToken = generateCsrfToken();
     <div class="auth-container sn-card">
         <div class="logo"><?= htmlspecialchars($config['app_name']) ?></div>
 
-        <?php if (isAuthenticated()): ?>
+        <?php if (isAuthenticated() && !isFullSession()): ?>
+            <p style="color:var(--text-primary);margin-bottom:20px">Signed in with a recovery code</p>
+            <a href="?page=settings" class="sn-btn sn-btn--primary auth-btn">Add a passkey</a>
+        <?php elseif (isAuthenticated()): ?>
             <p style="color:var(--text-primary);margin-bottom:20px">Signed in</p>
             <p style="color:#888;font-size:12px;margin-bottom:20px">User: <?= htmlspecialchars($_SESSION['user']) ?></p>
             <a href="<?= htmlspecialchars($config['default_redirect']) ?>" class="sn-btn sn-btn--primary auth-btn">Open <?= htmlspecialchars($config['app_name']) ?></a>
@@ -1467,14 +1774,6 @@ $csrfToken = generateCsrfToken();
             <?php endif; ?>
 
             <p class="error" id="error"></p>
-            <details class="forgot"><summary>Forgot password?</summary>
-                <?php if (str_starts_with($config['auth_url'], 'http://')): ?>
-                <p>Use the Open Smart Node shortcut on your desktop.</p>
-                <?php else: ?>
-                <p>On the server, run <code>sudo smart-node-signin</code> and open the link it shows.</p>
-                <?php endif; ?>
-            </details>
-
             <?php if ($hasCredentials): ?>
             <?php if ($config['password_login']): ?><div class="divider">or</div><?php endif; ?>
 
@@ -1490,6 +1789,21 @@ $csrfToken = generateCsrfToken();
             <p class="status">Password login is disabled on this node and no passkey is registered.
                Recovery needs shell access: set AUTHUM_PASSWORD_LOGIN=on and recreate the container.</p>
             <?php endif; ?>
+            <?php endif; ?>
+            <details class="forgot"><summary>Lost every passkey?</summary>
+                <label class="sn-field"><input type="text" id="rc-username" placeholder="Username" autocomplete="username"></label>
+                <label class="sn-field"><input type="text" id="rc-code" placeholder="Recovery code" autocomplete="one-time-code"></label>
+                <button class="sn-btn sn-btn--ghost auth-btn" id="rc-btn">Use a recovery code</button>
+            </details>
+            <?php /* only where a password signs in: a reset is no way in otherwise */ ?>
+            <?php if ($config['password_login']): ?>
+            <details class="forgot"><summary>Forgot password?</summary>
+                <?php if (str_starts_with($config['auth_url'], 'http://')): ?>
+                <p>Use the Open Smart Node shortcut on your desktop.</p>
+                <?php else: ?>
+                <p>On the server, run <code>sudo smart-node-signin</code> and open the link it shows.</p>
+                <?php endif; ?>
+            </details>
             <?php endif; ?>
         <?php endif; ?>
     </div>
@@ -1624,6 +1938,22 @@ $csrfToken = generateCsrfToken();
             showError(e.message);
         }
     }
+
+    async function recoverySignIn() {
+        const username = document.getElementById('rc-username').value;
+        const code = document.getElementById('rc-code').value;
+        try {
+            const res = await fetch('/?action=recovery', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username, code })
+            });
+            const data = await res.json();
+            if (data.success) { window.location.href = data.redirect; } else { showError(data.error || 'That code does not work'); }
+        } catch (e) {
+            showError(e.message);
+        }
+    }
+    document.getElementById('rc-btn')?.addEventListener('click', recoverySignIn);
 
     // Event listeners (no inline handlers)
     document.getElementById('auth-btn')?.addEventListener('click', authenticate);

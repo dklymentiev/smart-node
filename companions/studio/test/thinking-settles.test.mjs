@@ -1,4 +1,4 @@
-// A chat's "Thinking" ends when the node says the chat is free (planner task 587).
+// A chat's "Thinking" ends when the node says the chat is free.
 //
 // 2026-11-25: the page drew a "Thinking" turn for a chat the gateway reported
 // busy (a context handoff on the agent's session, which brin does not wrap in
@@ -144,7 +144,7 @@ test('a chat request that never answers is let go after the sync window', async 
   `)(fetch, encodeURIComponent);
   await assert.rejects(postChat('d1', 'hi', null, { clientTurnId: 'x' }));
   assert.equal(aborted, true);
-  // task 590: a send asks only for the turn to be accepted, so the bound is
+  // a send asks only for the turn to be accepted, so the bound is
   // short (chat-send-accepted.test.mjs); it must still be a real bound
   const ms = Number((src.match(/const CHAT_REQUEST_MS = (\d+)/) || [])[1]);
   assert.ok(ms > 0 && ms <= 120000);

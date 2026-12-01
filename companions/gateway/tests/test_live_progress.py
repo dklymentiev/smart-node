@@ -1,4 +1,4 @@
-"""A turn shows what it is doing, every few seconds (planner task 590, owner
+"""A turn shows what it is doing, every few seconds (owner
 2026-11-25: "it must keep changing, I must always see that something is
 happening and what").
 

@@ -57,6 +57,107 @@
       + '</div>';
   }
 
+  // ---- Objects in a message ----
+  // An agent shows a table, a video, a page, a picture, a task or an approval by
+  // putting a ```sn-object``` block with JSON in its message. The Studio draws
+  // it; the agent never sends markup. Two kinds:
+  //  - carrying the agent's data (table, video, page, image): every text is
+  //    escaped, and a frame loads only from YouTube and Google Docs/Drive;
+  //    anything else is a plain link card;
+  //  - naming a node object (task, approval): only the id comes from the agent;
+  //    title, text and status are read from the node with the viewer's rights
+  //    (approvals.js fills the card), so an agent cannot fake them.
+  // Anything that does not parse, or a type not known, stays the code it was.
+  const OBJ_MAX_ROWS = 50;
+  function safeUrl(u) {
+    try {
+      const url = new URL(String(u || ''), location.origin);
+      return url.protocol === 'https:' || url.origin === location.origin ? url : null;
+    } catch (_) { return null; }
+  }
+  function youtubeId(url) {
+    const h = url.hostname.replace(/^www\.|^m\./, '');
+    if (h === 'youtu.be') return url.pathname.slice(1).split('/')[0];
+    if (h === 'youtube.com' || h === 'youtube-nocookie.com') {
+      if (url.pathname === '/watch') return url.searchParams.get('v');
+      const m = url.pathname.match(/^\/(?:embed|shorts|live)\/([^/?#]+)/);
+      return m ? m[1] : null;
+    }
+    return null;
+  }
+  // a Google Docs / Sheets / Slides / Drive file as its own preview page
+  function googlePreview(url) {
+    const h = url.hostname;
+    let m = url.pathname.match(/^\/(document|spreadsheets|presentation)\/d\/([A-Za-z0-9_-]+)/);
+    if (h === 'docs.google.com' && m) return `https://docs.google.com/${m[1]}/d/${m[2]}/preview`;
+    m = url.pathname.match(/^\/file\/d\/([A-Za-z0-9_-]+)/);
+    if (h === 'drive.google.com' && m) return `https://drive.google.com/file/d/${m[1]}/preview`;
+    return null;
+  }
+  function objCard(kind, title, inner, open) {
+    return `<div class="snobj snobj--${kind}"><div class="snobj__head">`
+      + `<span class="snobj__title">${esc(title || '')}</span>`
+      + (open ? `<a class="snobj__open" href="${esc(open)}" target="_blank" rel="noopener noreferrer">Open</a>` : '')
+      + `</div>${inner}</div>`;
+  }
+  // The frame says which site embeds it (the origin only, never the page's
+  // path): YouTube refuses to play without it (error 153).
+  function objFrame(src, ratio) {
+    return `<div class="snobj__frame" style="aspect-ratio:${ratio}"><iframe src="${esc(src)}" loading="lazy" `
+      + `referrerpolicy="strict-origin" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen `
+      + `sandbox="allow-scripts allow-same-origin allow-popups allow-presentation"></iframe></div>`;
+  }
+  function objLink(kind, title, url) {
+    return objCard(kind, title || url.hostname, `<a class="snobj__link" href="${esc(url.href)}" target="_blank" `
+      + `rel="noopener noreferrer">${esc(url.hostname + url.pathname)}</a>`, null);
+  }
+  function objectBlock(code) {
+    let o;
+    try { o = JSON.parse(code); } catch (_) { o = null; }
+    const asCode = `<pre><code class="lang-sn-object">${esc(code)}</code></pre>`;
+    if (!o || typeof o !== 'object' || typeof o.type !== 'string') return asCode;
+    const title = typeof o.title === 'string' ? o.title.slice(0, 200) : '';
+    if (o.type === 'table' && Array.isArray(o.rows)) {
+      const cols = Array.isArray(o.columns) ? o.columns.slice(0, 20) : [];
+      const rows = o.rows.filter(Array.isArray);
+      const head = cols.length ? `<thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>` : '';
+      const body = rows.slice(0, OBJ_MAX_ROWS).map((r) => `<tr>${r.slice(0, 20).map((c) =>
+        `<td>${esc(c == null ? '' : typeof c === 'object' ? JSON.stringify(c) : c)}</td>`).join('')}</tr>`).join('');
+      const more = rows.length > OBJ_MAX_ROWS ? `<div class="snobj__more">and ${rows.length - OBJ_MAX_ROWS} more rows</div>` : '';
+      return objCard('table', title, `<div class="snobj__scroll"><table class="snobj__table">${head}<tbody>${body}</tbody></table></div>${more}`, null);
+    }
+    if (o.type === 'video') {
+      const url = safeUrl(o.url);
+      if (!url) return asCode;
+      const yt = youtubeId(url);
+      if (yt && /^[A-Za-z0-9_-]{6,20}$/.test(yt)) return objCard('video', title, objFrame(`https://www.youtube-nocookie.com/embed/${yt}`, '16 / 9'), url.href);
+      if (url.origin === location.origin) return objCard('video', title, `<video class="snobj__video" src="${esc(url.href)}" controls preload="metadata"></video>`, url.href);
+      return objLink('video', title, url);
+    }
+    if (o.type === 'page') {
+      const url = safeUrl(o.url);
+      if (!url) return asCode;
+      const g = googlePreview(url);
+      return g ? objCard('page', title || 'Document', objFrame(g, '4 / 3'), url.href) : objLink('page', title, url);
+    }
+    if (o.type === 'image') {
+      const url = safeUrl(o.url);
+      if (!url) return asCode;
+      // only the node's own pictures load by themselves: any other address
+      // would learn who opened the chat and when
+      if (url.origin !== location.origin) return objLink('image', title, url);
+      return objCard('image', title, `<img class="snobj__img" src="${esc(url.href)}" alt="${esc(title || 'image')}" loading="lazy">`, url.href);
+    }
+    if (o.type === 'task' && /^[1-9][0-9]{0,9}$/.test(String(o.id))) {
+      return `<div class="snobj snobj--ref" data-ref="task" data-id="${esc(o.id)}"><a class="snobj__link" href="/tasks/${esc(o.id)}">Task #${esc(o.id)}</a></div>`;
+    }
+    if (o.type === 'approval' && /^[0-9a-f-]{36}$/.test(String(o.request_id || o.id))) {
+      const id = String(o.request_id || o.id);
+      return `<div class="snobj snobj--ref" data-ref="approval" data-id="${esc(id)}"><a class="snobj__link" href="/approvals/${esc(id)}">Approval</a></div>`;
+    }
+    return asCode;
+  }
+
   // Seed the sandboxed preview with the app's theme colors as DEFAULTS, so an
   // unstyled document (no background/color of its own) follows light/dark
   // instead of rendering on the UA's white canvas. Injected as the first rule
@@ -77,7 +178,8 @@
 
   // Re-apply theme colors to every already-rendered preview (call on theme switch).
   function themeHtmlPreviews(root) {
-    (root || document).querySelectorAll('.htmlprev__frame').forEach((f) => {
+    // a chat's HTML previews and a request's HTML blocks (approvals.js) alike
+    (root || document).querySelectorAll('.htmlprev__frame, iframe.fragment').forEach((f) => {
       try { themeFrame(f); } catch (_) { /* cross-origin guard */ }
     });
   }
@@ -116,10 +218,10 @@
   function markdown(raw) {
     const src = String(raw ?? '');
     // Split out fenced code blocks first so their contents are never parsed.
-    const parts = src.split(/(```[a-zA-Z0-9]*\n?[\s\S]*?```)/g);
+    const parts = src.split(/(```[a-zA-Z0-9-]*\n?[\s\S]*?```)/g);
     return parts.map((part, i) => {
       if (i % 2 === 1) {
-        const m = part.match(/^```([a-zA-Z0-9]*)\n?([\s\S]*?)```$/);
+        const m = part.match(/^```([a-zA-Z0-9-]*)\n?([\s\S]*?)```$/);
         const lang = m ? m[1] : '';
         const code = m ? m[2].replace(/\n$/, '') : part.slice(3, -3);
         // An ```html``` block is a renderable document: show a Preview/Source
@@ -127,6 +229,7 @@
         // embedded markup cannot run JS or reach the parent), so rendering
         // model/agent-authored HTML stays XSS-safe.
         if (lang === 'html' || lang === 'htm') return htmlPreview(code);
+        if (lang === 'sn-object') return objectBlock(code);
         return `<pre><code${lang ? ` class="lang-${lang}"` : ''}>${esc(code)}</code></pre>`;
       }
       const out = [];
@@ -254,5 +357,5 @@
   // them as plain text so terse status replies are not markdown-mangled.
   register('_system', plain);
 
-  window.snFormatter = { register, format, markdown, plain, esc, bindHtmlPreviews, themeHtmlPreviews };
+  window.snFormatter = { register, format, markdown, plain, esc, bindHtmlPreviews, themeHtmlPreviews, themeFrame, objectBlock };
 })();

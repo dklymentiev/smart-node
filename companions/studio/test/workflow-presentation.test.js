@@ -52,7 +52,7 @@ function rule(selector) {
   return match[1];
 }
 
-test('branch graph uses rows and draws forward and return wires vertically', () => {
+test('branch graph uses rows and draws forward and return wires with square corners', () => {
   const f = functions();
   const steps = [{ name: 'first' }, { name: 'second' }, { name: 'third' }];
   const edges = [{ from: 'first', to: 'second', label: '' },
@@ -74,8 +74,10 @@ test('branch graph uses rows and draws forward and return wires vertically', () 
     getAttribute: () => JSON.stringify(edges),
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 150 }),
   });
-  assert.match(svg.innerHTML, /M 50 40 C 50 70, 50 70, 50 100/);
-  assert.match(svg.innerHTML, /M 90 115 C 150 115, 150 25, 90 25/);
+  // square corners, as on the site: down, across, down; back up a lane on the right
+  assert.match(svg.innerHTML, /M 50 40 V 70 H 50 V 100/);
+  assert.match(svg.innerHTML, /M 90 115 H 150 V 25 H 90/);
+  assert.doesNotMatch(svg.innerHTML, / C /);
 });
 
 test('workflow detail has a studio canvas and reports the run state', async () => {
@@ -118,4 +120,14 @@ test('sidebar agent names can truncate without shrinking the avatar', () => {
   assert.match(rule('.agent .sn-av'), /flex:\s*0\s+0\s+auto/);
   assert.match(rule('.agent > div'), /min-width:\s*0/);
   assert.match(rule('.agent .nm, .agent small'), /text-overflow:\s*ellipsis/);
+});
+
+
+test('the studio canvas draws its wires straight or with rounded corners, never as curves', () => {
+  const draw = source.match(/^function wfsDraw\(\)[\s\S]*?^}/m)[0];
+  assert.doesNotMatch(draw, / C \$\{/, 'no curve left in the studio canvas');
+  const round = new Function(source.match(/^function wfsRound\([\s\S]*?^}/m)[0] + '; return wfsRound;')();
+  assert.equal(round([[0, 0], [0, 50], [40, 50]]), 'M 0 0 L 0 42 Q 0 50 8 50 L 40 50');
+  // a short run never gets a corner bigger than half of it
+  assert.equal(round([[0, 0], [0, 6], [40, 6]]), 'M 0 0 L 0 3 Q 0 6 3 6 L 40 6');
 });

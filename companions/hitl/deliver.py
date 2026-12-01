@@ -19,6 +19,10 @@ QUEUE = Path(os.environ.get("HITL_QUEUE", "/var/lib/smart-node/hitl-queue"))
 SOCKET = os.environ.get("SN_CORE_API_SOCKET", "/run/smart-node/api/core-api.sock")
 MARKERS = QUEUE / "delivered"
 TASK_REF = re.compile(r"^task:([1-9][0-9]*)$")
+# A settled request waits for this pass before its agent is woken
+# (the asker learns the decision at once); a delivered request is skipped by
+# its marker.
+PASS_SECONDS = float(os.environ.get("HITL_DELIVERY_SECONDS", "5"))
 log = logging.getLogger("hitl-delivery")
 
 
@@ -34,8 +38,8 @@ def api(method: str, path: str, body: dict | None = None):
         body = {"method": method, "path": path.removeprefix("/api/planner/"),
                 "body": body}
         method, path = "POST", "/api/hitl/planner"
-    elif not ((path == "/api/hitl/wake" and method == "POST")
-              or (method == "GET" and path.startswith("/api/hitl/recipient/"))):
+    elif not ((path in ("/api/hitl/wake", "/api/hitl/approval") and method == "POST")
+              or (method == "GET" and path.startswith(("/api/hitl/recipient/", "/api/hitl/approval/")))):
         raise ValueError("operation outside HITL delivery port")
     conn = UnixConnection("localhost", timeout=15)
     try:
@@ -63,6 +67,40 @@ def stopped_for_another_reason(task: dict) -> bool:
     return state == "queued" and task.get("wait_reason") not in (None, "approval", "review")
 
 
+def report(item: dict) -> bool:
+    """Tell core-api what this request is and whether it is settled, so the
+    Studio can show it on the person's Approvals page and in a chat card.
+    Every pass: core-api says it on the event stream only when
+    something changed. A failed report is logged and never holds the delivery
+    of an answer back; True when core-api took it."""
+    try:
+        api("POST", "/api/hitl/approval", {
+            "request_id": item["request_id"], "reference": item.get("reference", ""),
+            "agent": item["agent"], "recipient": item["recipient"],
+            "recipient_actor_id": item["recipient_actor_id"],
+            "title": item.get("title") or "", "text": item.get("text") or "",
+            "choices": item.get("choices"), "manifest": item.get("manifest"),
+            "mode": item.get("mode", "device"),
+            "assurance": item.get("assurance"),
+            "link": item.get("link"), "expires_at": item.get("expires_at"),
+            "result": item.get("result"),
+        })
+        return True
+    except Exception as exc:  # noqa: BLE001 -- the Studio view waits, the answer does not
+        log.warning("approval report for %s not taken: %s", item.get("request_id"), exc)
+        return False
+
+
+def report_settled(item: dict, reported: Path) -> None:
+    """A settled request is reported until core-api took it, also after its
+    answer was delivered (the done marker stops everything else): otherwise
+    a report lost to a core-api restart left the Studio offering to sign an
+    answered request until it expired."""
+    if not reported.exists() and report(item):
+        MARKERS.mkdir(parents=True, exist_ok=True)
+        reported.touch(mode=0o600, exist_ok=True)
+
+
 def task_path(task_id: int, suffix: str = "") -> str:
     return f"/api/planner/api/v1/tasks/{task_id}{suffix}"
 
@@ -81,7 +119,10 @@ def process(path: Path) -> None:
     marker = MARKERS / f"{rid}.json"
     asked = MARKERS / f"{rid}.asked"
     commented = MARKERS / f"{rid}.commented"
+    reported = MARKERS / f"{rid}.reported"
     if marker.exists():
+        if item.get("result") is not None:
+            report_settled(item, reported)
         return
     if item.get("result") is None and (QUEUE / "delivery" / f"{rid}.json").exists():
         return  # the settled copy owns this request now
@@ -102,6 +143,10 @@ def process(path: Path) -> None:
         if result["status"] == "answered":
             if result.get("request_id") != rid or result.get("caller_ref") != item["reference"]:
                 raise ValueError(f"{rid}: verified answer does not match task reference")
+    # only what passed every check above reaches the Studio (an answer for
+    # another task is refused here, never shown as settled)
+    if result is not None:
+        report_settled(item, reported)
     if not asked.exists():
         request_comment = (
             f"HITL request {rid} for task #{task_id}\n"
@@ -126,9 +171,21 @@ def process(path: Path) -> None:
     if result is None:
         if task["assignee"] != recipient_actor_id:
             raise ValueError(f"{rid}: human handoff did not land")
-        return
+        # Shown to the person only now that the task is theirs: ask_human
+        # releases the link on the same condition, and a Sign button before it
+        # would let an answer through that the agent was told to hold back.
+        report(item)
+        if item.get("mode") != "studio":
+            return
+        # Answered in the Studio: core-api holds the outcome; an
+        # answered or expired one goes on exactly as a signed answer does.
+        outcome = api("GET", f"/api/hitl/approval/{rid}")
+        if outcome.get("status") not in ("answered", "expired"):
+            return
+        result = {**outcome, "caller_ref": item["reference"], "signed_at": outcome.get("decided_at")}
+        item = {**item, "result": result}
     if not commented.exists():
-        content = json.dumps({
+        fields = {
             "type": "workflow:answer", "source": "hitl",
             "request_id": rid, "reference": item["reference"],
             "asking_actor_id": agent, "recipient_actor_id": recipient_actor_id,
@@ -136,7 +193,10 @@ def process(path: Path) -> None:
             "answer": result.get("answer"), "signed_at": result.get("signed_at"),
             "assurance": result.get("assurance"),
             "proof_token": result.get("proof_token"),
-        }, ensure_ascii=False, sort_keys=True)
+        }
+        if result.get("confirmation"):
+            fields["confirmation"] = result["confirmation"]
+        content = json.dumps(fields, ensure_ascii=False, sort_keys=True)
         # The worker may crash after Planner commits the comment but before
         # writing its local marker. Read the durable task log on every retry.
         # Compare the whole canonical payload: another comment with the same
@@ -177,7 +237,7 @@ def main() -> None:
                     process(path)
                 except Exception as exc:
                     log.warning("delivery pending for %s: %s", path.name, exc)
-        time.sleep(10)
+        time.sleep(PASS_SECONDS)
 
 
 if __name__ == "__main__":

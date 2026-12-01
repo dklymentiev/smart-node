@@ -195,7 +195,7 @@ SERVICE_AGENTS_DEFAULT="${SMART_NODE_SERVICE_AGENTS:-voice:*;brin:*}"
 # dispatcher, its runner and its watchers; `voice` is the voice line; `flows`
 # is the workflow launcher core-api itself starts, which writes a run's events;
 # `gateway` reads an agent's assembled prompt when it opens a session and
-# records the end of a chat turn it ran (record-webchat, task 590);
+# records the end of a chat turn it ran (record-webchat);
 # `core-api` is core-api's own prompt recomposer, run by this installer.
 # brin's reads of agents, tools, prompts, MCP servers, budgets and people are
 # what it needs to wake an agent and run a turn. They took no identity before

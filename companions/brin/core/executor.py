@@ -137,6 +137,16 @@ CHAT_AT_RULE = (
     "answer. send_message to a colleague from here does the same. Write @name only "
     "when you call someone.]\n\n")
 
+# How to show something in a Studio chat instead of describing it:
+# the Studio draws a ```sn-object``` block; a task or an approval is named by
+# its id only and the Studio reads the rest from the node.
+CHAT_OBJECT_RULE = (
+    "[To show a table, a video, a Google document, a picture, a task or an approval "
+    "here, put a block ```sn-object with one JSON object: {\"type\":\"table\",\"columns\":[...],"
+    "\"rows\":[[...]]}, {\"type\":\"video\",\"url\":...}, {\"type\":\"page\",\"url\":...}, "
+    "{\"type\":\"image\",\"url\":...}, {\"type\":\"task\",\"id\":N} or "
+    "{\"type\":\"approval\",\"request_id\":...}. The chat draws it.]\n\n")
+
 
 class GatewayWorkingError(Exception):
     """Gateway returned 202: the turn is still running as a background task.
@@ -301,10 +311,10 @@ class Executor:
         # backend. Opaque (claude-cli) agents and mcp-only grants fall through
         # to the normal gateway turn below. The loop yields one final chunk
         # (works for streaming and non-streaming callers; token streaming TODO).
-        # What the turn is given in a chat besides the person's words (task
-        # 590): what arrived since the agent last saw it, and how to call a
+        # What the turn is given in a chat besides the person's words:
+        # what arrived since the agent last saw it, and how to call a
         # colleague there. Every way of running the turn gets it.
-        chat_prefix = (CHAT_AT_RULE if desk_of(conversation_id) else "") + (chat_tail or "")
+        chat_prefix = (CHAT_AT_RULE + CHAT_OBJECT_RULE if desk_of(conversation_id) else "") + (chat_tail or "")
 
         if _default_agent:
             tool_answer = await self._maybe_run_tool_loop(
@@ -564,7 +574,7 @@ class Executor:
             body["client_turn_id"] = client_turn_id
         if bus_message_id is not None:
             # The person's message on the bus: the gateway writes the answer to
-            # it when the turn ends, however long it runs (task 590).
+            # it when the turn ends, however long it runs.
             body["bus_message_id"] = bus_message_id
         timeout = gateway_call_timeout()
         if wait_seconds is not None:

@@ -53,7 +53,9 @@ s = open(sys.argv[1], encoding="utf-8").read()
 i = s.index("function decisionBody")
 fn = s[i:s.index("async function gateDecide")]
 assert "body.assignee = doer.value" in fn and "if (doer && doer.value)" in fn, "the choice is not sent, or is sent empty"
-assert "JSON.stringify(decisionBody(note, host))" in s, "the decision does not carry the choice"
+# the shared request sends the body it is given, as JSON
+assert "postTaskDecision(id, decision, decisionBody(note, host))" in s, "the decision does not carry the choice"
+assert "body: JSON.stringify(body || {})" in s[s.index("async function postTaskDecision"):][:600], "the request drops the body"
 PY
 then ok "the choice goes with the decision as assignee, only when made"
 else bad "the choice does not reach the planner"; fi

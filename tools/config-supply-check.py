@@ -115,7 +115,7 @@ ALLOW = {
         "optional override of the Python the source tests run under (tests/run-source.sh); "
         "unset, the runner probes python3 and the usual venvs and says so when none will do",
     "SN_GATEWAY_PY":
-        "optional override of the gateway Python for the chat suite (tests/chat-group-590.test.sh); "
+        "optional override of the gateway Python for the chat suite (tests/chat-group.test.sh); "
         "unset, the test picks the node venv or the first python with the modules it needs",
     "SN_REIN_SCHEMAS":
         "optional override for the flow linter: where the engine schemas are "

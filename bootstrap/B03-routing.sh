@@ -109,6 +109,16 @@ INTERNAL_DOMAIN="${SMART_NODE_INTERNAL_DOMAIN:-}"
 # the real DNS entry. Empty stays legal; this is carried forward from routing.env
 # across re-runs that do not restate the variable.
 VOICE_HOSTNAME="${SMART_NODE_VOICE_HOSTNAME:-}"
+# Trusted proxies -- optional. The proxies in front of this node's
+# Traefik, such as a CDN: "cloudflare" (its published ranges, below) or address
+# ranges separated by spaces. Traefik keeps the client address they forward
+# instead of taking theirs, and Authum counts sign-in attempts per real client.
+# Empty: nothing in front, the address Traefik sees is the client's. Carried
+# forward from routing.env; SMART_NODE_TRUSTED_PROXIES=- clears it.
+TRUSTED_PROXIES="${SMART_NODE_TRUSTED_PROXIES:-}"
+# Cloudflare's published ranges (https://www.cloudflare.com/ips-v4 and -v6,
+# read 2026-11-29). They change rarely; raise this list with them.
+CLOUDFLARE_RANGES="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
 # Traefik image -- pinned. v3 carries the docker + file providers and the
 # v3 ACME/redirect config this stage writes. Must be a current v3: the
 # docker-provider client in older v3 tags (e.g. v3.3) negotiates down to
@@ -453,6 +463,7 @@ entryPoints:
 $WEB_REDIRECT
   websecure:
     address: ":443"
+$(trusted_ips_yaml)
 
 providers:
   docker:
@@ -553,6 +564,8 @@ http:
         trustForwardHeader: true
         authResponseHeaders:
           - "Remote-User"
+          - "Remote-Auth-Method"
+          - "Remote-Reconfirm"
   services:
     authum-internal:
       loadBalancer:
@@ -734,6 +747,40 @@ carry_forward_voice_hostname() {
 }
 
 
+# trusted_ips_yaml -- the websecure entrypoint keeps X-Forwarded-For only from
+# the trusted proxies; from anyone else Traefik replaces it with the address it
+# was reached from. Nothing when there are none.
+trusted_ips_yaml() {
+    [[ -n "$TRUSTED_RANGES" ]] || return 0
+    printf '    forwardedHeaders:\n      trustedIPs:\n'
+    local r
+    for r in $TRUSTED_RANGES; do printf '        - "%s"\n' "$r"; done
+}
+
+# carry_forward_trusted_proxies -- keep the trusted proxies across re-runs that
+# do not restate SMART_NODE_TRUSTED_PROXIES, and resolve them to address
+# ranges (TRUSTED_RANGES) for Traefik and, through routing.env, Authum.
+carry_forward_trusted_proxies() {
+    if [[ "$TRUSTED_PROXIES" == "-" ]]; then
+        TRUSTED_PROXIES=""
+        log "trusted proxies cleared (SMART_NODE_TRUSTED_PROXIES=-)"
+    elif [[ -z "$TRUSTED_PROXIES" && -r "$ROUTING_ENV" ]]; then
+        TRUSTED_PROXIES=$(sed -n 's/^SMART_NODE_TRUSTED_PROXIES=//p' "$ROUTING_ENV" | tail -1 | tr -d '"')
+    fi
+    if [[ "$TRUSTED_PROXIES" == "cloudflare" ]]; then
+        TRUSTED_RANGES="$CLOUDFLARE_RANGES"
+    else
+        TRUSTED_RANGES="$TRUSTED_PROXIES"
+        local r
+        for r in $TRUSTED_RANGES; do
+            [[ "$r" =~ ^[0-9a-fA-F:.]+/[0-9]{1,3}$ ]] \
+                || die "SMART_NODE_TRUSTED_PROXIES: '$r' is neither 'cloudflare' nor an address range (a.b.c.d/n)"
+        done
+    fi
+    [[ -n "$TRUSTED_PROXIES" ]] && log "trusted proxies: $TRUSTED_PROXIES"
+    return 0
+}
+
 write_routing_env() {
     # The routing contract -- the parallel to persistence.env. Later
     # stages (B04..B06) and Phase 2 companions read it to learn the
@@ -764,6 +811,9 @@ write_routing_env() {
         # SMART_NODE_VOICE_HOSTNAME: only written when explicitly set. Empty means
         # "use the default voice.<domain>", which the companion derives itself.
         [[ -n "$VOICE_HOSTNAME" ]] && echo "SMART_NODE_VOICE_HOSTNAME=$VOICE_HOSTNAME"
+        # the setting as given (carried forward) and the ranges it means (read by B05)
+        echo "SMART_NODE_TRUSTED_PROXIES=\"$TRUSTED_PROXIES\""
+        echo "SMART_NODE_TRUSTED_PROXY_RANGES=\"$TRUSTED_RANGES\""
         # Subnet and live gateway for the smart-node Docker network, recorded here
         # so future B03 runs compare the live network against this pin, and companions
         # derive the gateway from the contract file rather than baking it.
@@ -839,6 +889,7 @@ run_intent() {
     carry_forward_node_domain
     carry_forward_acme_email
     carry_forward_internal_domain
+    carry_forward_trusted_proxies
     carry_forward_voice_hostname
     write_traefik_config
     write_dynamic_tls

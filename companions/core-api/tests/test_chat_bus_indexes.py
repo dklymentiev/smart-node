@@ -1,4 +1,4 @@
-"""D8 (task 590 review): the chat's hot reads on sn_core.messages filter on
+"""D8 (docs/chat-contract.md): the chat's hot reads on sn_core.messages filter on
 metadata with no index, and desk_rows built the whole chat before applying
 `after`. The answer lookup and the chat-call lookups have partial indexes;
 desk_rows narrows each source by `after` first and gives the same rows.

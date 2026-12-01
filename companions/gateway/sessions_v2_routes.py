@@ -438,7 +438,7 @@ def _turn_record(req: "SendMessageRequest", sess: Dict[str, Any]) -> Optional[Di
 
 
 #: Person messages (bus ids) dropped because their session was retired by a
-#: context handoff while they waited (D1, task 590 review). The caller that got
+#: context handoff while they waited (D1, docs/chat-contract.md). The caller that got
 #: a 409 sends them again at once; one that already had its 202 learns of it
 #: here: brin's watcher reads the list next to the desks in progress, sends the
 #: message again, or writes "not delivered". Kept for ten minutes, and gone as
@@ -463,6 +463,8 @@ def _sent_again(bus_id: Optional[int]) -> None:
 #: record and a hiccup must not lose it, but the session's next turn waits.
 _RECORD_ATTEMPTS = 3
 _RECORD_TIMEOUT_S = 10.0
+#: The read report sits before the turn on the person's wait: short.
+_READ_TIMEOUT_S = 3.0
 
 
 async def _post_record_webchat(body: Dict[str, Any]) -> bool:
@@ -503,7 +505,7 @@ async def _record_turn_end(record: Optional[Dict[str, Any]], state: str, text: s
             "answering": record["answering"], "turn_state": state,
             # The error line is for an errored turn only: a completed turn may
             # have answered through its tools and a stop may come before any
-            # word (D2, task 590 review). core-api records those as they are.
+            # word (D2, docs/chat-contract.md). core-api records those as they are.
             "turns": [{"role": "assistant",
                        "text": text or (_ERRORED_TURN_LINE if state == "errored" else "")}]}
     if tools is not None:
@@ -514,6 +516,39 @@ async def _record_turn_end(record: Optional[Dict[str, Any]], state: str, text: s
                          record["desk"], record["answering"])
     except Exception:  # noqa: BLE001
         logger.exception("recording the end of a chat turn failed")
+
+
+async def _report_taken(record: Optional[Dict[str, Any]]) -> None:
+    """Tell core-api that the chat's agent was given the person's message.
+    Never raises.
+
+    The two ticks are drawn from this. They used to wait for the answer, so the
+    person saw the answer first and "read" after it. brin's agent.turn_started
+    is not the moment: it is written when the message arrives, also for one
+    that then waits behind a running turn. This is said when the wait is over.
+    core-api records the read and tells the chat's open pages; the
+    gateway does not write reads itself. One try: if it is lost, the answer
+    records the read when the turn ends."""
+    if not record:
+        return
+    if not _CORE_API_URL:
+        logger.error("chat message %s read cannot be reported: CORE_API_URL is not set",
+                     record.get("answering"))
+        return
+    import httpx as _httpx
+    import core_api_proof
+    try:
+        async with _httpx.AsyncClient(timeout=_READ_TIMEOUT_S) as client:
+            r = await client.post(
+                f"{_CORE_API_URL}/api/messages/record-read",
+                headers=core_api_proof.service_headers(),
+                json={"answering": record["answering"], "agent": record["agent"]})
+        if r.status_code != 200:
+            logger.warning("record-read refused message %s: %s %s",
+                           record.get("answering"), r.status_code, r.text[:200])
+    except Exception as exc:  # noqa: BLE001 -- the turn goes on
+        logger.warning("could not report that chat message %s was read: %s",
+                       record.get("answering"), exc)
 
 
 def _end_state(result: Dict[str, Any]) -> str:
@@ -579,6 +614,7 @@ async def _run_queued_turn_async(
                 raise SessionRetiredError(
                     (fresh or {}).get("status", "gone") if fresh else "gone"
                 )
+            await _report_taken(record)
             # Read the history only now: a turn that waited must see the answer
             # of the turn it waited for.
             history = session_service.get_history(session_id)
@@ -589,7 +625,7 @@ async def _run_queued_turn_async(
             if not result_future.done():
                 result_future.set_result(result)
             # The answer is the chat of record: on the bus before the
-            # maintenance below, which can take minutes (task 590).
+            # maintenance below, which can take minutes.
             state = _end_state(result)
             said = (result.get("response") or {}).get("content") or ""
             called = [c.get("name") for c in ((result.get("response") or {}).get("tool_calls") or [])
@@ -1027,7 +1063,7 @@ async def list_desks_in_progress():
 def _describe_queued(items: List[Dict[str, Any]]) -> None:
     """What waits behind each listed turn. A queued turn names its person's row
     twice: in the transcript (message_id) and on the bus (bus_message_id), which
-    is what the chat's rows carry since task 590."""
+    is what the chat's rows carry since 1.15.0."""
     for item in items:
         item["queued"] = _queued_turns(item["session_id"])
         item["running_turn_id"] = next(

@@ -113,7 +113,7 @@ def test_a_message_taken_back_is_not_shown(chat):
 
 
 def test_an_answer_written_before_tools_were_recorded_keeps_its_tool_line(chat):
-    """Answers on the bus from before task 590 carry no tool names; the
+    """Answers on the bus from before 1.15.0 carry no tool names; the
     transcript's are used for them until those chats age out."""
     desk, bus, transcript, owner = chat
     q = bus("inbound", "check the stock", 0)
@@ -151,7 +151,7 @@ def test_after_returns_only_what_came_later(chat):
 
 
 def test_an_answer_stopped_before_its_state_was_recorded_keeps_its_mark(chat):
-    """An answer on the bus from before task 590 has no turn_state; the
+    """An answer on the bus from before 1.15.0 has no turn_state; the
     transcript row of the same answer says whether it was cut short."""
     import db as dbmod
     desk, bus, transcript, owner = chat
@@ -183,7 +183,7 @@ def test_a_chat_from_before_task_590_keeps_the_order_it_was_written_in(chat):
 
 
 def test_a_message_recorded_when_sent_keeps_its_own_time(chat):
-    """Since task 590 the person's row is written when it is sent; it is not
+    """Since 1.15.0 the person's row is written when it is sent; it is not
     moved by a transcript row."""
     desk, bus, transcript, owner = chat
     transcript("user", "sent now", 3)                # the gateway's copy, later

@@ -1,4 +1,4 @@
-"""What kind of work a send on a session is (planner task 587).
+"""What kind of work a send on a session is.
 
 A chat is shown as working while any send runs on its session. Most sends
 are the person's turn; some are the node's own maintenance on that session

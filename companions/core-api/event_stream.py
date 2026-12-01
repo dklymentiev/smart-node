@@ -35,7 +35,7 @@ _desk_owner: dict[str, tuple[int, int] | None] = {}
 WAKE_TYPES = {"message.inbound", "agent.wake_requested", "reminder.sent"}
 _wakers: set[asyncio.Queue] = set()
 
-# Readers that missed events (planner task 587). A dropped event used to be
+# Readers that missed events. A dropped event used to be
 # silent: the page's socket stayed healthy, so it never read again and showed a
 # chat as working long after it had stopped. A reader that missed anything is
 # marked here, and its stream handler ends the stream; the Studio's socket then
@@ -135,7 +135,9 @@ def _deliver(conn, payload: str) -> None:
     # the Studio needs no polls at all.
     if not desk:
         t = str(note.get("type") or "")
-        if t.startswith("agent.") or t.startswith("message."):
+        # approval.*: a HITL request appeared or was settled; every
+        # open page re-reads its own approvals, so nobody sees another's
+        if t.startswith("agent.") or t.startswith("message.") or t.startswith("approval."):
             ev = {"id": note.get("id"), "type": t}
             if note.get("entity_type") == "agent":
                 ev["agent"] = note.get("entity_id")

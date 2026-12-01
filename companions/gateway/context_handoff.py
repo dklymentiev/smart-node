@@ -382,7 +382,7 @@ async def maybe_handoff(session_service, session_id: str, sess: Dict[str, Any],
         # process writing to the same pipe; the next person's turn would then
         # consume the abandoned handoff response.
         # Named for the chat: while this runs the page reads "Compacting
-        # context", not "Thinking" (planner task 587).
+        # context", not "Thinking".
         with turn_kinds.kind(session_id, "compacting"):
             handoff_response = await backend.send(session_id, history, HANDOFF_PROMPT)
         handoff_text = (handoff_response.content or "").strip()

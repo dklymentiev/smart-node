@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The Studio chat (task 590, docs/chat-contract.md): the companion tests that pin
+# The Studio chat (docs/chat-contract.md): the companion tests that pin
 # it, run by the release gate. They lived in the components and no gate ran them
-# (task 590 review D9), so a later edit could break the chat with every gate green.
+# (D9, docs/chat-contract.md), so a later edit could break the chat with every gate green.
 #
-#   tests/chat-group-590.test.sh
+#   tests/chat-group.test.sh
 #
 # Each part runs with its component's python (SN_BRIN_PY, SN_GATEWAY_PY,
 # CORE_API_PY; default: the node's venvs). A part whose python, node or initdb is
@@ -38,8 +38,8 @@ if command -v node >/dev/null 2>&1; then
     (cd "$C/studio" && node --test test/chat-shell-model.test.mjs test/chat-author-from-record.test.mjs \
         test/chat-one-stream.test.mjs test/chat-send-accepted.test.mjs test/live-chat.test.mjs \
         test/live-indicator.test.mjs test/read-receipts.test.mjs test/queue-cancel.test.mjs \
-        test/thinking-settles.test.mjs test/compacting-label.test.mjs >/tmp/chat590-studio.$$ 2>&1)
-    rc=$?; [[ $rc -ne 0 ]] && tail -20 /tmp/chat590-studio.$$; rm -f /tmp/chat590-studio.$$
+        test/thinking-settles.test.mjs test/compacting-label.test.mjs >/tmp/chat-studio.$$ 2>&1)
+    rc=$?; [[ $rc -ne 0 ]] && tail -20 /tmp/chat-studio.$$; rm -f /tmp/chat-studio.$$
     part "studio chat tests" $rc
 else
     part "studio chat tests (no node)" 77

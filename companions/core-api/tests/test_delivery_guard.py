@@ -1,5 +1,5 @@
-"""The delivery guard (chat contract, docs/chat-contract.md; task 590 review
-round 2). Every person message gets one outcome: a message with none, older
+"""The delivery guard (chat contract, docs/chat-contract.md).
+Every person message gets one outcome: a message with none, older
 than two minutes, and with no live turn for its chat in the gateway, is given
 "not delivered" in the chat. It is on the bus, so a restart of the gateway or
 brin loses nothing; a pass that cannot read the gateway marks nothing.

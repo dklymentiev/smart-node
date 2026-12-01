@@ -13,6 +13,88 @@ and are not listed here.
 
 ## [Unreleased]
 
+## [1.15.2] - 2026-11-30
+
+Everything after 1.15.0 is in this release; there is no 1.15.1.
+
+- "Read by" the chat agent appears when the agent is given the message, before
+  its answer. It used to appear with the answer. A message waiting behind a
+  running turn stays "Sent" until its own turn starts.
+- Ticks instead of the "Sent" / "Read by" words under the person's message:
+  one tick when sent, two once an agent has read it. Hovering the ticks names
+  who read it and when; a click or tap lists the same in a popover. Chat
+  history gives `read_at` (each reader's first time) next to `read_by`.
+- A message sent to colleagues only shows its ticks too, with every colleague
+  it was sent to.
+- Read receipts are one record, `sn_core.message_reads`, written by core-api
+  when an agent is given a message, instead of being worked out again from
+  answers, events and @call states on every history read. Fixed on the way:
+  "not delivered" no longer shows as read; a colleague has read only what its
+  call showed it; a wake that failed takes its read back. The gateway reports
+  the hand-off to core-api (`POST /api/messages/record-read`) instead of
+  writing the event log. Existing chats keep their receipts (one-time backfill
+  when the table is created).
+- A colleague whose wake fails is said to be failing in the chat: "<Name> could
+  not start: the model provider is not answering. Next try at HH:MM", instead
+  of "Waiting for <Name> to start" for as long as the provider refuses.
+- Workflow pictures in the Studio are drawn as a flowchart: straight drops,
+  rounded turns, one trunk for all the wires into the same step, loops that
+  come back in through the top, no wire under a neighbouring step or through
+  a label. They used to be curves that bunched together.
+- Approvals: one place for everything waiting for the person's decision. The
+  left menu "Approvals" shows cards of the person's HITL requests and of the
+  planner tasks waiting for approval, with a count that changes by itself;
+  each decision is the same card opened at `/approvals/<id>`. A task is
+  approved or rejected there, with who will do it shown beside the buttons as a
+  face and changeable from the agent picker; a decided one offers Back where
+  the buttons were. Requests are kept in `sn_core.approvals`, reported by the
+  HITL delivery worker; the node says `approval.changed` on the live stream.
+- Answer an agent's question in the Studio (`SN_HITL_MODE=studio`, the
+  default; `device` keeps the separate signing page). An ordinary request is
+  confirmed by the person's sign-in: one tap. An important one (assurance
+  `fresh`: money, deleting, access, publishing in the person's name) asks for
+  that very answer to be confirmed again with a passkey, or the password where
+  passwords sign in, good for 120 s; a decline ("cancel") needs no such check.
+  Authum tells the node how the person signed in (`Remote-Auth-Method`,
+  `Remote-Reconfirm`), believed only beside the proxy proof. The asking agent
+  learns the answer and how it was confirmed. Requests default to ordinary.
+- A HITL request is a form: an agent gives `ask_human` content blocks (text, a
+  quote of a post with its link, HTML) and answer fields (text, number, date,
+  a choice from a list shown as options to tap, several choices, a checkbox),
+  and each option may carry a note said under it. The Studio draws the request
+  with the HITL engine's own renderer (`hitl-form.js`, served from the HITL
+  install), so it looks and reads as on the signing page, in light and dark,
+  on a phone too. The answer carries the fields, checked by the engine's own
+  rules (`caller/hitl_schema.py`, shared by the caller, the bridge and
+  core-api); an important answer's confirmation covers the fields too. The
+  node itself shows a new request to the person: a card in their chat with the
+  asking agent and a short notice from that agent's own Telegram bot, once;
+  agents no longer send links.
+- Sign-in: the client address is the right-most forwarded entry that is not a
+  trusted proxy (`SMART_NODE_TRUSTED_PROXIES`, `cloudflare` or ranges); it was
+  the left-most, which a client could write. Password tries are limited per
+  name as well as per address. Ten one-time recovery codes, made on the
+  settings page, sign in only to add a new passkey. An update keeps password
+  sign-in off when it was switched off. Signing in with no page to return to
+  lands in the Studio.
+- Chat: the reply being written is drawn as markdown, as the finished one, and
+  a card or a table appears only when the reply is complete (its raw block no
+  longer flashes). A chat list says a card in the last message by what it is
+  ("Approval request") instead of its source. The Studio opens the chat you
+  were last in on this device.
+- The sign-in page puts the way in first and the ways back in under it; a node
+  with password sign-in off no longer offers a password reset there. Authum
+  image 1.0.21.
+- The agent picker (New chat, who does a task) leaves out service identities,
+  agent rows with no runtime.
+- Three answers or more stack on a phone, so no button label breaks into two
+  lines.
+- An agent can show a table, a video, a Google document, a picture, a task or an
+  approval in a chat with a ```` ```sn-object ```` block; the Studio draws it.
+- The agent that asked for a HITL decision learns the answer within about 10 s
+  (it could take 40 s): the bridge asks every 5 s and the delivery pass runs
+  every 5 s (`HITL_WATCH_SECONDS`, `HITL_DELIVERY_SECONDS`).
+
 ## [1.15.0] - 2026-11-28
 
 Upgrade notes: [docs/upgrade/1.15.0.md](docs/upgrade/1.15.0.md).

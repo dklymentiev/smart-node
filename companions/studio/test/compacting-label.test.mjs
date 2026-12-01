@@ -1,5 +1,5 @@
 // An agent compacting its context says so wherever it is shown working
-// (planner task 590 item 12; the chat says it since task 587).
+// (the chat says it since 1.15.0).
 //
 // The gateway names a maintenance send (kind "compacting") in the agent's
 // console. The chat drew "Compacting context"; the agent page and the chat

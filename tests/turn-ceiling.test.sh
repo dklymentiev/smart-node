@@ -84,7 +84,7 @@ scope = dict(os=os, DirectAgent=DirectAgent, MessageRequest=object, JSONResponse
              router=types.SimpleNamespace(route=route),
              agent_registry=types.SimpleNamespace(get_active=lambda _user: None),
              executor=Executor(), launch_async=launch,
-             # whose chat a conversation id names (task 590)
+             # whose chat a conversation id names
              desk_of=lambda c: (str(c)[5:] or None) if str(c or '').startswith('desk:') else None)
 exec(compile(ast.Module(body=[handler], type_ignores=[]), 'main.py', 'exec'), scope)
 request = types.SimpleNamespace(message='hello', context={'user_id':'channel:caller'},

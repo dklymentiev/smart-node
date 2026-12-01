@@ -214,29 +214,16 @@ async function replayFromAnchor(recipientId, encPubkey, anchor, items, origin, r
   return { epoch: st.epoch, seq: st.seq, head, credentials: creds, enc_pubkey: encPubkey, fingerprint: fingerprintOf(unb64u(head)) };
 }
 
-// The one form of an answer, wherever on the page it is given, and the form the caller library
-// accepts: a choice when the schema has choices; fields, as an object, whenever the schema has
-// fields and the choice is not cancel, even if none was filled in; a comment only when one was written.
-function shapeAnswer(schema, choice, fields, comment) {
-  const answer = {};
-  if ((schema.choices || []).length || choice === 'cancel') answer.choice = choice;
-  if (answer.choice !== 'cancel' && (schema.fields || []).length) answer.fields = fields || {};
-  if (schema.comment && typeof comment === 'string' && comment.trim() !== '') {
-    answer.comment = comment.trim().slice(0, schema.comment.max_length);
-  }
-  return answer;
-}
-
-const CANCEL = { value: 'cancel', label: 'Cancel' };
-function withCancel(choices) {
-  return choices.some(c => c.value === 'cancel') ? choices : [...choices, CANCEL];
-}
-
 // ---- end: protocol helpers
+
+// Drawing a request and reading its answer form: hitl-form.js, shared with every page that shows a
+// request. Loaded before this file.
+const { TEXT_LIMIT, IMAGE_TYPES, CANCEL, el, shapeAnswer, withCancel, renderForm, renderFile, answerProblem } = HitlForm;
 
 const app = document.getElementById('app');
 
-class UserError extends Error {}
+// What the person can read and act on; hitl-form.js throws it for an answer to put right.
+const UserError = HitlForm.FormError;
 
 // The service presented something that contradicts what was sealed or signed. Shown as it is and
 // never retried another way: a second gesture would only be asked for the same refusal.
@@ -244,8 +231,6 @@ class Refused extends UserError {}
 
 // The request was not sealed to this recipient's key.
 class Undecryptable extends UserError {}
-
-const TEXT_LIMIT = 2000;  // a text answer without a max_length of its own; the caller library's limit too
 
 const ANSWER_BLOCK = 4096;
 
@@ -267,17 +252,6 @@ async function api(method, path, body) {
     throw e;
   }
   return data;
-}
-
-function el(tag, attrs = {}, ...children) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'class') e.className = v;
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-    else e.setAttribute(k, v);
-  }
-  for (const c of children) e.append(c);
-  return e;
 }
 
 function show(...nodes) {
@@ -935,8 +909,6 @@ async function renderReview(req, chip, key, next) {
 
 // ---------------------------------------------------------------- content blocks
 
-const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
-
 function blocksOf(manifest) {
   return Array.isArray(manifest.blocks) ? manifest.blocks : [];
 }
@@ -982,52 +954,6 @@ async function loadFile(payload, ref, progress) {
   return { mime: f.mime, name: f.name, bytes: out };
 }
 
-// A placeholder that fills in once the attachment is downloaded and decrypted.
-function deferred(b, payload, build) {
-  const name = b.name || 'Attachment';
-  const status = el('p', { class: 'note' }, name + ', loading...');
-  const box = el('div', { class: 'attachment', 'data-ref': b.ref }, status);
-  loadFile(payload, b.ref, p => { status.textContent = name + ', ' + Math.round(p * 100) + '%'; })
-    .then(f => box.replaceChildren(build(f)))
-    .catch(e => box.replaceChildren(el('p', { class: 'error' }, e.message || String(e))));
-  return box;
-}
-
-// Grows a content frame to its document's height, and keeps it fitted as images load.
-function fitHeight(frame) {
-  const fit = () => {
-    const d = frame.contentDocument;
-    if (d && d.documentElement) frame.style.height = (d.documentElement.scrollHeight + 2) + 'px';
-  };
-  frame.addEventListener('load', () => {
-    fit();
-    const d = frame.contentDocument;
-    if (d && window.ResizeObserver) new ResizeObserver(fit).observe(d.documentElement);
-  });
-}
-
-const MEDIA_TYPES = {
-  video: ['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime'],
-  audio: ['audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/ogg', 'audio/webm', 'audio/wav', 'audio/x-wav'],
-};
-
-function renderMedia(kind, f, b) {
-  if (!MEDIA_TYPES[kind].includes(f.mime)) return renderFile(f, b);
-  const m = el(kind, { class: kind, controls: '', preload: 'metadata', 'data-ref': b.ref });
-  if (kind === 'video') m.setAttribute('playsinline', '');
-  m.src = URL.createObjectURL(new Blob([f.bytes], { type: f.mime }));
-  const box = el('div', {}, m, renderFile(f, b));
-  return b.caption ? el('figure', {}, box, el('figcaption', {}, b.caption)) : box;
-}
-
-// Downloads are served as octet-stream so the browser never renders an attachment in this origin.
-function renderFile(f, b) {
-  const name = f.name || b.name || 'attachment';
-  const a = el('a', { class: 'file', download: name }, 'Download ' + name);
-  a.href = URL.createObjectURL(new Blob([f.bytes], { type: 'application/octet-stream' }));
-  return el('p', {}, a);
-}
-
 let pdfjsPromise = null;
 function loadPdfjs() {
   if (!pdfjsPromise) {
@@ -1045,133 +971,14 @@ function loadPdfjs() {
   return pdfjsPromise;
 }
 
-function renderPdf(f, b) {
-  const name = f.name || b.name || 'PDF';
-  const box = el('div', { class: 'pdf', 'data-ref': b.ref }, el('p', { class: 'note' }, name + ', loading...'));
-  (async () => {
-    const lib = await loadPdfjs();
-    const doc = await lib.getDocument({ data: f.bytes.slice(), isEvalSupported: false }).promise;
-    box.replaceChildren(el('p', { class: 'note' }, name + ', ' + doc.numPages + ' page(s)'));
-    for (let i = 1; i <= doc.numPages; i++) {
-      const page = await doc.getPage(i);
-      const base = page.getViewport({ scale: 1 });
-      const scale = Math.min(2, (box.clientWidth || 600) / base.width) * (window.devicePixelRatio || 1);
-      const viewport = page.getViewport({ scale });
-      const canvas = el('canvas', { class: 'pdf-page' });
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
-      box.append(canvas);
-      await page.render({ canvas, canvasContext: canvas.getContext('2d'), viewport }).promise;
-    }
-    box.dataset.pages = String(doc.numPages);
-    box.append(renderFile(f, b));
-  })().catch(e => {
-    box.replaceChildren(el('p', { class: 'error' }, 'Could not display the PDF: ' + e.message), renderFile(f, b));
-  });
-  return box;
-}
-
+// A block of this request: its attachments come out of the encrypted payload.
 function renderBlock(b, payload) {
-  switch (b.type) {
-    case 'text':
-      return el('p', { class: 'text' }, String(b.text || ''));
-    case 'html': {
-      // Scripts, forms, popups and navigation of the page are all off (sandbox without allow-scripts);
-      // allow-same-origin only lets this page measure the frame to fit its height. The inherited CSP
-      // permits the fragment's own CSS but no remote images, fonts or requests.
-      const frame = (html) => {
-        const f = el('iframe', { sandbox: 'allow-same-origin', class: 'fragment', title: b.title || 'Request content' });
-        f.srcdoc = html;
-        fitHeight(f);
-        return f;
-      };
-      return b.html !== undefined ? frame(b.html) : deferred(b, payload, f => frame(dec.decode(f.bytes)));
-    }
-    case 'image':
-      return deferred(b, payload, f => {
-        if (!IMAGE_TYPES.includes(f.mime)) return renderFile(f, b);
-        const img = el('img', { class: 'image', alt: b.alt || f.name || 'image', 'data-ref': b.ref });
-        img.src = URL.createObjectURL(new Blob([f.bytes], { type: f.mime }));
-        return b.caption ? el('figure', {}, img, el('figcaption', {}, b.caption)) : img;
-      });
-    case 'pdf':
-      return deferred(b, payload, f => renderPdf(f, b));
-    case 'video':
-    case 'audio':
-      return deferred(b, payload, f => renderMedia(b.type, f, b));
-    case 'file':
-      return deferred(b, payload, f => renderFile(f, b));
-    default:
-      return el('p', { class: 'note' }, 'This page cannot show content of type "' + b.type + '".');
-  }
+  return HitlForm.renderBlock(b, { load: (ref, progress) => loadFile(payload, ref, progress), pdfjs: loadPdfjs });
 }
 
 // ---------------------------------------------------------------- dictation
 // No voice input: keep call sites unchanged while removing browser speech access.
 function dictateButton() { return ''; }
-
-// ---------------------------------------------------------------- answer form
-
-function renderForm(schema) {
-  const inputs = {};
-  const nodes = (schema.fields || []).map(f => {
-    const id = 'field-' + f.name;
-    let input;
-    switch (f.type) {
-      case 'textarea': input = el('textarea', { id, rows: '3' }); break;
-      case 'number': input = el('input', { id, type: 'number', step: '1' }); break;
-      case 'date': input = el('input', { id, type: 'date' }); break;
-      case 'select':
-        input = el('select', { id }, el('option', { value: '' }, 'Choose...'),
-          ...f.options.map(o => el('option', { value: o.value }, o.label)));
-        break;
-      case 'multiselect':
-        input = el('div', { id, class: 'multi' }, ...f.options.map(o =>
-          el('label', { class: 'check' }, el('input', { type: 'checkbox', value: o.value }), ' ' + o.label)));
-        break;
-      case 'checkbox': input = el('input', { id, type: 'checkbox' }); break;
-      default: input = el('input', { id, type: 'text' });
-    }
-    if (f.type === 'number') {
-      if (f.min !== undefined) input.min = String(f.min);
-      if (f.max !== undefined) input.max = String(f.max);
-    }
-    if (['text', 'textarea', undefined].includes(f.type)) input.maxLength = f.max_length || TEXT_LIMIT;
-    inputs[f.name] = { f, input };
-    const label = f.label + (f.required ? ' *' : '');
-    if (f.type === 'checkbox') return el('label', { class: 'check' }, input, ' ' + label);
-    return f.type === 'textarea' ? el('label', {}, label, input, dictateButton(input)) : el('label', {}, label, input);
-  });
-  return { nodes, read: () => readForm(inputs) };
-}
-
-function readForm(inputs) {
-  const out = {};
-  for (const [name, { f, input }] of Object.entries(inputs)) {
-    if (f.type === 'checkbox') {
-      if (f.required && !input.checked) throw new UserError('Please confirm: ' + f.label);
-      out[name] = input.checked;
-      continue;
-    }
-    let v;
-    if (f.type === 'multiselect') v = [...input.querySelectorAll('input:checked')].map(i => i.value);
-    else if (f.type === 'number') v = input.value === '' ? null : Number(input.value);
-    else v = input.value.trim();
-    if (v === null || v === '' || (Array.isArray(v) && v.length === 0)) {
-      if (f.required) throw new UserError('Please fill in: ' + f.label);
-      continue;
-    }
-    if (f.type === 'number' && !Number.isSafeInteger(v)) throw new UserError(f.label + ' must be a whole number.');
-    if (typeof v === 'string' && ['text', 'textarea', undefined].includes(f.type) && [...v].length > (f.max_length || TEXT_LIMIT)) {
-      throw new UserError(f.label + ' is too long.');
-    }
-    if (f.type === 'number' && ((f.min !== undefined && v < f.min) || (f.max !== undefined && v > f.max))) {
-      throw new UserError(f.label + ' is out of range.');
-    }
-    out[name] = v;
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------- unlock and answer
 
@@ -1215,28 +1022,6 @@ async function render(req, chip, banner, key) {
 // marked data-hitl-choice="<value>"; media come from the encrypted attachments via
 // src="hitl:<ref>" or poster="hitl:<ref>". The design runs no scripts: this page reads its
 // controls. Whatever will be signed is shown in the service's own confirm bar first.
-
-// The same rules the caller applies, so the person sees a problem before signing.
-function answerProblem(schema, answer) {
-  const choices = (schema.choices || []).map(c => c.value);
-  if (answer.choice === 'cancel') return null;
-  if (choices.length && !choices.includes(answer.choice)) return 'Choose one of the options.';
-  for (const f of schema.fields || []) {
-    const v = (answer.fields || {})[f.name];
-    const missing = v === undefined || v === '' || (Array.isArray(v) && !v.length) || (f.type === 'checkbox' && v !== true && f.required);
-    if (missing) {
-      if (f.required) return 'Please fill in: ' + f.label;
-      continue;
-    }
-    const options = (f.options || []).map(o => o.value);
-    if (f.type === 'number' && (!Number.isSafeInteger(v) || (f.min !== undefined && v < f.min) || (f.max !== undefined && v > f.max))) return f.label + ' is out of range.';
-    if (['text', 'textarea', undefined].includes(f.type) && (typeof v !== 'string' || [...v].length > (f.max_length || TEXT_LIMIT))) return f.label + ' is too long.';
-    if (f.type === 'select' && !options.includes(v)) return f.label + ': choose one of the options.';
-    if (f.type === 'multiselect' && v.some(x => !options.includes(x))) return f.label + ': unknown option.';
-    if (f.type === 'date' && !/^\d{4}-\d{2}-\d{2}$/.test(v)) return f.label + ' must be a date.';
-  }
-  return null;
-}
 
 function readDesign(frames, schema, state) {
   const fields = {};

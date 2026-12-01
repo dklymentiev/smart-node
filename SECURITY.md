@@ -80,7 +80,8 @@ the kernel enforces it.
 2. Then turn password login off by setting `AUTHUM_PASSWORD_LOGIN=off` on the
    Authum container. The endpoint refuses server-side rather than merely hiding
    the form. Recovery afterwards needs shell access to the node: there is no
-   email reset and no recovery code, on purpose.
+   email reset. Make recovery codes on the sign-in settings page first: a code
+   signs in only to that page, to add a new passkey.
 
 ## Supported versions
 

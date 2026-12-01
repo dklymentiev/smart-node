@@ -63,7 +63,7 @@ def _new_desk(as_) -> str:
 
 
 def _turn(sql, tenant, desk, role, text, conv=None, at="clock_timestamp()"):
-    """One chat turn as the node records it since task 590: a web-chat row on
+    """One chat turn as the node records it since 1.15.0: a web-chat row on
     the bus (the person's when sent, the agent's answer at the turn's end).
     `conv` is kept for the callers; a chat's rows have one thread whatever key
     its gateway session had."""

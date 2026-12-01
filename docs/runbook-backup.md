@@ -19,7 +19,8 @@ The secrets are the part people lose. Postgres roles were created with random
 passwords written into env files. Restore the databases without those files and
 every service comes up unable to authenticate. Restore the panel without
 `/var/lib/smart-node/authum` and nobody can log in, including you: there is no
-email reset and no recovery code, on purpose.
+email reset; a recovery code from the sign-in settings page opens only that
+page, to add a new passkey.
 
 | What | Where | Lose it and |
 |---|---|---|

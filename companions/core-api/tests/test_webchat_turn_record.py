@@ -1,4 +1,4 @@
-"""Every chat turn reaches the bus, however long it runs (planner task 590).
+"""Every chat turn reaches the bus, however long it runs.
 
 sn_core.messages is the chat of record. brin wrote a desk turn to it only when
 the turn ended inside the synchronous window, as one person+answer pair; a turn
@@ -185,7 +185,7 @@ def test_a_message_taken_back_is_not_part_of_what_the_person_said(send):
 
 
 def test_an_answer_carries_the_tools_the_turn_used(send):
-    """The chat reads its tool line from the bus row (task 590 step 2), so the
+    """The chat reads its tool line from the bus row (step 2 of the chat on the bus), so the
     end of a turn brings the names of the tools it called."""
     desk = str(uuid.uuid4())
     mid = _person(send, desk)
@@ -197,7 +197,7 @@ def test_an_answer_carries_the_tools_the_turn_used(send):
 
 
 def test_a_message_recorded_alone_is_marked_as_written_when_sent(send):
-    """A user-only record is the person's message at send (brin, task 590):
+    """A user-only record is the person's message at send (brin):
     its time is the send time, and the chat may trust it."""
     desk = str(uuid.uuid4())
     _person(send, desk)
@@ -263,7 +263,7 @@ def test_a_message_with_no_at_names_calls_nobody(send):
 
 @pytest.mark.parametrize("state,silent", [("completed", True), ("stopped", False)])
 def test_an_answer_with_no_words_is_still_the_turns_outcome(send, state, silent):
-    """D2 (task 590 review): an answer with no text was dropped, so the person's
+    """D2 (docs/chat-contract.md): an answer with no text was dropped, so the person's
     message had no outcome at all. A completed turn with no words (it answered
     through its tools) is the agent's silence: recorded, not drawn. A stop before
     any word is a stop."""
@@ -283,7 +283,7 @@ def test_an_answer_with_no_words_is_still_the_turns_outcome(send, state, silent)
 
 
 def test_one_message_sent_twice_is_one_row_and_calls_once(send):
-    """D6 (task 590 review): brin's first write can time out while core-api
+    """D6 (docs/chat-contract.md): brin's first write can time out while core-api
     commits it, and brin wrote the message again with the pair. The same client
     turn id now finds the row already there: one row, its id, nobody called
     twice."""

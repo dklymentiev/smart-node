@@ -574,8 +574,8 @@ async def _owed_answers(client, agent):
     person's chat (origin): that person is waiting. A reply is owed nothing, a thanks
     above all, or two agents would never stop. awaiting_reply is one already seen and
     unanswered, the reason the node woke it again. The answer to its own @question
-    in a person's chat is owed its going on: the person waits for the rest (task
-    590; Milo's going on, written as plain text, was thrown away, 2026-11-26)."""
+    in a person's chat is owed its going on: the person waits for the rest
+    (Milo's going on, written as plain text, was thrown away, 2026-11-26)."""
     r = await client.get("%s/api/messages/inbox" % CORE, params={"limit": INBOX_LIMIT},
                          headers=_agent_delegation_headers(agent), timeout=15.0)
     rows = r.json().get("conversation") or [] if r.status_code == 200 else []

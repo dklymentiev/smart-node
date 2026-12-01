@@ -37,12 +37,17 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
+# The rules of a request's form, shared with every host that shows the same form.
+import hitl_schema
+from hitl_schema import (MAX_INT, NonCanonical, answer_problem, blocks_problem, is_int, schema_problem,
+                         strict_eq, strict_in)
+from hitl_schema import _list, bad_number as _bad_number
+
 EXIT_OK, EXIT_REJECTED, EXIT_PENDING, EXIT_USAGE, EXIT_INPUT, EXIT_HOLD = 0, 3, 10, 64, 65, 75
 BLOB_THRESHOLD = 2_000_000  # attachments above this size, and all video and audio, go as blobs
 BLOB_CHUNK = 65536
 CLOCK_SKEW = 300
 ANSWER_BLOCK = 4096  # answers are padded to a multiple of this before sealing, so their length says nothing
-MAX_INT = 2**53 - 1
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
@@ -85,36 +90,11 @@ def json_text(v: object, pretty: bool = False) -> str:
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
 
 
-def strict_eq(a: object, b: object) -> bool:
-    return type(a) is type(b) and a == b
-
-
-def strict_in(v: object, items: list) -> bool:
-    return any(strict_eq(v, x) for x in items)
-
-
-def is_int(v: object) -> bool:
-    return type(v) is int
-
-
-def _jcs_string(s: str) -> str:
-    return re.sub(r"[\ud800-\udfff]", lambda m: "\\u%04x" % ord(m.group()), json.dumps(s, ensure_ascii=False))
-
-
 def jcs(v: object) -> str:
-    """JSON Canonicalization Scheme (RFC 8785) for strings, integers, booleans, null, lists, objects."""
-    if v is None or isinstance(v, bool):
-        return json.dumps(v)
-    if isinstance(v, int):
-        return str(v)
-    if isinstance(v, str):
-        return _jcs_string(v)
-    if isinstance(v, (list, tuple)):
-        return "[" + ",".join(jcs(x) for x in v) + "]"
-    if isinstance(v, dict):
-        keys = sorted((str(k) for k in v), key=lambda k: k.encode("utf-16-be", "surrogatepass"))
-        return "{" + ",".join(_jcs_string(k) + ":" + jcs(v[k]) for k in keys) + "}"
-    raise Rejected("non_canonical_value")
+    try:
+        return hitl_schema.jcs(v)
+    except NonCanonical:
+        raise Rejected("non_canonical_value")
 
 
 def jcs_bytes(v: object) -> bytes:
@@ -475,133 +455,6 @@ def session_problem(proof: dict, record: dict, local: dict, cred: dict) -> None:
         raise Rejected("session_signature_invalid")
 
 
-def _list(v: object) -> list:
-    if isinstance(v, list):
-        return v
-    if isinstance(v, dict):
-        return list(v.values())
-    return []
-
-
-def _values(items: object) -> list:
-    return [x["value"] for x in _list(items) if isinstance(x, dict) and "value" in x]
-
-
-def answer_problem(answer: object, schema: dict) -> str | None:
-    """The answer must fit the caller's own schema exactly: a declared choice (or none when the
-    schema has no choices), declared fields only with values of their declared type, and an
-    optional comment. Anything else is refused."""
-    if not isinstance(answer, dict):
-        return "schema_mismatch"
-    if any(k not in ("choice", "fields", "comment") for k in answer):
-        return "schema_mismatch"
-    choices = _values(schema.get("choices"))
-    # A person can cancel any request, including one whose caller did not
-    # declare that choice. The page signs this explicit answer.
-    cancel = strict_eq(answer.get("choice"), "cancel")
-    if not cancel and ((not strict_in(answer.get("choice"), choices)) if choices else ("choice" in answer)):
-        return "schema_mismatch"
-    if "comment" in answer:
-        c = schema.get("comment")
-        limit = c.get("max_length") if isinstance(c, dict) else None
-        if not c or not isinstance(answer["comment"], str) or len(answer["comment"]) > (limit if is_int(limit) else 0):
-            return "schema_mismatch"
-    fields = _list(schema.get("fields"))
-    if not fields or cancel:
-        return "schema_mismatch" if "fields" in answer else None
-    given = answer.get("fields")
-    if not isinstance(given, dict):
-        return "schema_mismatch"
-    by_name = {f.get("name"): f for f in fields if isinstance(f, dict)}
-    for name, value in given.items():
-        if name not in by_name or field_problem(by_name[name], value):
-            return "schema_mismatch"
-    for f in fields:
-        if isinstance(f, dict) and f.get("required") and f.get("name") not in given:
-            return "schema_mismatch"
-    return None
-
-
-def field_problem(f: dict, v: object) -> bool:
-    options = _values(f.get("options"))
-    t = f.get("type") if f.get("type") is not None else "text"
-    if t == "checkbox":
-        return not isinstance(v, bool) or (bool(f.get("required")) and v is not True)
-    if t == "number":
-        return (not is_int(v) or (f.get("min") is not None and v < f["min"])
-                or (f.get("max") is not None and v > f["max"]))
-    if t == "date":
-        return not isinstance(v, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", v)
-    if t == "select":
-        return not strict_in(v, options)
-    if t == "multiselect":
-        if not isinstance(v, list) or not v or len({json.dumps(x, sort_keys=True) for x in v}) != len(v):
-            return True
-        return any(not strict_in(x, options) for x in v)
-    limit = f.get("max_length") if f.get("max_length") is not None else 2000
-    return not isinstance(v, str) or v == "" or len(v) > limit
-
-
-FIELD_TYPES = ("text", "textarea", "number", "date", "select", "multiselect", "checkbox")
-
-
-def _bad_number(v: object) -> bool:
-    if isinstance(v, bool):
-        return False
-    if isinstance(v, float) or (isinstance(v, int) and abs(v) > MAX_INT):
-        return True
-    if isinstance(v, dict):
-        return any(_bad_number(x) for x in v.values())
-    return isinstance(v, list) and any(_bad_number(x) for x in v)
-
-
-def schema_problem(schema: object) -> str | None:
-    """A schema the page can render and the caller can check: fields with unique names, known types,
-    options where needed; choices with unique values; whole numbers only."""
-    if not isinstance(schema, dict) or not schema:
-        return "answers must be an object"
-    if _bad_number(schema):
-        # A fraction or a number past 2^53 - 1 has no canonical encoding here, so no answer could verify.
-        return "every number must be a whole number of magnitude at most 2^53 - 1"
-    if any(k not in ("choices", "fields", "comment") for k in schema):
-        return "answers may hold choices, fields and comment"
-    if "comment" in schema:
-        c = schema["comment"]
-        if not isinstance(c, dict) or set(c) != {"max_length"} or not is_int(c["max_length"]) or not 1 <= c["max_length"] <= 2000:
-            return "comment must be {max_length: 1 to 2000}"
-    values: list = []
-    for c in _list(schema.get("choices")):
-        if (not isinstance(c, dict) or not isinstance(c.get("value"), str) or not isinstance(c.get("label"), str)
-                or c["value"] in values):
-            return "each choice needs a unique string value and a label"
-        values.append(c["value"])
-    names: list = []
-    for f in _list(schema.get("fields")):
-        if not isinstance(f, dict):
-            return "each field needs a unique name, a label and a known type"
-        t = f.get("type") if f.get("type") is not None else "text"
-        name = f.get("name")
-        if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", name) or name in names
-                or not isinstance(f.get("label"), str) or t not in FIELD_TYPES):
-            return "each field needs a unique name, a label and a known type"
-        if t in ("select", "multiselect"):
-            options = f.get("options")
-            # The page reads an option back as the string in its control: only strings can be answered.
-            if (not isinstance(options, list) or not options
-                    or any(not isinstance(o, dict) or not isinstance(o.get("value"), str) or o["value"] == ""
-                           or not isinstance(o.get("label"), str) for o in options)
-                    or len({o["value"] for o in options}) != len(options)):
-                return f"field {name} needs options with unique string values and labels"
-        if t in ("text", "textarea") and "max_length" in f and (not is_int(f["max_length"]) or not 1 <= f["max_length"] <= 2000):
-            return f"field {name}: max_length must be 1 to 2000"
-        if t == "number" and any(k in f and not is_int(f[k]) for k in ("min", "max")):
-            return f"field {name}: min and max must be whole numbers"
-        names.append(name)
-    if not _list(schema.get("choices")) and not _list(schema.get("fields")):
-        return "answers need choices, fields, or both"
-    return None
-
-
 def deadline(local: dict) -> int:
     """When the request expires: created_at + ttl, by this caller's own clock and its own record."""
     return parse_ts(local["body"]["created_at"]) + local["body"]["ttl"]
@@ -859,7 +712,7 @@ def cmd_ask(args: list[str]) -> dict:
 
 
 def ask_with_manifest(recipient_id: str, file: str, attachments: list[str], ttl: int, ref: str, policy: dict) -> dict:
-    """Content blocks (text, html, image, pdf, video, audio, file) and an answer schema with choices
+    """Content blocks (text, quote, html, image, pdf, video, audio, file) and an answer schema with choices
     and/or form fields. Attachments are given as ref=path and travel encrypted in the payload."""
     try:
         with open(file, encoding="utf-8") as f:
@@ -888,12 +741,9 @@ def ask_with_manifest(recipient_id: str, file: str, attachments: list[str], ttl:
             blob_ids.append(files[name]["blob"]["id"])
         else:
             files[name] = {"mime": mime, "name": os.path.basename(path), "data": b64u(data)}
-    for b in m["blocks"]:
-        t = b.get("type") if isinstance(b, dict) else None
-        if t not in ("text", "html", "image", "pdf", "video", "audio", "file"):
-            raise UsageError(f"unknown block type {t if isinstance(t, str) else '?'}")
-        if b.get("ref") is not None and b["ref"] not in files:
-            raise UsageError(f"block refers to missing attachment {b['ref']}")
+    problem = blocks_problem(m["blocks"], set(files))
+    if problem is not None:
+        raise UsageError(problem)
     if any(k in m for k in ("version", "salt", "request", "payload_hash")):
         raise UsageError("version, salt, request and payload_hash are written by this program, not by the manifest file")
     if m.get("layout", "standard") not in ("standard", "full"):

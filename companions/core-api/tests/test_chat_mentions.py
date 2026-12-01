@@ -11,7 +11,7 @@ throwaway database built from the tree's bootstrap files:
 2. The row carries the shape the audit query reads (kind chat, reason mentioned,
    origin naming the desk).
 3. The answer reaches the chat as the agent's own words, with who answered
-   recorded on the row (provenance answered_by; task 590 dropped the "Answer
+   recorded on the row (provenance answered_by; 1.15.0 dropped the "Answer
    from <agent>" line), deliver-desk passes it as a system relay, and the
    answer itself, addressed to a person with no agent inbox, is closed.
 4. chat_history serves the mentioned agent that chat and refuses every other
@@ -232,7 +232,7 @@ def test_chat_history_is_the_mentioned_agents_and_bound_to_the_message(node):
     body = r.json()
     assert body["chat"] == f"desk:{desk}" and body["chat_agent"] == "permother"
     assert [(t["content"], t["author"]) for t in body["turns"]] == [("It is 42.", "permadmin")] + (
-        # the question permadmin mailed permthird from this chat is shown there (task 590)
+        # the question permadmin mailed permthird from this chat is shown there
         [("@permthird Draft the plan.", "permadmin")] if len(body["turns"]) > 1 else [])
     assert body["turns"][0]["index"] == 0 and body["older"] is None
     # Somebody else's mention, even one it can name by id.
@@ -487,6 +487,30 @@ def test_seen_is_kept_on_the_message(node):
     sql(f"UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = {mid}")
 
 
+def test_a_call_handed_to_a_wake_is_said_to_its_chat_as_read(node):
+    """The colleague reads the person's message when its wake is given the call,
+    not when its answer ends: the chat's open pages hear of it at once."""
+    sql, as_, desk = node
+    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
+        "(SELECT id FROM sn_core.messages WHERE recipient = 'permthird')")
+    mid = as_("owner").post(f"/api/desks/{desk}/mentions",
+                            json={"agent": "permthird", "content": "read test",
+                                  "direct": True}).json()["message_id"]
+    said = lambda: sql("SELECT count(*) FROM sn_core.events WHERE event_type = 'chat.message_read' "
+                       f"AND entity_type = 'desk' AND entity_id = '{desk}' "
+                       f"AND payload->>'agent' = 'permthird' AND payload->'message_ids' @> '[{mid}]'")
+    assert said() == "0"
+    r = as_("owner").post("/api/agents/permthird/runtime",
+                          json={"action": "claim", "ref": "w-read", "handed": [mid], "scope": [mid]})
+    assert r.json()["claimed"] is True, r.text
+    as_("owner").post("/api/agents/permthird/runtime", json={"action": "release"})
+    assert said() == "1"
+    h = as_("owner").get(f"/api/desks/{desk}/history").json()["messages"]
+    (row,) = [m for m in h if m.get("kind") == "direct" and m["content"] == "read test"]
+    assert row["read_by"] == ["permthird"]
+    sql(f"UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = {mid}")
+
+
 def test_the_queue_shows_what_waits_for_the_agent(node):
     """The agent's card lists what waits for it: a chat mention with its chat,
     a colleague's message with its sender, each marked seen once a wake took it."""
@@ -508,3 +532,78 @@ def test_the_queue_shows_what_waits_for_the_agent(node):
     assert as_("owner").get("/api/agents/permthird/queue").json()["waiting"][0]["seen"] is True
     sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
         "(SELECT id FROM sn_core.messages WHERE recipient = 'permthird')")
+
+
+def test_one_message_to_two_colleagues_is_read_by_each_on_its_one_turn(node):
+    """Sent to two colleagues only: one turn in the chat, and each colleague's
+    read is on it once its own wake takes its call (the 2026-11-28 review: only the
+    first colleague was ever shown)."""
+    sql, as_, desk = node
+    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE status = 'new'")
+    path = f"/api/desks/{desk}/mentions"
+    first = as_("owner").post(path, json={"agent": "permadmin", "content": "both of you?",
+                                          "direct": True, "client_turn_id": "c-two"}).json()["message_id"]
+    second = as_("owner").post(path, json={"agent": "permthird", "content": "both of you?",
+                                           "direct": True, "turn": False}).json()["message_id"]
+    for agent, mid, ref in (("permadmin", first, "w-two-a"), ("permthird", second, "w-two-t")):
+        r = as_("owner").post(f"/api/agents/{agent}/runtime",
+                              json={"action": "claim", "ref": ref, "handed": [mid], "scope": [mid]})
+        assert r.json()["claimed"] is True, r.text
+        as_("owner").post(f"/api/agents/{agent}/runtime", json={"action": "release"})
+    h = as_("owner").get(f"/api/desks/{desk}/history").json()["messages"]
+    (row,) = [m for m in h if m.get("kind") == "direct" and m["content"] == "both of you?"]
+    assert row["message_id"] == first and row["client_turn_id"] == "c-two"
+    assert row["read_by"] == ["permadmin", "permthird"]
+    sql(f"UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN ({first}, {second})")
+
+
+def test_a_call_answered_within_a_running_wake_is_read(node):
+    """An @call that arrived while its agent was already awake is answered in
+    that wake without being handed by a claim: answering it is the read."""
+    sql, as_, desk = node
+    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE status = 'new'")
+    mid = as_("owner").post(f"/api/desks/{desk}/mentions",
+                            json={"agent": "permadmin", "content": "mid-wake?",
+                                  "direct": True}).json()["message_id"]
+    r = as_("admin").post("/api/messages/reply", json={"to_message_id": mid, "body": "Yes."})
+    assert r.status_code == 200, r.text
+    h = as_("owner").get(f"/api/desks/{desk}/history").json()["messages"]
+    (row,) = [m for m in h if m.get("kind") == "direct" and m["content"] == "mid-wake?"]
+    assert row["read_by"] == ["permadmin"]
+
+
+def test_a_wake_that_failed_is_said_in_the_chat_with_the_next_try(node):
+    """The Runner could not wake the agent (the model provider refused, task
+    6184): the chat says so and when it tries again, not "waiting to start"."""
+    sql, as_, desk = node
+    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE status = 'new'")
+    sql("UPDATE sn_core.agent_runtime SET status = 'free' WHERE agent_slug = 'permthird'")
+    mid = as_("owner").post(f"/api/desks/{desk}/mentions",
+                            json={"agent": "permthird", "content": "are you there?"}).json()["message_id"]
+    waiting = lambda: [x for x in as_("owner").get(f"/api/desks/{desk}/waiting").json()["waiting"]
+                       if x["agent"] == "permthird"]
+    assert [x["state"] for x in waiting()] == ["queued"]
+
+    def runner_said(event_type, payload):
+        sql("INSERT INTO sn_core.actors (id, display_name, type, layer) VALUES "
+            "('system:runner', 'system:runner', 'component', 'system') ON CONFLICT DO NOTHING")
+        sql("INSERT INTO sn_core.events (actor, event_type, entity_type, entity_id, payload) VALUES "
+            f"('system:runner', '{event_type}', 'agent', 'permthird', '{json.dumps(payload)}')")
+
+    runner_said("agent.woken", {"ref": "w-f1"})
+    runner_said("agent.wake_failed", {"reason": "wake upstream failed", "attempt": 1,
+                                      "retry_in_seconds": 120})
+    (w,) = waiting()
+    assert (w["state"], w["reason"]) == ("failing", "wake upstream failed")
+    failed_at = sql("SELECT to_jsonb(max(ts)) #>> '{}' FROM sn_core.events "
+                    "WHERE event_type = 'agent.wake_failed' AND entity_id = 'permthird'")
+    from datetime import datetime, timedelta
+    assert datetime.fromisoformat(str(w["retry_at"])) == datetime.fromisoformat(failed_at) + timedelta(seconds=120)
+
+    runner_said("agent.woken", {"ref": "w-f2"})       # it tries again: waiting, no failure
+    assert [x["state"] for x in waiting()] == ["queued"]
+
+    runner_said("agent.broken", {"error": "gave up"})  # the Runner gave up: no next try
+    (w,) = waiting()
+    assert (w["state"], w["retry_at"]) == ("failing", None)
+    sql(f"UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = {mid}")

@@ -1,7 +1,7 @@
 """Coverage for desk chat history.
 
 The Studio desk chat loads its thread from `GET /api/desks/<id>/history`.
-Since task 590 it reads the chat from the bus alone: the person's and the
+Since 1.15.0 it reads the chat from the bus alone: the person's and the
 agent's turns are web-chat rows on sn_core.messages in the thread desk:<id>,
 whatever key the agent's gateway session has ('<agent>:desk:<id>' or the bare
 'desk:<id>', which once made a reload come back EMPTY). The disposable-database
@@ -73,7 +73,7 @@ def _drop_desk(cur, desk_id):
 
 
 def _make_session(cur, conv):
-    """A chat turn as the node records it (task 590): the gateway session the
+    """A chat turn as the node records it: the gateway session the
     agent ran in, keyed `conv`, and the turn's two rows on the bus."""
     cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
     cur.execute(

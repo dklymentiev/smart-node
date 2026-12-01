@@ -107,7 +107,7 @@
       const slug = deskAgent(d);
       const meta = _deskMeta[d.id];
       const last = meta && meta.lastMsg ? deskLastLine(d, meta)
-        : String(d.last_message || '').replace(/\s+/g, ' ').trim();
+        : previewOf(d.last_message).replace(/\s+/g, ' ').trim();
       return { d, slug, last, unread: unread(d.id), working: deskIsWorking(d.id) };
     }).filter((r) => !q || [r.d.title, r.last, nameOf(r.slug)].some((v) => String(v || '').toLowerCase().includes(q))).slice(0, 80);
   };

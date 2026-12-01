@@ -141,7 +141,7 @@
   };
   function authorOf(el) {
     if (el.dataset.author != null) return el.dataset.author;
-    // who wrote it, as the node recorded it (task 590; an old relay row is
+    // who wrote it, as the node recorded it (an old relay row is
     // read by the node, which names its colleague and drops its first line)
     el.dataset.author = el.dataset.authorFrom || deskSlug();
     return el.dataset.author;
@@ -271,8 +271,13 @@
   // @mention in the text, a Reply, and after a reload alike.
   let _waiting = { desk: null, list: [] };
   const _wEls = {};
+  // failing: its wake failed, the node tries again at retry_at; the
+  // person learns why it is silent instead of waiting for nothing
   const waitLabel = (w) => (w.state === 'busy' ? 'Busy with another task; this is next'
-    : w.state === 'queued' ? 'Waiting for ' + nameOf(w.agent) + ' to start' : 'working');
+    : w.state === 'queued' ? 'Waiting for ' + nameOf(w.agent) + ' to start'
+    : w.state === 'failing' ? nameOf(w.agent) + ' could not start: the model provider is not answering'
+      + (w.retry_at ? '. Next try at ' + readWhen(w.retry_at) : '')
+    : 'working');
   function dropWait(agent) {
     // its work here is over: the next call starts from its own first push,
     // not from this turn's last line (code review, 2026-11-27); cleared even
@@ -291,7 +296,7 @@
   // Stop, in her head, stops her turn by name.
   // A colleague's latest pushed line, by agent: its pending bubble is drawn
   // again whenever the thread is, and silent reasoning pushes nothing new for
-  // tens of seconds, so the new bubble starts from the last push (task 590).
+  // tens of seconds, so the new bubble starts from the last push.
   const _lastPush = {};
   window.snColleaguesWorking = (id) => _waiting.desk === id && _waiting.list.length > 0;
   window.snColleagueLive = (agent, j) => {
@@ -339,7 +344,7 @@
       if (x && x.el && x.el.isConnected) {
         // the pushed line (snColleagueLive) is fresher than /waiting's word,
         // and stays until a newer push: silent reasoning pushes nothing for tens
-        // of seconds, and the poll's "working" wore the line down (task 590)
+        // of seconds, and the poll's "working" wore the line down
         const pushed = !!x.liveAt;
         if (!pushed && x.label !== waitLabel(w)) { x.label = waitLabel(w); x.think.setLabel(x.label); }
         if (x.stopBtn) colleagueStop(x, w.agent);
@@ -373,7 +378,7 @@
       if (id !== activeId || gen !== _waitGen) return;
       _waiting = { desk: id, list };
       schedule();
-      // a colleague at work keeps the chat's live stream open (task 590)
+      // a colleague at work keeps the chat's live stream open
       if (typeof syncDeskLive === 'function') syncDeskLive();
     } catch {}
   }
@@ -1093,22 +1098,37 @@
     keepRoom();
     _tailDesk = deskId;
     const el = bubble('user', userHtml(text, deskId), { arrive: true });
+    // this message's own id: a colleague's read can come before the send's answer
+    const turnId = window.crypto.randomUUID();
     const note = document.createElement('div');
     note.className = 'sn-steer-status';
     note.textContent = 'Sending to ' + namesOf(to) + '...';
-    if (el) el.appendChild(note);
+    if (el) {
+      el.appendChild(note);
+      // ticks as on any message of the person's (the owner, 2026-11-28): the
+      // read comes when the colleague is given it (app.js refreshReadLines,
+      // which finds this bubble by its turn id, then by the message id the
+      // node gives it below)
+      el.dataset.clientTurnId = turnId;
+      readLine(el, []);
+    }
     try {
       const resp = await fetch(`/api/desks/${encodeURIComponent(deskId)}/reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ agents: to, message: text }),
+        body: JSON.stringify({ agents: to, message: text, client_turn_id: turnId }),
       });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const told = ((await resp.json().catch(() => ({}))).agents) || to;
+      const sent = await resp.json().catch(() => ({}));
+      const told = sent.agents || to;
+      // the node's id of this message: its reads are recorded on it
+      if (el && sent.message_id != null) el.dataset.messageId = String(sent.message_id);
       note.textContent = 'Sent to ' + namesOf(told) + ' only';
       await pollWaiting();
     } catch (e) {
       note.textContent = 'Could not send to ' + namesOf(to) + ' (' + e.message + '); the text is back in the box';
+      const tick = el && el.querySelector('.sn-read');
+      if (tick) tick.remove();
       _cmpTa.value = message;
       cmpGrow();
     }

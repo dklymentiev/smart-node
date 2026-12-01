@@ -1,4 +1,4 @@
-"""A chat turn on the bus, in the two writes that own it (planner task 590).
+"""A chat turn on the bus, in the two writes that own it.
 
 sn_core.messages is the chat of record. brin used to write a desk turn there
 only when the turn ended inside the synchronous window, as one person+answer
@@ -121,7 +121,7 @@ _FENCE = ("<<<chat", "chat>>>")
 
 def _tail_text(text) -> str:
     """One message as tail lines: its text cannot forge a sender line or close
-    the fence (D3, task 590 review). Further lines are marked as its own, and
+    the fence (D3, docs/chat-contract.md). Further lines are marked as its own, and
     the fence markers are taken out of it."""
     # every line break a reader may see (CR, LINE SEPARATOR, ...) is a break here, and
     # markers are taken out until none is left: one pass rebuilt "chat>>>" out

@@ -127,6 +127,24 @@ AUTHUM_RT_DIR="$AUTHUM_DATA_DIR/data"
 AUTHUM_CT_UID="${SMART_NODE_AUTHUM_UID:-82}"
 USERS_FILE="$AUTHUM_AUTH_DIR/users.json"
 IDENTITY_ENV="/etc/smart-node/identity.env"
+# Sign-in by password: on, or off once the owner signs in
+# with passkeys. Restated or carried forward from identity.env, so an update
+# never turns it back on; on for a node that never said. Recovery when every
+# passkey is lost: a recovery code, or SMART_NODE_PASSWORD_LOGIN=on and a re-run.
+PASSWORD_LOGIN="${SMART_NODE_PASSWORD_LOGIN:-}"
+if [[ -z "$PASSWORD_LOGIN" && -r "$IDENTITY_ENV" ]]; then
+    PASSWORD_LOGIN=$(sed -n 's/^SMART_NODE_PASSWORD_LOGIN=//p' "$IDENTITY_ENV" | tail -1)
+fi
+# a node from before this setting may have switched it off on the container by
+# hand (as SECURITY.md told operators): keep what the running Authum has. A new
+# node has no container yet: that is "nothing set", not a failure (under
+# pipefail a missing container stopped the whole stage on a clean install)
+if [[ -z "$PASSWORD_LOGIN" ]] && docker inspect "$AUTHUM_CT" >/dev/null 2>&1; then
+    PASSWORD_LOGIN=$(docker inspect "$AUTHUM_CT" --format '{{range .Config.Env}}{{println .}}{{end}}' \
+        | sed -n 's/^AUTHUM_PASSWORD_LOGIN=//p' | tail -1)
+fi
+PASSWORD_LOGIN=$(printf '%s' "$PASSWORD_LOGIN" | tr '[:upper:]' '[:lower:]')
+[[ "$PASSWORD_LOGIN" == "off" ]] || PASSWORD_LOGIN="on"
 
 # Derived routing -- set by derive_site() from the B03 routing contract.
 AUTH_HOST=""
@@ -338,6 +356,8 @@ run_authum() {
         -e "AUTHUM_RP_ID=$RP_ID" \
         -e "AUTHUM_AUTH_URL=$AUTH_URL" \
         -e "AUTHUM_DEFAULT_REDIRECT=$DEFAULT_REDIRECT"         "${session_env[@]}" \
+        -e "AUTHUM_TRUSTED_PROXIES=${SMART_NODE_TRUSTED_PROXY_RANGES:-}" \
+        -e "AUTHUM_PASSWORD_LOGIN=$PASSWORD_LOGIN" \
         -v "$AUTHUM_AUTH_DIR:/app/auth" \
         -v "$AUTHUM_RT_DIR:/app/data" \
         --label "traefik.enable=true" \
@@ -347,7 +367,7 @@ run_authum() {
         --label "$tls_label" \
         --label "traefik.http.middlewares.${AUTH_MIDDLEWARE}.forwardauth.address=http://${AUTHUM_CT}/?action=verify" \
         --label "traefik.http.middlewares.${AUTH_MIDDLEWARE}.forwardauth.trustForwardHeader=true" \
-        --label "traefik.http.middlewares.${AUTH_MIDDLEWARE}.forwardauth.authResponseHeaders=Remote-User" \
+        --label "traefik.http.middlewares.${AUTH_MIDDLEWARE}.forwardauth.authResponseHeaders=Remote-User,Remote-Auth-Method,Remote-Reconfirm" \
         "$AUTHUM_IMAGE" >/dev/null \
         || die "failed to start the Authum container"
     manifest_record docker-container "$AUTHUM_CT"
@@ -497,6 +517,8 @@ write_identity_contract() {
         echo "SMART_NODE_AUTH_VERIFY_URL=http://$AUTHUM_CT/?action=verify"
         echo "SMART_NODE_AUTH_USERS_FILE=$USERS_FILE"
         echo "SMART_NODE_DASHBOARD_URL=$(web_scheme)://$DASH_HOST"
+        # sign-in by password, on or off; carried forward
+        echo "SMART_NODE_PASSWORD_LOGIN=$PASSWORD_LOGIN"
     } > "$tmp"
     install -m 0644 -o root -g "$SMART_NODE_GROUP" "$tmp" "$IDENTITY_ENV"
     rm -f "$tmp"

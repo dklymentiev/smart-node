@@ -4,6 +4,9 @@ Status: integration preview. Do not use it as the release approval path until
 flow identity, signed outbound consume gate, existing-data migration, and
 end-to-end node test are complete.
 
+A person answers in the Studio by default; the signing page below is the
+`device` mode.
+
 Install the optional companion with an HTTPS origin whose DNS and certificate
 already reach this node:
 
@@ -17,6 +20,36 @@ Later installer runs update an installed HITL companion even if the option is
 omitted. The installer creates a native decision server, a private agent bridge,
 and a delivery worker. It registers an `hitl` stdio MCP server in the tool
 catalog. Grant both `hitl` and `planner` to agents that will ask people.
+
+## Answering in the Studio (default)
+
+`SN_HITL_MODE=studio` is the default (`device` keeps the signing page described below). The person
+answers in the Studio: the request is on their Approvals page (`/approvals/<id>`), as a card in their chat
+with the asking agent, and in a short notice from that agent's own Telegram bot. The node sends both
+itself, once, when the delivery worker first reports the request; agents send no links.
+
+An ordinary request (assurance `session`, the default) is confirmed by the person's sign-in. An important
+one (`fresh`: money, deleting, access, publishing in the person's name) needs that very answer confirmed
+again with a passkey, or the password where passwords sign in, within 120 s. The binding is
+`sha256("v2|" + request_id + "|" + jcs(answer))`; core-api returns it with the 428 that asks for the
+check. A decline (`cancel`) needs no check. The asking agent reads the answer and how it was confirmed
+with `check_human`, and is woken with it as before.
+
+### A request is a form
+
+`ask_human` takes, besides `title`, `text` and `choices`:
+
+- `blocks`: content shown after the text, in order: `text`, `quote` (`text`, `cite`, `url`), `html`
+  (sandboxed frame, no scripts). `image`, `pdf`, `video`, `audio` and `file` need attachments, which a
+  Studio request cannot carry yet: such a request is refused with a plain error.
+- `fields`: answer fields: `text`, `textarea`, `number`, `date`, `select` (`"display": "list"` shows
+  every option at once), `multiselect`, `checkbox`. An option may carry a `note`, shown under it.
+- `choices`: the buttons. `{"value": "cancel"}` is always allowed and needs no field filled in.
+
+The rules are one file, `caller/hitl_schema.py`, used by the caller, the bridge (when the request is
+made) and core-api (when it is answered). The Studio draws the request with the HITL engine's own
+renderer, `server/public/assets/hitl-form.js`, served from the HITL install at `/hitl/hitl-form.js`.
+The answer is `{choice, fields, comment}` in the engine's shape, stored in `sn_core.approvals.answer`.
 
 ## Enrol a person
 

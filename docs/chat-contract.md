@@ -1,8 +1,8 @@
 # Studio chat contract
 
-Status: draft for owner approval (task 590 follow-up, 2026-11-27).
+Status: in force since 1.15.0.
 Scope: a Studio chat with one person, the chat's own agent, and colleagues called into it with @name.
-Code and tests are checked against this document. Where the current code does not yet hold a rule, the rule names the defect that closes it (D1 to D9, see the task 590 review).
+Code and tests are checked against this document. Where the current code does not yet hold a rule, the rule names the defect that closes it (D1 to D9).
 
 ## 1. Words
 
@@ -28,8 +28,8 @@ Code and tests are checked against this document. Where the current code does no
 | State | Trigger | Looks like | Next |
 |---|---|---|---|
 | Sending | Send pressed | the bubble at once, composer cleared | Sent, or Not sent |
-| Sent | the node accepted it (HTTP 2xx, under 1 s) | "Sent" under the bubble | Read |
-| Read | an agent took it: the chat agent by its answer, a colleague by taking its call | "Read by Milo, Theo" | final |
+| Sent | the node accepted it (HTTP 2xx, under 1 s) | one tick under the bubble, "Sent" in its tooltip | Read |
+| Read | an agent was given it, recorded once at that moment in `sn_core.message_reads` by core-api: the chat agent when the gateway hands it its turn (a message waiting behind a running turn stays "Sent") or when its answer is written; a colleague when its wake takes the call, or when it answers or closes a call it found within a wake already running, for the person's messages the call's card showed. A wake that failed takes back the reads of the calls it left unanswered. "Not delivered", a turn that died and a message taken back are never read, also when a later turn is answered. History gives `read_by` (names) and `read_at` (name to the first time it was given the message); `chat.message_read` / `chat.message_unread` tell open pages to look again | two ticks; tooltip "Read by Milo 12:13, Theo 12:14", a click lists the same in a popover | final |
 | Queued | another turn of the chat agent is running | the agent's bubble says "Queued, answered after the current turn", with a cross to cancel | Working, or Cancelled |
 | Not sent | Studio could not reach the node | the text goes back into the composer, with a note why | the person sends again |
 
@@ -51,7 +51,7 @@ Outcomes of the chat agent's turn:
 | Outcome | Looks like |
 |---|---|
 | Answer | the text, signed with the agent's avatar and name |
-| Silence (`NO_REPLY`) | nothing in the chat; the message still shows "Read by" (D7: a fast NO_REPLY is drawn as text today) |
+| Silence (`NO_REPLY`) | nothing in the chat; the message still shows two ticks (D7: a fast NO_REPLY is drawn as text today) |
 | Stopped | what was written before the stop, then "Stopped by you" |
 | Error | one calm line with the reason (model busy, limit reached, the chat is too long, the agent could not finish), and "Try again" |
 | Cancelled | the queued message is removed with its bubble |
@@ -61,14 +61,32 @@ Outcomes of the chat agent's turn:
 
 | State | Trigger | Looks like | Next |
 |---|---|---|---|
-| Called | an @name of an agent of this node, in the person's message or an agent's answer | the @name is a link; the colleague is added to "Read by" when it takes the call | Waiting |
+| Called | an @name of an agent of this node, in the person's message or an agent's answer | the @name is a link; the colleague is added to the readers when it takes the call | Waiting |
 | Waiting to start | the colleague is free but has not started | its own bubble: "Waiting for Theo to start" | Working |
 | Busy elsewhere | the colleague is in another turn | "Busy with another task; this is next" | Working |
 | Working | the colleague's turn runs | the same live line as the chat agent, under the colleague's avatar | Answer, Silence, Stopped, Error |
 | Silence | the colleague answers `NO_REPLY` | one muted line: "Theo saw the message and did not reply" | final |
 | Stopped | Stop on the colleague's bubble | "Stopped by you" | final (D7: "Stopping" can stick today) |
+| Could not start | the Runner could not wake the colleague (agent.wake_failed; agent.broken when it gave up) | "Theo could not start: the model provider is not answering. Next try at 21:46" (no time after it gave up) | Working, or final |
 
 The colleague's answer is drawn in the chat under its own name. The agent that asked is woken once by that answer and goes on (invariant 5).
+
+### 3.4 Objects and approvals in a chat
+
+An agent shows something instead of describing it by putting a block ```` ```sn-object ```` with one JSON object in its message. The Studio draws it; the agent never sends markup.
+
+| Type | Agent gives | The chat shows |
+|---|---|---|
+| table | `columns`, `rows` | a table, 50 rows at most and "and N more rows"; every cell as text |
+| video | `url` | a YouTube video in a no-cookie frame; a video of the node played in place; any other address a link card |
+| page | `url`, `title` | a Google Docs/Sheets/Slides/Drive file as its preview; any other page a link card |
+| image | `url` | a picture of the node itself; any other address a link card (it would learn who opened the chat) |
+| task | `id` | a card read from the planner with the viewer's rights: title, stage; one waiting for approval opens its approval page |
+| approval | `request_id` | a card read from the node: title, who asks, deadline, state; it opens its approval page |
+
+Only the id of a task or an approval comes from the agent; title, text and state never do. Anything that does not parse stays the code it was. A card changes by itself when the node says the approval changed (`approval.changed`).
+
+An approval has one page, `/approvals/<id>` (a HITL request id or a task number), reached from the left menu "Approvals" (cards of everything waiting for the person, with a live count), from a card in a chat, and from the link an agent sends to Telegram (`ask_human` gives the agent this page). A task is approved or rejected there (a rejection needs a reason); a HITL request is signed on the decide page with the person's passkey. The agent that asked is woken with the answer: a HITL answer is collected within about 10 s (the bridge asks every 5 s, the delivery pass runs every 5 s), a task decision at once.
 
 ## 4. Failure cases
 
@@ -104,7 +122,7 @@ In place:
 
 - **Delivery guard** (core-api `delivery_guard.py`, every 30 s). A person message with no outcome, older than 2 minutes, whose chat the gateway does not report at work, gets "not delivered" in the chat, once. It reads only the bus, so a restart of the gateway or brin loses nothing. A pass that cannot read the gateway marks nothing.
 - **Daily numbers on the node.** Once a day the guard writes `chat.daily_numbers` to the event log: messages, messages with no outcome, "not delivered", duplicate person messages, and the time from a message to its turn's start (median and worst). The target for no outcome and duplicates is zero.
-- **Release gate.** `tests/run-source.sh` runs `tests/chat-group-590.test.sh`, which runs the chat tests of Studio, brin, gateway and core-api. A part whose tools are missing on the machine is reported as "cannot run here", with the missing modules named; it is never counted as a pass.
+- **Release gate.** `tests/run-source.sh` runs `tests/chat-group.test.sh`, which runs the chat tests of Studio, brin, gateway and core-api. A part whose tools are missing on the machine is reported as "cannot run here", with the missing modules named; it is never counted as a pass.
 - **Tests per rule.** Each defect fix (D1 to D9) has a test that fails on the code before it and passes after.
 
 Not yet in place:

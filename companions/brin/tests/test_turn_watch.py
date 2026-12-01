@@ -1,6 +1,6 @@
 """brin's watch over a turn that outlived the sync window (202).
 
-D1 (task 590 review): a message queued behind a context handoff was dropped by
+D1 (docs/chat-contract.md): a message queued behind a context handoff was dropped by
 the gateway after brin had its 202, and nobody sent it again. The watcher now
 reads the gateway's undelivered list: it sends the message again once, and
 says "not delivered" when that fails too. Never silence.

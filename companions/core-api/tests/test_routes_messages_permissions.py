@@ -53,6 +53,7 @@ DECLARED = {
     ("POST", P + "/voice-call-ended"): ("internal.messages.voice.write", False),
     ("POST", P + "/record-voice-turns"): ("internal.messages.voice.write", False),
     ("POST", P + "/record-webchat"): ("internal.messages.voice.write", False),
+    ("POST", P + "/record-read"): ("internal.messages.voice.write", False),
 }
 UNDECLARED: set = set()
 

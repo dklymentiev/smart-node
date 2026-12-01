@@ -6,6 +6,7 @@
 // Authum forwardAuth); we never authenticate here, only read who Authum says
 // the user is and proxy on their behalf.
 
+import crypto from 'node:crypto';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import { readFileSync, createWriteStream, existsSync, unlink, readdirSync } from 'node:fs';
@@ -110,7 +111,23 @@ for (const [k, v] of Object.entries({ AUTHUM_AUTH_URL, CORE_API_URL, BRIN_URL, .
   }
 }
 
+// Who the person is and how they signed in are believed only from the proxy
+// (from a review). The Traefik routes behind Authum stamp X-SN-Proxy-Auth,
+// the same proof core-api checks; the Studio port also answers on the host, and a
+// process there (an agent) could otherwise send Remote-User itself and act as the
+// owner. A request without the proof loses those headers here, the one place,
+// for every route and the live socket alike.
+const IDENTITY_HEADERS = ['remote-user', 'remote-auth-method', 'remote-reconfirm'];
+function fromProxy(req) {
+  const proof = String(req.headers['x-sn-proxy-auth'] || '');
+  const ok = PROXY_AUTH_SECRET.length > 0 && proof.length === PROXY_AUTH_SECRET.length
+    && crypto.timingSafeEqual(Buffer.from(proof), Buffer.from(PROXY_AUTH_SECRET));
+  if (!ok) for (const h of IDENTITY_HEADERS) delete req.headers[h];
+  delete req.headers['x-sn-proxy-auth'];
+}
+
 const app = express();
+app.use((req, _res, next) => { fromProxy(req); next(); });
 app.use(express.json());
 
 // Read the identity Authum forwarded. Behind the edge it is always present; if
@@ -133,9 +150,17 @@ function remoteUser(req, res) {
 // The proof is attached to the identity Authum gave us and to nothing else:
 // remoteUser() above refuses a request without one, so Studio can never stamp
 // a session onto an identity a caller chose for itself.
-function relayHeaders(user, extra = {}) {
+//
+// With the request, the facts Authum sets on every signed-in request travel
+// on too: how the session was signed in, and a fresh
+// re-confirmation of one answer. The proxy replaces a header of these names a
+// browser sends, so they are Authum's; core-api trusts them only beside the
+// proof above.
+const AUTH_FACTS = ['remote-auth-method', 'remote-reconfirm'];
+function relayHeaders(user, extra = {}, req = null) {
   const h = { 'Remote-User': user, Accept: 'application/json', ...extra };
   if (PROXY_AUTH_SECRET) h['X-SN-Proxy-Auth'] = PROXY_AUTH_SECRET;
+  if (req) for (const k of AUTH_FACTS) if (req.headers[k]) h[k] = req.headers[k];
   return h;
 }
 
@@ -144,7 +169,7 @@ function relayHeaders(user, extra = {}) {
 async function proxyCore(req, res, path, { method = 'GET', body } = {}) {
   const user = remoteUser(req, res);
   if (!user) return;
-  const init = { method, headers: relayHeaders(user) };
+  const init = { method, headers: relayHeaders(user, {}, req) };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -416,23 +441,30 @@ const MENTION_MAX = 5;
 // message that starts with @colleague. Each named agent gets its
 // own bus row and the chat's agent gets nothing; the first row is the person's
 // turn in the chat, the others say turn=false so the message shows once.
-async function tellDirect(user, deskId, message, agents, told = []) {
+async function tellDirect(user, deskId, message, agents, told = [], clientTurnId = null) {
   let last = null;
+  let messageId = null;   // the row that is the person's turn: its reads are recorded on it
   for (const agent of agents) {
     try {
+      const turn = told.length === 0;
       const r = await fetch(`${CORE_API_URL}/api/desks/${encodeURIComponent(deskId)}/mentions`, {
         method: 'POST',
         headers: relayHeaders(user, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ agent, content: message, typed: '@' + agent, direct: true,
-          turn: told.length === 0 }),
+        body: JSON.stringify({ agent, content: message, typed: '@' + agent, direct: true, turn,
+          ...(turn && clientTurnId ? { client_turn_id: clientTurnId } : {}) }),
       });
-      if (r.ok) { told.push((await r.json()).agent || agent); continue; }
+      if (r.ok) {
+        const j = await r.json();
+        if (turn) messageId = j.message_id ?? null;
+        told.push(j.agent || agent);
+        continue;
+      }
       last = { status: r.status, body: await r.text(), type: r.headers.get('content-type') };
     } catch (e) {
       last = { status: 502, body: JSON.stringify({ error: 'core-api unreachable', detail: String(e) }) };
     }
   }
-  return { told, last };
+  return { told, last, messageId };
 }
 
 app.post('/api/desks/:id/reply', async (req, res) => {
@@ -443,8 +475,10 @@ app.post('/api/desks/:id/reply', async (req, res) => {
   const agents = [...new Set((Array.isArray(b.agents) ? b.agents : [b.agent])
     .map((a) => String(a || '').trim()).filter(Boolean))].slice(0, MENTION_MAX);
   if (!message || !agents.length) return res.status(400).json({ error: 'message and agent are required' });
-  const { told, last } = await tellDirect(user, req.params.id, message, agents);
-  if (told.length) return res.status(201).json({ agent: told[0], agents: told });
+  const turnId = typeof b.client_turn_id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b.client_turn_id)
+    ? b.client_turn_id : null;
+  const { told, last, messageId } = await tellDirect(user, req.params.id, message, agents, [], turnId);
+  if (told.length) return res.status(201).json({ agent: told[0], agents: told, message_id: messageId });
   res.status(last.status).type(last.type || 'application/json').send(last.body);
 });
 
@@ -474,7 +508,7 @@ function _chatTurnPut(key, row) {
 
 // How long a chat send waits for the agent before it answers "accepted": a
 // quick answer still comes back in the same request, anything longer arrives
-// on the chat's live events. A send is not a turn (task 590).
+// on the chat's live events. A send is not a turn.
 const CHAT_ACCEPT_S = 1;
 
 app.post('/api/desks/:id/chat', async (req, res) => {
@@ -502,10 +536,11 @@ app.post('/api/desks/:id/chat', async (req, res) => {
   // agent (404) leaves the message the chat's.
   const names = /^\s*@/.test(message) ? mentionCandidates(message) : [];
   if (names.length) {
-    const { told } = await tellDirect(user, req.params.id, message, names.slice(0, 1));
+    const { told, messageId } = await tellDirect(user, req.params.id, message, names.slice(0, 1), [],
+      clientTurnId);
     if (told.length) {
       await tellDirect(user, req.params.id, message, names.slice(1, MENTION_MAX), told);
-      return res.status(201).json({ agent: told[0], agents: told });
+      return res.status(201).json({ agent: told[0], agents: told, message_id: messageId });
     }
   }
   try {
@@ -517,8 +552,7 @@ app.post('/api/desks/:id/chat', async (req, res) => {
       // work, and five open chats used up the background pool (2026-10-29).
       // wait_seconds: accepted, not finished. The agent's turn runs as long as
       // it needs; its answer is stored and the page reads it on the chat's live
-      // events, so no sync window stands between the person and the answer
-      // (task 590).
+      // events, so no sync window stands between the person and the answer.
       body: JSON.stringify({ message, agent, client_turn_id: clientTurnId, channel: 'web-chat',
         stream: false, wait_seconds: CHAT_ACCEPT_S,
         context: { user_id: `desk:${req.params.id}`, studio_user: user } }),
@@ -580,6 +614,33 @@ app.post('/api/desks/:id/cancel-queued', async (req, res) => {
   }
 });
 
+// What waits for the person's decision: their HITL requests from
+// core-api, and the planner's tasks waiting for approval, without descriptions
+// (a card shows the title; the approval page reads the one task in full).
+// /api/approvals/tasks is declared before /api/approvals/:id, which would take
+// "tasks" for an id.
+app.get('/api/approvals', (req, res) => proxyCore(req, res, '/api/approvals'));
+app.get('/api/approvals/tasks', async (req, res) => {
+  const user = remoteUser(req, res);
+  if (!user) return;
+  try {
+    const up = await fetch(`${CORE_API_URL}/api/planner/api/v1/tasks?status_filter=awaiting_approval&limit=500`,
+                           { headers: relayHeaders(user) });
+    if (!up.ok) return res.status(up.status).type(up.headers.get('content-type') || 'application/json').send(await up.text());
+    const page = await up.json();
+    if (!Array.isArray(page)) return res.status(502).json({ error: 'planner answered a non-list' });
+    res.json(page.map(({ description, external_detail, ...slim }) => slim));
+  } catch (e) {
+    res.status(502).json({ error: 'core-api unreachable', detail: String(e) });
+  }
+});
+app.get('/api/approvals/:id', (req, res) =>
+  proxyCore(req, res, `/api/approvals/${encodeURIComponent(req.params.id)}`));
+// The person's answer to an agent's question; core-api decides
+// whether it stands.
+app.post('/api/approvals/:id/answer', (req, res) =>
+  proxyCore(req, res, `/api/approvals/${encodeURIComponent(req.params.id)}/answer`,
+    { method: 'POST', body: req.body ?? {} }));
 // Colleagues still working on a mention from this chat (core-api reads the bus).
 app.get('/api/desks/:id/waiting', (req, res) =>
   proxyCore(req, res, `/api/desks/${encodeURIComponent(req.params.id)}/waiting`));
@@ -1590,6 +1651,14 @@ app.get(['/tasks', '/tasks/:id', '/dashboard', '/docs', '/docs/:slug', '/chats/:
 app.get(/^\/next2(\/(?!js\/|css\/).*)?$/, (_req, res) =>
   res.type('html').setHeader('Cache-Control', 'no-store').send(SHELL));
 
+// The HITL engine's own form renderer: a request is drawn here by the
+// file the signing page uses, read from the HITL install, never a copy of it.
+const HITL_ASSETS = process.env.SN_HITL_ASSETS || '/opt/smart-node/hitl/server/public/assets';
+app.get('/hitl/hitl-form.js', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(join(HITL_ASSETS, 'hitl-form.js'), (err) => { if (err && !res.headersSent) res.status(404).end(); });
+});
+
 // No-store during active development so iterating on the UI never serves a stale
 // asset from the browser cache. (Revisit with hashed filenames before launch.)
 app.use('/avatars/custom', express.static(AVATAR_STATE_DIR, {
@@ -1638,6 +1707,7 @@ async function* sseData(body, onChunk) {
 const BUS_SILENT_MS = 60000;
 const live = new WebSocketServer({ noServer: true });
 server.on('upgrade', (req, socket, head) => {
+  fromProxy(req);
   if (!req.url.startsWith('/api/live') || !req.headers['remote-user']) { socket.destroy(); return; }
   live.handleUpgrade(req, socket, head, (ws) => openLive(ws, String(req.headers['remote-user'])));
 });
@@ -1681,8 +1751,8 @@ function openLive(ws, user) {
   // The tick is a message the PAGE can see (a protocol ping is answered by the browser itself, so a page whose
   // socket died quietly never learns it): no tick for 70 s and the page opens a new socket.
   // The tick is this server's, so it went on over a bus that had gone silent
-  // behind it, and the page took a socket that carried no events for healthy
-  // (planner task 587). A bus not heard from for BUS_SILENT_MS (core pings every
+  // behind it, and the page took a socket that carried no events for healthy.
+  // A bus not heard from for BUS_SILENT_MS (core pings every
   // 25 s) is ended: the socket closes and the page opens a new one and reads
   // everything once.
   const ping = setInterval(() => {

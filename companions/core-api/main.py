@@ -21,7 +21,7 @@ import event_stream
 from events_emit import emit
 from db import cursor
 from lib import secret_store_import, system_chat
-from routes import contacts, tools, agents, specialists, integrations, runtimes, secrets, events, mcp, crons, system, policies, ai, messages, references, departments, database, sessions, gateway_secrets, gateway_chatgpt, models, settings, knowledge, desks, workflows, users, notifications, google, provision, planner, projects, setup, budgets, test_nodes, attachments, session_context, context_status, work, limits, actor_credentials, hitl, memory, node_settings, project_state
+from routes import contacts, tools, agents, specialists, integrations, runtimes, secrets, events, mcp, crons, system, policies, ai, messages, references, departments, database, sessions, gateway_secrets, gateway_chatgpt, models, settings, knowledge, desks, workflows, users, notifications, google, provision, planner, projects, setup, budgets, test_nodes, attachments, session_context, context_status, work, limits, actor_credentials, hitl, approvals, memory, node_settings, project_state
 from routes import task_attachments
 from routes import reminders
 from version import __version__
@@ -138,6 +138,7 @@ app.include_router(task_attachments.router)
 app.include_router(reminders.router)
 app.include_router(planner.router)
 app.include_router(hitl.router)
+app.include_router(approvals.router)
 app.include_router(projects.router)
 app.include_router(database.router)
 app.include_router(sessions.agent_sessions_router)

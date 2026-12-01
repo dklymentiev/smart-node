@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import pwd
 import re
+from urllib.parse import urlsplit
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from psycopg2.extras import Json
 from pydantic import BaseModel
 
-from auth import peer_credentials
+from auth import Principal, peer_credentials
 from db import cursor
+from events_emit import emit
 from permissions import requires
 from routes import planner
 
 
 router = APIRouter(prefix="/api/hitl", tags=["hitl"])
+log = logging.getLogger("core-api.hitl")
 DELIVERY_OS_USER = "smart-node-hitl-delivery"
 ACTOR = "component:hitl-bridge"
 TASK = re.compile(r"^api/v1/tasks/([1-9][0-9]*)(?:/(comments|handoff))?$")
@@ -36,6 +42,30 @@ class WakeCall(BaseModel):
     agent: str
     task_id: int
     request_id: str
+
+
+class ApprovalReport(BaseModel):
+    """What the delivery worker knows of one HITL request: the queue item the
+    bridge wrote, and the verified result once it is settled."""
+    request_id: str
+    reference: str
+    agent: str
+    recipient: str
+    recipient_actor_id: str
+    title: str = ""
+    text: str = ""
+    link: str | None = None
+    expires_at: str | None = None
+    result: dict | None = None
+    # the answers the person chooses from on the decide page, [{value, label}],
+    # so the Studio can say what is being decided
+    choices: list | None = None
+    # where it is answered and how strongly: see sn_core.approvals
+    mode: str = "device"
+    assurance: str | None = None
+    # the request's form, {title, asked_by, blocks, answers}, checked by the
+    # bridge with the engine's rules
+    manifest: dict | None = None
 
 
 def _delivery_peer(request: Request) -> None:
@@ -173,3 +203,152 @@ async def wake(call: WakeCall, request: Request):
                 and answer.get("asking_actor_id") == call.agent):
             return await run_in_threadpool(_raise_wake, call.agent, call.task_id)
     raise HTTPException(409, "no component-authored HITL answer for this task")
+
+
+@router.post("/approval", dependencies=[Depends(requires("hitl.delivery"))])
+def approval(report: ApprovalReport, request: Request):
+    """The delivery worker reports a HITL request, at first sight and when it
+    is settled, every pass. Kept in sn_core.approvals so the Studio
+    can show what waits for whom; approval.changed is said only when something
+    changed, so a pass that finds nothing new is silent. A settled request never
+    goes back to pending."""
+    _delivery_peer(request)
+    ref = re.fullmatch(r"task:([1-9][0-9]*)", report.reference or "")
+    if (not REQUEST_ID.fullmatch(report.request_id) or not AGENT.fullmatch(report.agent)
+            or not ref or not PERSON.fullmatch("api/v1/actors/" + report.recipient_actor_id)):
+        raise HTTPException(400, "invalid HITL approval report")
+    result = report.result or {}
+    status = result.get("status") if result.get("status") in ("answered", "expired") else "pending"
+    choices = [{"value": str(c["value"])[:100], "label": str(c["label"])[:200]}
+               for c in (report.choices or [])[:10]
+               if isinstance(c, dict) and "value" in c and "label" in c] or None
+    if report.mode not in ("studio", "device") or report.assurance not in (None, "fresh", "session"):
+        raise HTTPException(400, "invalid HITL approval mode")
+    manifest = report.manifest
+    if manifest is not None and (not isinstance(manifest.get("answers"), dict)
+                                 or len(json.dumps(manifest, ensure_ascii=False)) > 300_000):
+        raise HTTPException(400, "invalid HITL request form")
+    if report.link and not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?/r/[A-Za-z0-9_-]{1,64}", report.link):
+        raise HTTPException(400, "invalid HITL decide link")
+    with cursor(commit=True) as cur:
+        cur.execute(
+            "INSERT INTO sn_core.approvals (request_id, kind, task_id, agent, recipient, "
+            "  recipient_actor_id, title, text, decide_link, expires_at, status, answer, decided_at, choices, "
+            "  mode, assurance, confirmed_by, manifest) "
+            "VALUES (%(rid)s, 'hitl', %(task)s, %(agent)s, %(recipient)s, %(actor)s, %(title)s, "
+            "  %(text)s, %(link)s, %(expires)s::timestamptz, %(status)s, %(answer)s, "
+            "  CASE WHEN %(status)s = 'pending' THEN NULL "
+            "       WHEN %(status)s = 'expired' THEN LEAST(COALESCE(%(expires)s::timestamptz, now()), now()) "
+            "       ELSE COALESCE(%(signed)s::timestamptz, now()) END, %(choices)s, %(mode)s, "
+            "  %(assurance)s, CASE WHEN %(status)s = 'answered' THEN 'device-key' END, %(manifest)s) "
+            "ON CONFLICT (request_id) DO UPDATE SET "
+            "  status = EXCLUDED.status, answer = EXCLUDED.answer, decided_at = EXCLUDED.decided_at, "
+            "  confirmed_by = EXCLUDED.confirmed_by, updated_at = now() "
+            # a Studio request is settled in the Studio (routes/approvals.py), never by a report
+            "WHERE sn_core.approvals.status = 'pending' AND EXCLUDED.status <> 'pending' "
+            "  AND sn_core.approvals.mode = 'device' "
+            "RETURNING request_id, status",
+            {"rid": report.request_id, "task": int(ref.group(1)), "agent": report.agent,
+             "recipient": report.recipient[:200], "actor": report.recipient_actor_id,
+             "title": report.title[:500], "text": report.text[:20000], "link": report.link,
+             "expires": report.expires_at, "status": status,
+             "answer": Json(result.get("answer")) if status == "answered" else None,
+             "signed": result.get("signed_at"),
+             "choices": Json(choices) if choices else None,
+             "mode": report.mode, "assurance": report.assurance,
+             "manifest": Json(manifest) if manifest is not None else None})
+        changed = cur.fetchone()
+        if changed:
+            emit(cur, actor=ACTOR, event_type="approval.changed", entity_type="approval",
+                 entity_id=report.request_id,
+                 payload={"status": changed["status"], "recipient_actor_id": report.recipient_actor_id})
+        # a card or a notice that cannot be written never costs the request
+        # itself its place on the person's page: it is tried again next pass
+        cur.execute("SAVEPOINT announce")
+        try:
+            announced = _announce(cur, report.request_id)
+            cur.execute("RELEASE SAVEPOINT announce")
+        except Exception:
+            log.exception("announcing %s failed; tried again on the next report", report.request_id)
+            cur.execute("ROLLBACK TO SAVEPOINT announce")
+            announced = None
+    return {"ok": True, "changed": bool(changed), "status": changed["status"] if changed else None,
+            **({"announced": announced} if announced else {})}
+
+
+def _announce(cur, request_id: str) -> dict | None:
+    """The first report of a waiting request puts it in front of the person
+    (lib/approval_notice.py), in this transaction: the request is marked
+    announced with it, so it is done once. The report comes once the task is the
+    person's (deliver.py), so nothing is shown before it may be answered."""
+    from lib import approval_notice
+    cur.execute("SELECT request_id, agent, recipient_actor_id, title FROM sn_core.approvals "
+                "WHERE request_id = %s AND status = 'pending' AND announced_at IS NULL FOR UPDATE",
+                (request_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    origin = _studio_origin()
+    done = approval_notice.announce(cur, row, f"{origin}/approvals/{request_id}" if origin else None)
+    cur.execute("UPDATE sn_core.approvals SET announced_at = now(), updated_at = now() WHERE request_id = %s",
+                (request_id,))
+    return done
+
+
+def _read_outcome(request_id: str, where: str, who: str) -> dict:
+    from routes.approvals import _COLS, outcome, settle_expired
+    if not REQUEST_ID.fullmatch(request_id):
+        raise HTTPException(404, "no such HITL request")
+    settle_expired(request_id)
+    with cursor() as cur:
+        cur.execute(f"SELECT {_COLS} FROM sn_core.approvals WHERE request_id = %s AND " + where,
+                    (request_id, who) if who else (request_id,))
+        row = cur.fetchone()
+    if row is None:
+        raise HTTPException(404, "no such HITL request")
+    return outcome(row)
+
+
+@router.get("/approval/{request_id}", dependencies=[Depends(requires("hitl.delivery"))])
+def approval_outcome(request_id: str, request: Request):
+    """The delivery worker reads a Studio request's outcome each pass (task
+    6190); an answered one is delivered to the asking agent the same way as a
+    signed answer from the signing page."""
+    _delivery_peer(request)
+    return _read_outcome(request_id, "mode = 'studio'", "")
+
+
+@router.get("/answer/{request_id}")
+def answer_for_agent(request_id: str, principal: Principal = Depends(requires("messages.send"))):
+    """check_human for a Studio request: its state and how it was confirmed,
+    for the agent that asked it and nobody else."""
+    return _read_outcome(request_id, "agent = %s", principal.username)
+
+
+def _studio_origin() -> str | None:
+    """The Studio's own address, from the console base the node is configured
+    with (SN_CONSOLE_URL, e.g. https://studio.<domain>/tasks)."""
+    console = os.environ.get("SN_CONSOLE_URL") or None
+    if console is None:
+        return None   # the route then says so (503); nothing is composed from a guess
+    base = urlsplit(console)
+    return f"{base.scheme}://{base.netloc}" if base.scheme in ("https", "http") and base.netloc else None
+
+
+@router.get("/approval-link/{request_id}")
+def approval_link(request_id: str, principal: Principal = Depends(requires("messages.send"))):
+    """The Studio page of a HITL request, for the agent that asked it to send
+    the person (ask_human): the person opens it in the Studio, where
+    they read and sign it, instead of the bare decide page. Only the asking
+    agent gets it, and only once the delivery worker has reported the request."""
+    origin = _studio_origin()
+    if origin is None:
+        raise HTTPException(503, "this node has no Studio address (SN_CONSOLE_URL)")
+    if not REQUEST_ID.fullmatch(request_id):
+        raise HTTPException(404, "no Studio link for this request")
+    with cursor() as cur:
+        cur.execute("SELECT agent FROM sn_core.approvals WHERE request_id = %s", (request_id,))
+        row = cur.fetchone()
+    if row is None or row["agent"] != principal.username:
+        raise HTTPException(404, "no Studio link for this request")
+    return {"link": f"{origin}/approvals/{request_id}"}

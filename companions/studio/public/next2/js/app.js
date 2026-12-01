@@ -575,6 +575,7 @@ function setActive(id) {
   if (prev !== id) draftStash(prev);
   setView('chats');
   activeId = id;
+  try { localStorage.setItem('sn-last-chat', id); } catch (_) {}
   if (prev !== id) draftRestore(id);
   syncDeskLive();
   syncChatUrl();
@@ -719,10 +720,10 @@ function drawStored(m, opts) {
   // an agent's deliberate silence, as the node marks it: never drawn
   if (el && m.silent) el.dataset.silent = '1';
   if (el && m.system) el.dataset.author = 'system';
-  // who wrote it, as the node recorded it (task 590): a colleague's answer is theirs
+  // who wrote it, as the node recorded it: a colleague's answer is theirs
   if (el && !isUser && m.author && m.author !== 'person' && !m.system) el.dataset.authorFrom = String(m.author);
   if (el && m.tools) usedLine(el, m.tools);
-  if (el && isUser && Array.isArray(m.read_by)) readLine(el, m.read_by);
+  if (el && isUser && Array.isArray(m.read_by)) readLine(el, m.read_by, m.read_at);
   return el;
 }
 
@@ -764,7 +765,10 @@ async function loadHistory(id) {
     for (const turn of deskTurns(id)) {
       const stored = turn.base != null
         && (messages || []).some((m, i) => i >= turn.base && m.role === 'user' && m.content === turn.text);
-      if (!stored) bubble('user', userHtml(turn.text, id));
+      if (!stored) {
+        turn.userEl = bubble('user', userHtml(turn.text, id));
+        if (turn.userEl) readLine(turn.userEl, []);
+      }
       turnBubble(turn, false);
     }
     // Failures kept for this chat: the question again when the history has not
@@ -832,7 +836,14 @@ async function loadDesks() {
     const home = await createHome();
     if (home) desks = [home];
   }
-  if (!desks.some((d) => d.id === activeId)) activeId = (desks.find(tabOpen) || desks[0])?.id ?? null;
+  // A page opened on another view (a reload on Approvals) returns to the chat
+  // the person was in on this device, not to the first open tab (owner,
+  // 2026-11-29: "the third one from the top gets selected").
+  if (!desks.some((d) => d.id === activeId)) {
+    let last = null;
+    try { last = localStorage.getItem('sn-last-chat'); } catch (_) {}
+    activeId = (desks.find((d) => d.id === last) || desks.find(tabOpen) || desks[0])?.id ?? null;
+  }
   // Prep the active desk, but don't let this async load steal the view from a
   // deep link (e.g. /docs/x, /tasks/x, /dashboard): route() already chose it.
   renderTabs();
@@ -842,7 +853,7 @@ async function loadDesks() {
   loadHistory(activeId);
   loadSession(activeId);
   loadContextStatuses();
-  if (!/^\/(tasks|docs)(\/[^/]+)?$|^\/dashboard$|^\/settings$|^\/agents(\/|$)|^\/workflows(\/|$)|^\/work-map$|^\/calendar$/.test(snPath())) setView('chats');
+  if (!/^\/(tasks|docs)(\/[^/]+)?$|^\/dashboard$|^\/settings$|^\/agents(\/|$)|^\/workflows(\/|$)|^\/work-map$|^\/calendar$|^\/approvals(\/|$)/.test(snPath())) setView('chats');
 }
 
 // The node's first agent is whatever the node has -- it was `sysadmin`, then `foreman`
@@ -954,8 +965,17 @@ function showPop(anchor, html, cls) {
     const r = anchor.getBoundingClientRect();
     const w = _pop.offsetWidth || 250;
     _pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + 'px';
-    _pop.style.top = (r.bottom + 5) + 'px';
-    _pop.style.maxHeight = Math.max(160, window.innerHeight - r.bottom - 16) + 'px';
+    const below = window.innerHeight - r.bottom - 16, above = r.top - 16;
+    // near the bottom of the screen (the answers of an approval) it opens
+    // upwards rather than squeezed into a few rows
+    if (_pop.scrollHeight > below && above > below) {
+      const h = Math.min(_pop.scrollHeight, above);
+      _pop.style.top = (r.top - 5 - h) + 'px';
+      _pop.style.maxHeight = h + 'px';
+    } else {
+      _pop.style.top = (r.bottom + 5) + 'px';
+      _pop.style.maxHeight = Math.max(160, below) + 'px';
+    }
   }
   if (!_scrim) setTimeout(() => document.addEventListener('mousedown', _popOutside, true), 0);
   if (window.lucide) lucide.createIcons();
@@ -976,15 +996,24 @@ function openAgentMenu(anchor, slug) {
   pop.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => { history.pushState({}, '', '/chats/' + encodeURIComponent(b.dataset.open)); setActive(b.dataset.open); closePop(); }));
   pop.querySelector('[data-settings]').addEventListener('click', () => { closePop(); openAgentPage(slug); });
 }
-function openNewChatPicker(anchor) {
-  const items = agentsList.length
-    ? agentsList.map((a) => `<button class="pop__it" data-pick="${esc(a.slug)}"><span class="pop__av">${avInner(avResolve(a.avatar), (a.title || a.slug || '?').trim().charAt(0).toUpperCase())}</span> <span class="pop__nm">${esc(a.title || a.slug)}</span></button>`).join('')
-    : '<div class="pop__empty">no agents</div>';
+// Choosing an agent, with faces: a new chat, and who does a task being
+// approved (approvals.js). withMe adds the owner first, as "You".
+function pickAgent(anchor, label, onPick, withMe) {
+  const item = (slug, name, src) => `<button class="pop__it" data-pick="${esc(slug)}"><span class="pop__av">${avInner(src, (name || '?').trim().charAt(0).toUpperCase())}</span> <span class="pop__nm">${esc(name)}</span></button>`;
+  const list = (withMe ? [item('admin', 'You', null)] : [])
+    // only agents that can work: a service identity has no runtime (links MCP,
+    // owner 2026-11-29: 'what is this agent?'), so it is no one to chat with or give a task
+    .concat(agentsList.filter((a) => a.runtime).map((a) => item(a.slug, a.title || a.slug, avResolve(a.avatar))));
   // A long team ran past the bottom of the screen in one column: on a
   // computer the agents lie in up to four columns, six to a column, and the list scrolls.
-  const cols = Math.min(4, Math.max(1, Math.ceil(agentsList.length / 6)));
-  const pop = showPop(anchor, `<div class="pop__lbl">new chat with</div><div class="pop__grid" style="--cols:${cols}">${items}</div>`, 'pop--agents');
-  pop.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', () => createDeskFor(b.dataset.pick, 'New chat')));
+  const cols = Math.min(4, Math.max(1, Math.ceil(list.length / 6)));
+  const pop = showPop(anchor, `<div class="pop__lbl">${esc(label)}</div>`
+    + (list.length ? `<div class="pop__grid" style="--cols:${cols}">${list.join('')}</div>` : '<div class="pop__empty">no agents</div>'), 'pop--agents');
+  pop.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', () => onPick(b.dataset.pick)));
+  return pop;
+}
+function openNewChatPicker(anchor) {
+  pickAgent(anchor, 'new chat with', (slug) => createDeskFor(slug, 'New chat'));
 }
 
 // close or reopen a chat's tab. A view state kept on the desk by core-api
@@ -1584,7 +1613,7 @@ function thinkingIndicator(el, t0) {
   let start = t0 || Date.now();
   let label = 'working';
   let iv = null;
-  // who is working, then what on (task 590: the line did not say which agent)
+  // who is working, then what on (the line did not say which agent)
   el.innerHTML = '<span class="sn-think"><span class="sn-think__who"></span><span class="sn-think__label sn-shimmer"></span><span class="sn-think__time"></span></span>';
   const who = el.querySelector('.sn-think__who');
   const lab = el.querySelector('.sn-think__label');
@@ -1625,8 +1654,21 @@ function agentName(slug) {
 // A chat's last message for its row in the list: one short line, and who wrote
 // it as the node recorded it (code review, 2026-11-27: three copies built the
 // line, and the list read a colleague's name out of an old relay line).
+// A message as one line of a chat list: a fenced block (a card, a table, code)
+// is said by what it is, never shown as its source (seen 2026-11-29: a request
+// card read 'sn-object {"type": "approva...' in the list). One function for
+// every list that previews a message (deskLast, _chatClean, chat-shell.js).
+const _OBJ_WORDS = { approval: 'Approval request', task: 'Task', table: 'Table', video: 'Video', image: 'Image', page: 'Page' };
+function previewOf(text) {
+  return String(text || '').replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (_, lang, body) => {
+    if (lang.trim() === 'sn-object') {
+      try { return ' ' + (_OBJ_WORDS[JSON.parse(body).type] || 'Object') + ' '; } catch (_) { return ' Object '; }
+    }
+    return ' Code ';
+  });
+}
 function deskLast(text, at, by) {
-  return { lastMsg: String(snHumanFailure(text) || text || '').replace(/[*_`#>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 80).trim(),
+  return { lastMsg: previewOf(snHumanFailure(text) || text || '').replace(/[*_`#>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 80).trim(),
     lastAt: String(at || ''), lastBy: by || null };
 }
 // The row's line: a colleague's answer under its name ("Nora: ..."), as in the
@@ -1651,15 +1693,15 @@ function turnBubble(turn, arrive) {
     const slug = deskAgent(desks.find((x) => x.id === turn.deskId));
     turn.think.setWho(agentName(slug));
     // signed like a colleague's pending reply: chat-authors draws its head,
-    // avatar and name, from the author (task 590)
+    // avatar and name, from the author
     if (slug) turn.el.dataset.author = slug;
   }
   paintTurn(turn);
   renderLiveText(turn);
   renderSteps(turn);
 }
-// What a running turn's line says, the chat agent's and a colleague's alike
-// (task 590): the tool it is calling; between tool calls, what the model is on.
+// What a running turn's line says, the chat agent's and a colleague's alike:
+// the tool it is calling; between tool calls, what the model is on.
 function liveLabelOf(x) {
   if (x.action) return 'working: ' + x.action;
   if (x.phase === 'writing') return 'writing';
@@ -1764,12 +1806,12 @@ function paintChatControls() {
   deskTurns(activeId).forEach(paintTurnStop);
 }
 
-// A chat send asks only for the turn to be accepted (task 590): the answer, or
+// A chat send asks only for the turn to be accepted: the answer, or
 // "accepted, working", comes back within a second or two, and the answer itself
 // arrives on the chat's events. A request still open long after that is a dead
 // line (a phone that slept, a half-open connection), and waiting on it held the
 // turn on "Thinking" for as long as the page lived. Let go then; the turn goes on
-// in runTurn's wait for the stored answer, which never resends (task 587).
+// in runTurn's wait for the stored answer, which never resends.
 const CHAT_REQUEST_MS = 30000;
 async function postChat(deskId, text, ag, turn) {
   const ac = new AbortController();
@@ -1876,7 +1918,7 @@ async function awaitReply(deskId, turn) {
     // the safety bound only matters if an event is lost
     await nextChatWord(deskId, 30000);
     // the node's state now, not the copy the last event left: a turn that ended
-    // without an event kept this loop waiting for good (planner task 587)
+    // without an event kept this loop waiting for good
     await loadDeskWork();
     const msgs = await fetchHistory(deskId);
     const a = msgs && replyFor(msgs, turn);
@@ -1973,18 +2015,73 @@ function toolDone(name) {
   const w = tool.replace(/_/g, ' ').trim();
   return w ? w.charAt(0).toUpperCase() + w.slice(1) : 'A tool';
 }
-// Sent and read under the person's message, as in a messenger (task 590). The
-// node says which agents were given it (history read_by); the page only words it.
-function readLine(el, readBy) {
-  const d = document.createElement('div');
+// Sent and read under the person's message, as in a messenger. The
+// node says which agents were given it and when (history read_by, read_at); the
+// page only draws it. One tick: sent. Two: read by at least one agent; who and
+// when are in the tooltip and, on a click or tap, in a popover (the owner,
+// 2026-11-28: ticks instead of the "Read by" words).
+const _TICK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+const _TICKS = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>';
+function readWhen(at) {
+  const d = msgDate(at);
+  if (!d) return '';
+  const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  return d.toDateString() === new Date().toDateString() ? hm
+    : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + hm;
+}
+function readLine(el, readBy, readAt) {
+  const at = readAt || {};
+  const d = document.createElement('button');
+  d.type = 'button';
   if (!readBy.length) {
     d.className = 'sn-read';
-    d.textContent = 'Sent';
+    d.innerHTML = _TICK;
+    d.title = 'Sent';
   } else {
     d.className = 'sn-read sn-read--seen';
-    d.textContent = 'Read by ' + readBy.map(agentName).join(', ');
+    d.innerHTML = _TICKS;
+    d.title = 'Read by ' + readBy.map((s) => agentName(s) + (readWhen(at[s]) ? ' ' + readWhen(at[s]) : '')).join(', ');
+    d.addEventListener('click', (e) => {
+      e.stopPropagation();
+      showPop(d, '<div class="pop__lbl">read by</div>' + readBy.map((s) =>
+        `<div class="pop__it sn-read-who"><span class="pop__it__t">${esc(agentName(s))}</span>`
+        + `<span class="pop__it__at">${esc(readWhen(at[s]))}</span></div>`).join(''));
+    });
   }
+  d.setAttribute('aria-label', d.title);
   el.appendChild(d);
+}
+// An agent was given a message of the open chat, or a failed wake took that
+// back (chat.message_read / chat.message_unread): only the ticks are drawn
+// again. The thread is not rebuilt, its turn is being written. Every bubble is
+// found by an id: the node's message id, or for a message just sent from this
+// page, which has none yet, the turn id the page gave it (client_turn_id).
+async function refreshReadLines() {
+  const id = activeId;
+  if (!id || _threadFor !== id) return;
+  try {
+    const r = await fetch('/api/desks/' + encodeURIComponent(id) + '/history', { headers: { Accept: 'application/json' } });
+    if (!r.ok) return;
+    const messages = ((await r.json()).messages) || [];
+    if (id !== activeId || _threadFor !== id) return;
+    for (const m of messages) {
+      if (m.role !== 'user' || m.message_id == null || !Array.isArray(m.read_by)) continue;
+      const mid = String(m.message_id);
+      let el = [...thread.children].find((c) => c.dataset && c.dataset.messageId === mid);
+      if (!el && m.client_turn_id) {
+        const turn = deskTurns(id).find((t) => t.userEl && t.userEl.isConnected
+          && t.clientTurnId === m.client_turn_id);
+        // a turn of this page's, or a message it sent to colleagues only
+        el = turn ? turn.userEl
+          : [...thread.children].find((c) => c.dataset && c.dataset.clientTurnId === m.client_turn_id);
+        if (el) el.dataset.messageId = mid;
+      }
+      if (!el) continue;
+      const old = el.querySelector('.sn-read');
+      if (old) old.remove();
+      readLine(el, m.read_by, m.read_at);
+    }
+  } catch {}
 }
 // What the agent really did this turn, under its answer, in the registry's words
 // (toolDoing): "Set a reminder". A claim with no such line is visible as one.
@@ -2107,6 +2204,8 @@ function settleTurn(deskId, turn, outcome, ag) {
       : String(outcome.message || '').replace(/\s*Please try again\.?$/, '');
     (_failed[deskId] = _failed[deskId] || []).push({ text: turn.text, message });
   }
+  // never reached the node: it was not sent, so no tick
+  if (!outcome && turn.userEl) { const tick = turn.userEl.querySelector('.sn-read'); if (tick) tick.remove(); }
   if (turn.el && turn.el.isConnected) {
     turn.el._retry = () => {
       _failed[deskId] = (_failed[deskId] || []).filter((f) => f.text !== turn.text);
@@ -2162,10 +2261,12 @@ async function deliverChat(deskId, text) {
   if (running && (running.canSteer ?? _deskWork[deskId]?.can_steer ?? (ag === 'agent-flint'))) {
     _tailDesk = deskId;
     const el = bubble('user', userHtml(text, deskId), { arrive: true });
+    // Ticks as on any message (the owner, 2026-11-28): one at once, two when the
+    // agent was passed it; words only when it did not get there.
     const note = document.createElement('div');
     note.className = 'sn-steer-status';
-    note.textContent = 'Sending to agent…';
-    if (el) el.appendChild(note);
+    note._agent = ag;
+    if (el) { el.appendChild(note); readLine(el, []); }
     try {
       const r = await fetch(`/api/desks/${encodeURIComponent(deskId)}/steer`, {
         method: 'POST',
@@ -2174,14 +2275,13 @@ async function deliverChat(deskId, text) {
       });
       const out = await r.json();
       if (out.status === 'accepted' || out.status === 'delivered' || out.status === 'pending') {
-        note.textContent = out.status === 'delivered' ? 'Passed to agent'
-          : out.status === 'pending' ? 'Waiting for agent' : 'Accepted';
+        steerShown(note, out.status === 'delivered' ? 'delivered' : 'submitted');
         if (out.request_id) (running.steerNotes = running.steerNotes || {})[out.request_id] = note;
       } else {
-        note.textContent = out.status === 'too_late' ? 'Too late for this turn; send again' : 'Could not pass to agent; send again';
+        steerShown(note, out.status === 'too_late' ? 'too_late' : 'failed');
       }
     } catch {
-      note.textContent = 'Could not pass to agent; send again';
+      steerShown(note, 'failed');
     }
     return;
   }
@@ -2194,6 +2294,9 @@ async function deliverChat(deskId, text) {
   // Both rise into place: the message first, its pending reply a beat after.
   _tailDesk = deskId;
   turn.userEl = bubble('user', userHtml(text, deskId), { arrive: true });
+  // One tick at once, so the bubble does not grow when the node's read comes
+  // (the owner, 2026-11-28); taken off again below if the node was never reached.
+  if (turn.userEl) readLine(turn.userEl, []);
   turnBubble(turn, true);
   syncDeskLive();
   paintChatControls();
@@ -2268,7 +2371,7 @@ function paintQueuedHistoryControls(deskId) {
   const local = new Set(deskTurns(deskId).map((t) => t.clientTurnId));
   const pending = new Map(((_deskWork[deskId] || {}).queued_turns || [])
     .filter((item) => !local.has(item.client_turn_id))
-    // the chat's rows carry bus ids since task 590; a gateway without them
+    // the chat's rows carry bus ids since 1.15.0; a gateway without them
     // still names the transcript row
     .map((item) => [String(item.bus_message_id ?? item.message_id), item.client_turn_id]));
   thread.querySelectorAll('.sn-msg--user[data-message-id]').forEach((row) => {
@@ -2428,11 +2531,20 @@ function renderLiveText(turn) {
   // The agent's phrases arrive with the tool calls between them taken out, and
   // what is left where each one sat is a run of blank lines. One blank line
   // separates two phrases; more is empty space the reader scrolls through.
-  const text = String(turn.liveText).replace(/[ \t]+\n/g, '\n')
+  // A fenced block (a table, a card, code) is left out until the reply is
+  // final: half a block is raw JSON on screen, and the reply draws it whole
+  // (owner, 2026-11-29: "show the card only when it is ready").
+  const text = String(turn.liveText).replace(/```[\s\S]*?(?:```|$)/g, '')
+    .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n').replace(/^\n+|\s+$/g, '');
   // Written only when it changed: rewriting the same text every second is what
-  // made the reply blink.
-  if (box.textContent !== text) box.textContent = text;
+  // made the reply blink. Drawn by the formatter the finished reply uses, so
+  // bold, lists and headings read the same while it is written as after
+  // (owner, 2026-11-29: bare markdown until the answer ended).
+  if (box._drawn === text) return;
+  box._drawn = text;
+  if (typeof snFormatter !== 'undefined') box.innerHTML = snFormatter.format(text, {});
+  else box.textContent = text;
 }
 // What the person reads while a turn runs: the last few tools as plain words
 //. The command itself stays in the console, where only
@@ -2569,10 +2681,23 @@ function updateSteerNotes(turn, steers) {
   if (!Array.isArray(steers) || !turn.steerNotes) return;
   for (const item of steers) {
     const note = turn.steerNotes[item.request_id];
-    if (note) note.textContent = item.status === 'delivered' ? 'Passed to agent'
-      : item.status === 'too_late' ? 'Too late for this turn; send again'
-      : item.status === 'submitted' ? 'Waiting for agent' : 'Accepted';
+    if (note) steerShown(note, item.status);
   }
+}
+// A message passed into a running turn, under its bubble: two ticks once the
+// agent was passed it, one while it waits, words with no tick when it did not
+// get there and must be sent again.
+function steerShown(note, status) {
+  const el = note.parentElement;
+  if (!el) return;
+  const old = el.querySelector('.sn-read');
+  if (old) old.remove();
+  if (status === 'too_late' || status === 'failed') {
+    note.textContent = status === 'too_late' ? 'Too late for this turn; send again' : 'Could not pass to agent; send again';
+    return;
+  }
+  note.textContent = '';
+  readLine(el, status === 'delivered' && note._agent ? [note._agent] : []);
 }
 // The open chat's turn arrives pushed: the node sends its whole live
 // state (text so far, the current tool, the steps of the turn, steer statuses) on
@@ -2587,7 +2712,7 @@ let _liveDesk = null;
 // agent starts (agent.turn_started) and the turn's end closes it again.
 function syncDeskLive() {
   const id = activeId;
-  // a colleague answering in it counts too (task 590): its line is pushed here
+  // a colleague answering in it counts too: its line is pushed here
   const busy = id && (hasTurns(id) || (_deskWork[id] && _deskWork[id].in_progress)
     || (window.snColleaguesWorking && window.snColleaguesWorking(id)));
   watchDeskLive(busy ? id : null);
@@ -2608,7 +2733,7 @@ function onDeskLive(id, j) {
   // The node says the chat is free: read its state again, which ends whatever
   // this page still shows working there (a turn it picked up, or one whose end
   // event never came). This push used to be dropped, and a turn whose end no
-  // event announced showed "Thinking" for good (planner task 587).
+  // event announced showed "Thinking" for good.
   if (!j.in_progress) soon('work', loadDeskWork);
   if (!turn) {
     // The turn was started in another tab or on another device: this tab has no
@@ -2622,7 +2747,7 @@ function onDeskLive(id, j) {
   updateSteerNotes(turn, j.steers);
   if (!j.in_progress) return;
   if (typeof j.can_steer === 'boolean') turn.canSteer = j.can_steer;
-  // who is working (task 590)
+  // who is working
   if (j.agent && turn.think && turn.think.setWho) {
     turn.think.setWho(agentName(j.agent));
     if (turn.el && turn.el.dataset.author !== j.agent) turn.el.dataset.author = j.agent;
@@ -2689,7 +2814,7 @@ loadDeskWork();
 // stream's (re)open. Events say WHEN to look; they are not the state. While this
 // page shows anything working it also checks that against the node now and then,
 // so a lost or never-sent event can leave "Thinking" on screen for seconds, not
-// for good (planner task 587: 13 minutes over an idle agent). Nothing shown
+// for good (13 minutes over an idle agent). Nothing shown
 // working, or the page hidden: no request at all.
 const RECONCILE_MS = 15000;
 function reconcileWork() {
@@ -3127,7 +3252,7 @@ const _soonT = {};
 function soon(key, fn) { clearTimeout(_soonT[key]); _soonT[key] = setTimeout(fn, 250); }
 // The events after which which chats are working may have changed: brin's turns
 // (agent.*) and the gateway's own flips of a chat's state, which cover every send
-// on its session, the context handoff included (desk.work_changed, task 587).
+// on its session, the context handoff included (desk.work_changed).
 function busTouchesWork(t) {
   return t.startsWith('agent.') || t === 'desk.work_changed';
 }
@@ -3167,6 +3292,7 @@ function liveSend(o) { if (_ws && _ws.readyState === 1) _ws.send(JSON.stringify(
       // created, renamed, closed, deleted; a work flip changes no desk row
       if (t.startsWith('desk.') && t !== 'desk.work_changed') soon('desks', loadDesks);
       if (ev.desk && ev.desk === activeId) soon('chat', refreshOpenChat);
+      if ((t === 'chat.message_read' || t === 'chat.message_unread') && ev.desk === activeId) soon('read', refreshReadLines);
       if (t.startsWith('agent.')) { soon('state', loadAgentState); soon('seen', loadLastSeen); }
       if (busTouchesWork(t)) soon('work', loadDeskWork);
       if (t === 'agent.turn_started' && ev.desk === activeId) watchDeskLive(activeId);
@@ -3528,8 +3654,10 @@ function wfGraphBoard(w, full, steps, edges, hasOut) {
 }
 
 // Wires are drawn after layout because only the browser knows where the chips
-// ended up. The graph runs top to bottom: a forward edge drops from the bottom
-// of a step to the top of the next, and a loop back is an arc on the right so
+// ended up. The graph runs top to bottom, drawn as a flowchart with square
+// corners like the one on the product site (the owner, 2026-11-28: the curves
+// read as chaos): a forward edge drops from the bottom of a step, turns, and
+// drops into the top of the next; a loop back runs up a lane on the right so
 // it cannot be read as another step. Called again on resize, since a
 // measured drawing is stale the moment the column widths change.
 function wfDrawEdges() {
@@ -3558,11 +3686,11 @@ function wfDrawEdgesIn(wrap) {
     let d, lx, ly;
     if (b.t > a.b) {                                   // forward, downwards
       const mid = a.b + (b.t - a.b) / 2;
-      d = `M ${a.cx} ${a.b} C ${a.cx} ${mid}, ${b.cx} ${mid}, ${b.cx} ${b.t}`;
+      d = `M ${a.cx} ${a.b} V ${mid} H ${b.cx} V ${b.t}`;
       lx = (a.cx + b.cx) / 2 + 8; ly = mid;
-    } else {                                           // back, an arc on the right
+    } else {                                           // back, up a lane on the right
       const x = right + 60;
-      d = `M ${a.r} ${a.cy} C ${x} ${a.cy}, ${x} ${b.cy}, ${b.r} ${b.cy}`;
+      d = `M ${a.r} ${a.cy} H ${x} V ${b.cy} H ${b.r}`;
       lx = x - 14; ly = (a.cy + b.cy) / 2 + 4;
     }
     parts.push(`<path class="wf-edge" d="${d}" marker-end="url(#wfArrow)"/>`);
@@ -3799,8 +3927,10 @@ function setView(v) {
   show('#missingView', v === 'missing');
   show('#workMapView', v === 'workmap');
   show('#calendarView', v === 'calendar');
-  const navOf = { calendar: '#navCalendar', chats: '#navChats', tasks: '#navTasks', detail: '#navTasks', tasksdash: '#navPlannerDash', dash: '#navDash', docs: '#navDocs', docdetail: '#navDocs', agents: '#navAgents', workflows: '#navWorkflows', settings: '#navSettings', workmap: '#navWorkMap' };
-  ['#navCalendar', '#navChats', '#navTasks', '#navPlannerDash', '#navDash', '#navDocs', '#navAgents', '#navWorkflows', '#navSettings', '#navWorkMap'].forEach((s) => { const e = $(s); if (e) e.classList.remove('is-active'); });
+  show('#approvalsView', v === 'approvals');
+  if (v !== 'approvals' && window.snApprovals) window.snApprovals.leave();
+  const navOf = { approvals: '#navApprovals', calendar: '#navCalendar', chats: '#navChats', tasks: '#navTasks', detail: '#navTasks', tasksdash: '#navPlannerDash', dash: '#navDash', docs: '#navDocs', docdetail: '#navDocs', agents: '#navAgents', workflows: '#navWorkflows', settings: '#navSettings', workmap: '#navWorkMap' };
+  ['#navApprovals', '#navCalendar', '#navChats', '#navTasks', '#navPlannerDash', '#navDash', '#navDocs', '#navAgents', '#navWorkflows', '#navSettings', '#navWorkMap'].forEach((s) => { const e = $(s); if (e) e.classList.remove('is-active'); });
   const a = $(navOf[v]); if (a) a.classList.add('is-active');
   document.querySelectorAll('#tabbar [data-for]').forEach((b) => b.classList.toggle('is-active', b.dataset.for === navOf[v]));
   // Chats shown from '/', the Chats nav, or any path that names no chat: give the
@@ -4230,6 +4360,21 @@ function decisionBody(note, host) {
   return body;
 }
 
+// The one request that records an approve / reject on a task: the task page
+// (gateDecide) and the Approvals page (approvals.js) both send it from here.
+async function postTaskDecision(id, decision, body) {
+  const r = await fetch(`/api/tasks/${encodeURIComponent(id)}/${decision}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  if (!r.ok) {
+    let detail = 'API ' + r.status;
+    try { const j = await r.json(); if (j && j.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (_) {}
+    throw new Error(detail);
+  }
+}
+
 async function gateDecide(id, decision, btns, statusGate, note, host) {
   (btns || []).forEach((b) => { if (b) b.disabled = true; });
   try {
@@ -4248,16 +4393,7 @@ async function gateDecide(id, decision, btns, statusGate, note, host) {
         throw new Error(detail);
       }
     } else if (statusGate) {
-      const r = await fetch(`/api/tasks/${encodeURIComponent(id)}/${decision}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(decisionBody(note, host)),
-      });
-      if (!r.ok) {
-        let detail = 'API ' + r.status;
-        try { const j = await r.json(); if (j && j.detail) detail = j.detail; } catch (_) {}
-        throw new Error(detail);
-      }
+      await postTaskDecision(id, decision, decisionBody(note, host));
     } else {
       const r = await fetch(`/api/tasks/${encodeURIComponent(id)}/comments`, {
         method: 'POST',
@@ -5722,7 +5858,14 @@ async function saveNotifyChannel(channel, address, enabled) {
   const navD = $('#navDash'); if (navD) navD.addEventListener('click', () => { history.pushState({}, '', '/dashboard'); setView('dash'); loadDashboard(); });
   // The phone tab bar does what the sidebar entry of the same section does.
   document.querySelectorAll('#tabbar [data-for]').forEach((b) => b.addEventListener('click', () => { const n = $(b.dataset.for); if (n) n.click(); }));
-  const back = $('#tdBack'); if (back) back.addEventListener('click', () => { history.pushState({}, '', '/tasks'); setView('tasks'); loadTasks(); });
+  // Back returns to where the task was opened from (a chat card, an approval),
+  // the same value the approval page uses; else to the task list.
+  const back = $('#tdBack'); if (back) back.addEventListener('click', () => {
+    const to = window.snReturnTo && window.snReturnTo !== location.pathname ? window.snReturnTo : null;
+    window.snReturnTo = null;
+    if (to && window.snGo) { window.snGo(to, true); return; }
+    history.pushState({}, '', '/tasks'); setView('tasks'); loadTasks();
+  });
   const navDk = $('#navDocs'); if (navDk) navDk.addEventListener('click', () => { history.pushState({}, '', '/docs'); setView('docs'); loadDocs(); });
   const navAg = $('#navAgents'); if (navAg) navAg.addEventListener('click', () => { history.pushState({}, '', '/agents'); setView('agents'); renderAgentsGrid(); });
   const navWf = $('#navWorkflows'); if (navWf) navWf.addEventListener('click', () => { history.pushState({}, '', '/workflows'); setView('workflows'); _wfState = { level: 'list', name: null, runId: null }; renderWorkflows(); });
@@ -5746,7 +5889,9 @@ async function saveNotifyChannel(channel, address, enabled) {
     routeTo(p);
   }
   function routeTo(p) {
-    if (p === '/tasks/dashboard') { setView('tasksdash'); loadTasksDash(); }
+    if (p === '/approvals') { setView('approvals'); if (window.snApprovals) window.snApprovals.list(); }
+    else if (/^\/approvals\/[^/]+$/.test(p)) { setView('approvals'); if (window.snApprovals) window.snApprovals.detail(decodeURIComponent(p.split('/')[2])); }
+    else if (p === '/tasks/dashboard') { setView('tasksdash'); loadTasksDash(); }
     else if (/^\/tasks\/[^/]+$/.test(p)) { setView('detail'); loadDetail(p.split('/')[2]); }
     else if (p === '/tasks') { setView('tasks'); loadTasks(); }
     else if (p === '/dashboard') { setView('dash'); loadDashboard(); }
@@ -5938,7 +6083,7 @@ function apSetTab(name, noHistory) {
   if (!noHistory && _apSlug) history.pushState({}, '', '/agents/' + encodeURIComponent(_apSlug) + '/' + name);
 }
 function _chatClean(s) {
-  return String(s || '').replace(/^\[MEMORY CONTEXT\][\s\S]*?\n\n/, '').replace(/[*_`#>[\]]/g, '').replace(/\s+/g, ' ').trim();
+  return previewOf(String(s || '').replace(/^\[MEMORY CONTEXT\][\s\S]*?\n\n/, '')).replace(/[*_`#>[\]]/g, '').replace(/\s+/g, ' ').trim();
 }
 function renderAgentChats(slug) {
   const list = $('#apChatList'); if (!list) return;
@@ -6996,6 +7141,23 @@ function wfsBoard(w) {
   return `<div class="wfs-graph" data-edges="${esc(JSON.stringify(edges))}"><svg class="wfs-svg" aria-hidden="true"></svg>${body}</div>`;
 }
 
+// A wire through these corner points, each corner rounded (as on the product
+// site); the radius shrinks on short runs so a corner never overshoots.
+function wfsRound(pts, r = 8) {
+  let d = `M ${pts[0][0]} ${pts[0][1]}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [px, py] = pts[i - 1], [cx, cy] = pts[i], [nx, ny] = pts[i + 1];
+    const l1 = Math.hypot(cx - px, cy - py), l2 = Math.hypot(nx - cx, ny - cy);
+    const k = Math.min(r, l1 / 2, l2 / 2);
+    if (!k) { d += ` L ${cx} ${cy}`; continue; }
+    const ax = cx - ((cx - px) / l1) * k, ay = cy - ((cy - py) / l1) * k;
+    const bx = cx + ((nx - cx) / l2) * k, by = cy + ((ny - cy) / l2) * k;
+    d += ` L ${ax} ${ay} Q ${cx} ${cy} ${bx} ${by}`;
+  }
+  const [lx, ly] = pts[pts.length - 1];
+  return d + ` L ${lx} ${ly}`;
+}
+
 function wfsDraw() {
   const g = document.querySelector('.wfs-graph'); if (!g) return;
   const svg = g.querySelector('.wfs-svg');
@@ -7012,35 +7174,78 @@ function wfsDraw() {
   });
   const right = Object.values(pos).reduce((m, p) => Math.max(m, p.r), 0);
   const left = Object.values(pos).reduce((m, p) => Math.min(m, p.l), Infinity);
-  const parts = []; let lane = 0, llane = 0;
+  // Drawn like the flowchart on the product site (the owner, 2026-11-28): a
+  // wire runs straight when it can, turns with rounded corners when it must,
+  // and wires bound for the same step share one trunk instead of running side
+  // by side; no wire runs through a label. A step that waits on itself has a
+  // loop out of its right side and back in through its top.
+  const parts = [];
+  const path = (e, d) => parts.push(`<path class="wf-edge wfs-edge" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${d}" marker-end="url(#wfsArrow)"/>`);
+  const label = (e, x, y, anchor) => { if (e.label) parts.push(`<text class="wf-edge__lbl" x="${x}" y="${y}"${anchor ? ` text-anchor="${anchor}"` : ''}>${esc(e.label)}</text>`); };
+  const pairs = new Set(edges.map((e) => e.from + '>' + e.to));
+  const rowLeft = {}, rowRight = {};
+  Object.values(pos).forEach((p) => {
+    rowLeft[p.rk] = Math.min(rowLeft[p.rk] ?? Infinity, p.l);
+    rowRight[p.rk] = Math.max(rowRight[p.rk] ?? -Infinity, p.r);
+  });
+  // one trunk per target step, on the side the wires come from
+  const leftTrunk = {}, rightTrunk = {};
+  let nLeft = 0, nRight = 0;
+  const trunkLeft = (to) => (leftTrunk[to] ??= left - 56 - (nLeft++) * 16);
+  const trunkRight = (to) => (rightTrunk[to] ??= right + 46 + (nRight++) * 16);
   edges.forEach((e) => {
     const a = pos[e.from], b = pos[e.to]; if (!a || !b) return;
-    let d, lx, ly;
-    if (e.from === e.to) {                                  // waits on itself
-      d = `M ${a.r} ${a.cy - 8} C ${a.r + 46} ${a.cy - 30}, ${a.r + 46} ${a.cy + 30}, ${a.r} ${a.cy + 8}`;
-      lx = a.r + 40; ly = a.cy + 3;
-    } else if (b.t > a.b - 2 && b.rk - a.rk > 1) {         // skips rows: along the left
-      llane += 1;
-      const x = left - 50 - llane * 26;
-      d = `M ${a.l} ${a.cy} C ${x} ${a.cy}, ${x} ${b.cy}, ${b.l} ${b.cy}`;
-      lx = x - 4; ly = (a.cy + b.cy) / 2 + 3;
-      parts.push(`<path class="wf-edge wfs-edge" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${d}" marker-end="url(#wfsArrow)"/>`);
-      if (e.label) parts.push(`<text class="wf-edge__lbl" x="${lx}" y="${ly}" text-anchor="end">${esc(e.label)}</text>`);
+    if (e.from === e.to) {                                  // waits on itself: out right, in through the top
+      // leaving high on the right side, clear of the arrows to a neighbour
+      const out = a.t + 10, x = a.r + 22, top = a.t - 18, back = a.r - 18;
+      path(e, wfsRound([[a.r, out], [x, out], [x, top], [back, top], [back, a.t]]));
+      label(e, x + 6, top + 4);
       return;
-    } else if (b.t > a.b - 2) {                             // down
-      const mid = a.b + (b.t - a.b) / 2;
-      d = `M ${a.cx} ${a.b} C ${a.cx} ${mid}, ${b.cx} ${mid}, ${b.cx} ${b.t}`;
-      lx = (a.cx + b.cx) / 2 + 6; ly = mid + 3;
-    } else {                                                // back up, along the right
-      lane += 1;
-      const x = right + 60 + lane * 26;
-      d = `M ${a.r} ${a.cy} C ${x} ${a.cy}, ${x} ${b.cy}, ${b.r} ${b.cy}`;
-      lx = x - 8; ly = (a.cy + b.cy) / 2 + 3;
     }
-    parts.push(`<path class="wf-edge wfs-edge" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${d}" marker-end="url(#wfsArrow)"/>`);
-    if (e.label) parts.push(`<text class="wf-edge__lbl" x="${lx}" y="${ly}">${esc(e.label)}</text>`);
+    const down = b.t > a.b - 2;
+    if (Math.abs(a.cy - b.cy) < 2) {                        // same row: straight across
+      const dy = pairs.has(e.to + '>' + e.from) ? (a.l < b.l ? -5 : 5) : 0;
+      const y = a.cy + dy;
+      path(e, a.l < b.l ? `M ${a.r} ${y} H ${b.l}` : `M ${a.l} ${y} H ${b.r}`);
+      label(e, (a.cx + b.cx) / 2, y - 6, 'middle');
+      return;
+    }
+    if (down && b.rk - a.rk <= 1) {                          // the next row down
+      const lo = Math.max(a.l, b.l) + 14, hi = Math.min(a.r, b.r) - 14;
+      if (lo <= hi) {                                       // they overlap: one straight drop
+        const x = Math.min(Math.max(b.cx, lo), hi);
+        path(e, `M ${x} ${a.b} V ${b.t}`);
+        label(e, x + 6, a.b + (b.t - a.b) / 2 + 3);
+      } else {                                              // drop, turn, drop
+        // every turn between two rows at one height: wires that cross share
+        // one bar, like the split on the product site, not two lines side by side
+        const mid = a.b + (b.t - a.b) / 2;
+        path(e, wfsRound([[a.cx, a.b], [a.cx, mid], [b.cx, mid], [b.cx, b.t]]));
+        label(e, (a.cx + b.cx) / 2, mid - 6, 'middle');
+      }
+      return;
+    }
+    // Skipping rows or going back: along a trunk at the side of the graph. A
+    // wire leaves and enters through the side only at the end step of a row;
+    // a step with neighbours on both sides is left through its bottom and
+    // entered through its top (going down) or bottom (going up), so no wire
+    // ever runs under a neighbour.
+    const aL = a.l <= rowLeft[a.rk] + 1, aR = a.r >= rowRight[a.rk] - 1;
+    const bL = b.l <= rowLeft[b.rk] + 1, bR = b.r >= rowRight[b.rk] - 1;
+    // the target decides first: many wires end there, so they come in at its free end
+    const onLeft = bL && bR ? aL : bL ? true : bR ? false : aL;
+    const x = onLeft ? trunkLeft(e.to) : trunkRight(e.to);
+    const pts = [];
+    if (onLeft ? aL : aR) pts.push([onLeft ? a.l : a.r, a.cy + (onLeft ? 0 : 12)], [x, a.cy + (onLeft ? 0 : 12)]);
+    else pts.push([a.cx, a.b], [a.cx, a.b + 14], [x, a.b + 14]);
+    if (onLeft ? bL : bR) pts.push([x, b.cy + (onLeft ? 0 : 12)], [onLeft ? b.l : b.r, b.cy + (onLeft ? 0 : 12)]);
+    else if (down) pts.push([x, b.t - 14], [b.cx, b.t - 14], [b.cx, b.t]);
+    else pts.push([x, b.b + 14], [b.cx, b.b + 14], [b.cx, b.b]);
+    path(e, wfsRound(pts));
+    if (onLeft) label(e, (aL ? a.l : a.cx) - 8, (aL ? a.cy : a.b + 14) - 6, 'end');
+    else label(e, (aR ? a.r : a.cx) + 8, (aR ? a.cy + 12 : a.b + 14) - 5);
   });
-  const W = right + 120 + lane * 26, H = gb.height / z + 20;
+  const W = right + 120 + nRight * 16, H = gb.height / z + 20;
   svg.setAttribute('width', W); svg.setAttribute('height', H);
   svg.style.width = W + 'px'; svg.style.height = H + 'px';
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);

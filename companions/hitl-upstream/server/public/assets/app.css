@@ -31,6 +31,17 @@ audio { background: transparent; }
 label.check { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
 label.check input { width: auto; margin: 0; }
 .multi { margin-top: 6px; }
+.quote { margin: 12px 0; padding: 12px 14px; border-left: 3px solid var(--hitl-border); background: var(--hitl-surface); border-radius: 0 10px 10px 0; }
+.quote p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.quote footer { margin-top: 8px; color: var(--hitl-muted); font-size: .9rem; }
+fieldset.field { margin: 12px 0; padding: 0; border: 0; }
+fieldset.field legend { padding: 0; margin-bottom: 6px; }
+.list { display: flex; flex-direction: column; gap: 8px; }
+.list .pick { display: flex; align-items: flex-start; gap: 10px; margin: 0; padding: 12px 14px; border: 1px solid var(--hitl-hairline); border-radius: 10px; background: var(--hitl-surface); cursor: pointer; }
+.list .pick:has(input:checked) { border-color: var(--hitl-accent); }
+.list .pick input { width: auto; margin: 3px 0 0; flex: none; }
+.list .pick span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.list .pick .note { display: block; margin-top: 6px; }
 select { display: block; width: 100%; padding: 10px; margin-top: 6px; font-size: 1rem; background: var(--hitl-surface); color: var(--hitl-ink); border: 1px solid var(--hitl-hairline); border-radius: 10px; }
 .fragment { display: block; width: 100%; min-height: 60px; height: 240px; border: 1px solid #ccc; background: #fff; }
 .fingerprint { font-family: ui-monospace, monospace; font-size: 1.3rem; letter-spacing: 0.05em; background: var(--hitl-surface); padding: 12px; border-radius: 6px; }

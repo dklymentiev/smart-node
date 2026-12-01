@@ -1,5 +1,5 @@
 // The live line of a reply says who is working and what on, and keeps changing
-// (planner task 590, owner 2026-11-25: Stop covered the T of "Thinking", the
+// (2026-11-25: Stop covered the T of "Thinking", the
 // line did not say which agent, and it sat still for 52 s).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

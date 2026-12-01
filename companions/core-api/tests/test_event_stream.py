@@ -66,8 +66,8 @@ class EventStreamTest(unittest.TestCase):
 
     def test_a_reader_that_missed_events_is_told_to_read_everything(self):
         """A full queue used to drop the event in silence: the page's socket
-        stayed healthy and it never learned that a chat had stopped working
-        (planner task 587). The stream is now marked lagged, and its handler
+        stayed healthy and it never learned that a chat had stopped working.
+        The stream is now marked lagged, and its handler
         ends it so the page reconnects and reads everything once."""
         async def run():
             q = event_stream.subscribe(1, 7)

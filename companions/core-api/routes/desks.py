@@ -27,7 +27,7 @@ import re
 import shutil
 import urllib.parse
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -102,7 +102,7 @@ def list_desks(principal: Principal = Depends(requires("desks.read"))):
     """The caller's own active desks, newest first.
 
     The counts and the last message read the same rows as the history: the
-    chat's person and agent turns on the bus (task 590). A count that read other
+    chat's person and agent turns on the bus. A count that read other
     rows than the history listed chats as blank that were not, and New chat took
     a chat with messages for a blank one (tester, 2026-10-30)."""
     with cursor() as cur:
@@ -161,7 +161,7 @@ _SHOWN_FROM_OTHERS = (
     "    AND COALESCE(msg.metadata->>'source', '') <> 'web-chat' "
     "    AND msg.tenant_id = d.tenant_id"
 )
-#: A colleague's answer relayed into a chat before task 590 began with its
+#: A colleague's answer relayed into a chat before 1.15.0 began with its
 #: name, "Answer from nora: ...". The node now records who answered on the row
 #: (provenance answered_by); an old row's line is read here, once, for every
 #: reader: the history, the tail, the card, the unread list (code review,
@@ -189,7 +189,7 @@ _SILENCE = r"\W*NO_REPLY\W*"
 
 def is_silence(text) -> bool:
     """NO_REPLY, or no words at all: a completed turn that answered through its
-    tools says nothing in the chat (D2, task 590 review)."""
+    tools says nothing in the chat (D2, docs/chat-contract.md)."""
     t = text or ""
     return not t.strip() or re.fullmatch(_SILENCE, t, re.IGNORECASE) is not None
 
@@ -394,7 +394,15 @@ def desk_history(desk_id: str, principal: Principal = Depends(get_principal),
         return {"desk_id": desk_id, "messages": desk_rows(cur, desk_id, principal.tenant_id, after)}
 
 
-#: A chat row from before task 590 and its transcript twin (the same message
+def _read_by(message_id: str) -> str:
+    """Who was given the person's message `message_id` (an SQL column) and
+    when: [{"agent", "at"}], recorded once at the moment (lib/chat_reads.py)."""
+    return ("(SELECT COALESCE(jsonb_agg(jsonb_build_object('agent', r.agent, 'at', r.read_at) "
+            "ORDER BY r.agent), '[]'::jsonb) FROM sn_core.message_reads r "
+            f"WHERE r.message_id = {message_id})")
+
+
+#: A chat row from before 1.15.0 and its transcript twin (the same message
 #: in the agent's session) were written apart: the twin is the one this close
 #: in time whose text starts the same, this many characters of it.
 _TWIN_WINDOW = "10 minutes"
@@ -412,10 +420,10 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
     # Four kinds of row, all on sn_core.messages:
     #  (1) the person's messages and the chat agent's answers (channel web-chat,
     #      source web-chat): the person's row is written when it is sent, the
-    #      answer when the turn ends (task 590). A message the person took back
+    #      answer when the turn ends. A message the person took back
     #      while it waited ("cancelled") is not shown, nor its end. message_id is
     #      the bus id. An answer's tools and stop mark are on its row; for
-    #      answers written before task 590, from the transcript row of the same
+    #      answers written before 1.15.0, from the transcript row of the same
     #      answer.
     #  (2) proactive relays: a colleague's answer routed back to this desk as an
     #      internal message (recipient = desk:<id>), reminders, system lines.
@@ -427,7 +435,7 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
     #  An agent's mail to a colleague from a turn in this chat is its @call in
     #  the chat (a row of kind 2, routes/messages.py _speaks_in_chat).
     cur.execute(
-        "SELECT role, content, ts, partial, message_id, reminder, tools, from_system, author, kind, read_by FROM ("
+        "SELECT role, content, ts, partial, message_id, reminder, tools, from_system, author, kind, read_by, client_turn_id FROM ("
         "  SELECT CASE m.direction WHEN 'inbound' THEN 'user' ELSE 'assistant' END AS role, "
         "         m.content AS content, m.id AS message_id, "
         "         COALESCE(tw.created_at, m.received_at) AS ts, "
@@ -438,29 +446,13 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
         "         false AS from_system, "
         "         CASE m.direction WHEN 'inbound' THEN 'person' ELSE m.sender END AS author, "
         "         'turn' AS kind, "
-        #  Read, as in a messenger (task 590): the agents that were given this
-        #  message of the person's. The chat's agent, by an answer to it or to
-        #  a later message (an older answer, with no `answering`, by time); a
-        #  colleague, by a call into this chat made after it that it took.
-        "         CASE WHEN m.direction = 'inbound' THEN ("
-        "           SELECT COALESCE(jsonb_agg(DISTINCT r.who ORDER BY r.who), '[]'::jsonb) FROM ("
-        "             SELECT a.sender AS who FROM sn_core.messages a "
-        "             WHERE a.thread_id = m.thread_id AND a.channel_type = 'web-chat' "
-        "               AND a.direction = 'outbound' AND a.metadata->>'source' = 'web-chat' "
-        "               AND COALESCE(a.metadata->>'turn_state', '') <> 'cancelled' "
-        "               AND CASE WHEN a.metadata ? 'answering' "
-        "                        THEN (a.metadata->>'answering')::bigint >= m.id "
-        "                        ELSE a.received_at >= m.received_at END "
-        "             UNION "
-        "             SELECT k.recipient FROM sn_core.messages k "
-        "             JOIN sn_core.message_state ks ON ks.message_id = k.id "
-        "             WHERE k.metadata->>'kind' = 'chat' AND k.metadata->>'reason' = 'mentioned' "
-        "               AND k.metadata->'origin'->>'conversation' = m.thread_id "
-        "               AND k.received_at >= m.received_at AND ks.status <> 'new' "
-        "               AND NOT (k.metadata ? 'suppressed')) r) "
-        "         END AS read_by "
+        #  Read, as in a messenger: the agents that were given this
+        #  message of the person's and when, as recorded at the moment of
+        #  handing (sn_core.message_reads, lib/chat_reads.py).
+        "         CASE WHEN m.direction = 'inbound' THEN " + _read_by("m.id") + " END AS read_by, "
+        "         m.metadata->>'client_turn_id' AS client_turn_id "
         "  FROM sn_core.messages m "
-        #  A row written before task 590 is completed by its transcript twin,
+        #  A row written before 1.15.0 is completed by its transcript twin,
         #  the same message in the agent's session: an answer had no tools on
         #  its row (and a backfilled one no reliable turn_state), and the
         #  person's row was written with the answer, at the answer's time, so
@@ -496,7 +488,7 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
         "         NULL::jsonb AS tools, msg.metadata->>'source' IN ('reminder', 'system-chat') AS from_system, "
         #  who answered, as the relay recorded it (never the text's own claim)
         "         COALESCE(msg.provenance_chain->>'answered_by', msg.sender) AS author, "
-        "         'relay' AS kind, NULL::jsonb AS read_by "
+        "         'relay' AS kind, NULL::jsonb AS read_by, NULL AS client_turn_id "
         "  FROM sn_core.messages msg "
         "  JOIN sn_core.message_state mst ON mst.message_id = msg.id "
         "  WHERE msg.recipient = %(conv)s "
@@ -511,7 +503,7 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
         "  SELECT 'assistant' AS role, msg.content AS content, NULL::bigint AS message_id, "
         "         msg.received_at AS ts, 2147483647 AS seq, false AS partial, " + _ANSWERS_A_REMINDER + ", "
         "         NULL::jsonb AS tools, false AS from_system, msg.sender AS author, 'bus' AS kind, "
-        "         NULL::jsonb AS read_by "
+        "         NULL::jsonb AS read_by, NULL AS client_turn_id "
         "  FROM sn_core.messages msg "
         "  WHERE msg.thread_id = %(conv)s "
         "    AND (%(after)s::timestamptz IS NULL OR msg.received_at > %(after)s::timestamptz) "
@@ -520,13 +512,12 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
         "    AND COALESCE(msg.metadata->>'source', '') <> 'web-chat' "
         "    AND msg.tenant_id = %(tenant)s "
         "  UNION ALL "
-        "  SELECT 'user' AS role, msg.metadata->>'text' AS content, NULL::bigint AS message_id, "
+        #  its bus id is the message's id: the reads of every colleague it was
+        #  sent to are recorded on it, and the Studio finds its bubble by it
+        "  SELECT 'user' AS role, msg.metadata->>'text' AS content, msg.id AS message_id, "
         "         msg.received_at AS ts, 0 AS seq, false AS partial, false AS reminder, NULL::jsonb AS tools, false AS from_system, "
         "         'person' AS author, 'direct' AS kind, "
-        #  sent to one colleague: read once that colleague took it
-        "         CASE WHEN (SELECT ds.status FROM sn_core.message_state ds "
-        "                    WHERE ds.message_id = msg.id) <> 'new' "
-        "              THEN jsonb_build_array(msg.recipient) ELSE '[]'::jsonb END AS read_by "
+        "         " + _read_by("msg.id") + " AS read_by, msg.metadata->>'client_turn_id' AS client_turn_id "
         "  FROM sn_core.messages msg "
         "  WHERE msg.metadata->>'kind' = 'chat' "
         "    AND msg.metadata->>'direct' = 'true' "
@@ -537,7 +528,7 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
         ") q "
         "WHERE %(after)s::timestamptz IS NULL OR ts > %(after)s::timestamptz "
         "ORDER BY ts ASC, seq ASC, message_id ASC NULLS LAST",
-        {"conv": conv, "conv_suffix": conv_suffix, "tenant": tenant_id,
+        {"conv": conv, "conv_suffix": conv_suffix, "desk": desk_id, "tenant": tenant_id,
          "after": after, "twin_window": _TWIN_WINDOW, "twin_chars": _TWIN_CHARS},
     )
     rows = cur.fetchall()
@@ -558,9 +549,14 @@ def desk_rows(cur, desk_id: str, tenant_id, after=None) -> list[dict]:
         item = {"role": r["role"], "content": content, "created_at": r["ts"],
                 "author": author, "kind": r["kind"]}
         if r.get("read_by") is not None:
-            item["read_by"] = r["read_by"]
+            # read_by stays the list of names; read_at says when each was given it
+            item["read_by"] = [x["agent"] for x in r["read_by"]]
+            item["read_at"] = {x["agent"]: x["at"] for x in r["read_by"]}
         if r.get("message_id") is not None:
             item["message_id"] = r["message_id"]
+        if r.get("client_turn_id"):
+            # the Studio's own id of a message it sent: its bubble is found by it
+            item["client_turn_id"] = r["client_turn_id"]
         # A reply cut short by Stop: the Studio marks it, after a reload too.
         if r["partial"]:
             item["stopped"] = True
@@ -675,6 +671,9 @@ class DeskMention(BaseModel):
     # turn: the Studio marks the first row only (turn=false on the others).
     # Default: the same as direct.
     turn: bool | None = None
+    # The Studio's id of the message, on the row that is its turn: the page
+    # finds its bubble by it before it knows the row's id (read receipts).
+    client_turn_id: str | None = Field(default=None, max_length=128)
 
 
 #: Turns of the chat a mention carries, and how much of each.
@@ -692,6 +691,20 @@ AT_RULE = ("To ask another colleague here, write @ and their name in your answer
            "answer.")
 
 
+def _shown(turns):
+    """The turns of the chat a call's card shows: its latest _CARD_TURNS."""
+    return turns[-_CARD_TURNS:]
+
+
+def _card_carried(turns) -> list[int]:
+    """The person's messages a card made of `turns` shows, by bus id: the
+    colleague that takes the call has read them (lib/chat_reads.py). Kept with
+    the call when it is written, so "read" is never worked out again from a
+    copy of the card's rule."""
+    return [int(t["message_id"]) for t in _shown(turns)
+            if t.get("role") == "user" and t.get("message_id") is not None]
+
+
 def _chat_card(desk, person, mentioned, turns):
     """What a mentioned colleague needs to know about the chat it was called
     into: who is in it, how long it is, and its latest turns. Carried in the
@@ -702,7 +715,7 @@ def _chat_card(desk, person, mentioned, turns):
     people = [person, chat_agent]
     lines = []
     for t in turns:
-        # who wrote it, as the node recorded it (task 590; desk_rows)
+        # who wrote it, as the node recorded it (desk_rows)
         author = t.get("author")
         who = person if t.get("role") == "user" or author == "person" else (author or chat_agent)
         if who not in people:
@@ -720,7 +733,7 @@ def _chat_card(desk, person, mentioned, turns):
            "%d messages%s." % (len(turns), when)]
     if lines:
         out.append("Its latest turns, oldest first:")
-        for who, content in lines[-_CARD_TURNS:]:
+        for who, content in _shown(lines):
             one = " ".join(content.split())
             if len(one) > _CARD_TURN_CHARS:
                 one = one[:_CARD_TURN_CHARS] + "..."
@@ -775,7 +788,7 @@ def _edge_used(cur, conv: str, caller: str, called: str) -> bool:
 def _write_chat_call(cur, d, sender: str, agent: str, said: str, card: str, *,
                      typed: str, studio_user, source: str, by_agent: bool,
                      direct: bool = False, turn_text=None, suppressed: bool = False,
-                     actor: str) -> int:
+                     carried=(), client_turn_id=None, actor: str) -> int:
     """One @call in a chat on the bus: a row from `sender` to `agent` with the
     chat card, answered with inbox_reply and relayed back into the chat. The
     person's @name (mention_in_desk) and an agent's (mention_from_chat) are the
@@ -800,6 +813,10 @@ def _write_chat_call(cur, d, sender: str, agent: str, said: str, card: str, *,
         meta["by_agent"] = True
     if turn_text is not None:
         meta["text"] = turn_text
+        if client_turn_id:
+            meta["client_turn_id"] = client_turn_id
+    # the person's messages its card shows (_card_carried): read when taken
+    meta["carried"] = list(carried)
     if suppressed:
         meta["suppressed"] = "edge"
     ext = email.utils.make_msgid(domain=NODE_DOMAIN)
@@ -826,7 +843,7 @@ def _write_chat_call(cur, d, sender: str, agent: str, said: str, card: str, *,
 
 def mention_from_chat(cur, desk_id: str, author: str, text: str, *,
                       turn_agent: str | None = None, skip=()) -> list[dict]:
-    """@name in a message in a chat calls that agent there (task 590): one call
+    """@name in a message in a chat calls that agent there: one call
     per named agent, from `author` (_write_chat_call). What calls is what the
     chat shows: the @names in the message, the person's and an agent's alike.
 
@@ -865,12 +882,14 @@ def mention_from_chat(cur, desk_id: str, author: str, text: str, *,
         if agent is None:
             continue
         suppressed = not person and _edge_used(cur, conv, author, agent)
-        card = _chat_card(d, who, agent, desk_rows(cur, desk_id, d["tenant_id"]))
+        turns = desk_rows(cur, desk_id, d["tenant_id"])
+        card = _chat_card(d, who, agent, turns)
         mid = _write_chat_call(
             cur, d, author, agent, text, card, typed="@" + agent,
             studio_user=author if person else d["owner_login"],
             source="studio-chat" if person else "chat-agent", by_agent=not person,
-            suppressed=suppressed, actor=f"user:{author}" if person else f"agent:{author}")
+            suppressed=suppressed, carried=_card_carried(turns),
+            actor=f"user:{author}" if person else f"agent:{author}")
         out.append({"id": mid, "agent": agent, "woken": not suppressed})
     return out
 
@@ -932,13 +951,16 @@ def mention_in_desk(desk_id: str, payload: DeskMention,
         if agent is None:
             raise HTTPException(404, f"no active agent '{slug}'")
         typed = (payload.typed or "@" + slug).strip()
-        card = _chat_card(d, principal.username, agent, desk_rows(cur, desk_id, d["tenant_id"]))
+        turns = desk_rows(cur, desk_id, d["tenant_id"])
+        card = _chat_card(d, principal.username, agent, turns)
         mid = _write_chat_call(
             cur, d, principal.username, agent, payload.content, card, typed=typed,
             studio_user=principal.username, source="studio-chat", by_agent=False,
             direct=bool(payload.direct),
             turn_text=(payload.content.strip() if payload.direct and payload.turn is not False
                        else None),
+            carried=_card_carried(turns),
+            client_turn_id=(payload.client_turn_id or "").strip() or None,
             actor=principal.actor_id or f"user:{principal.username}")
     log.info("desk %s: %s mentioned %s -> message %s", desk_id, principal.username, agent, mid)
     return {"message_id": mid, "agent": agent, "desk_id": desk_id}
@@ -979,17 +1001,25 @@ def desk_waiting(desk_id: str, principal: Principal = Depends(get_principal)):
             raise HTTPException(404, f"desk not found: {desk_id}")
         cur.execute(
             "SELECT DISTINCT ON (m.recipient) m.id, m.recipient AS agent, m.received_at, "
-            "       r.status AS runtime, r.updated_at AS runtime_since "
+            "       r.status AS runtime, r.updated_at AS runtime_since, "
+            "       w.event_type AS wake, w.ts AS wake_at, w.payload AS wake_said "
             "FROM sn_core.messages m "
             "JOIN sn_core.message_state ms ON ms.message_id = m.id "
             "LEFT JOIN sn_core.agent_runtime r ON r.agent_slug = m.recipient "
+            # the Runner's latest word on waking that agent since the call: a
+            # wake that failed (the model provider refused) or gave
+            # up is said in the chat, not left as "waiting to start"
+            "LEFT JOIN LATERAL (SELECT e.event_type, e.ts, e.payload FROM sn_core.events e "
+            "  WHERE e.entity_type = 'agent' AND e.entity_id = m.recipient "
+            "    AND e.event_type IN ('agent.woken', 'agent.wake_failed', 'agent.broken') "
+            "    AND e.ts >= m.received_at ORDER BY e.id DESC LIMIT 1) w ON true "
             # an open @call, or the answer to an agent's own @question here,
-            # which wakes it to go on in this chat (task 590)
+            # which wakes it to go on in this chat
             "WHERE ((m.metadata->>'kind' = 'chat' AND m.metadata->>'reason' = 'mentioned') "
             "       OR m.metadata->>'answers_your_chat_question' = 'true') "
             "  AND m.metadata->'origin'->>'conversation' = %s "
             # answered, but the answer not yet delivered into the chat: the
-            # bubble stays until the text replaces it (task 590; it vanished
+            # bubble stays until the text replaces it (it vanished
             # for the 1-2 s the delivery takes)
             "  AND (ms.status IN ('new', 'routed', 'awaiting_reply') "
             "       OR EXISTS (SELECT 1 FROM sn_core.messages a "
@@ -1007,11 +1037,20 @@ def desk_waiting(desk_id: str, principal: Principal = Depends(get_principal)):
     for r in rows:
         busy = r["runtime"] == "busy"
         took_it = busy and r["runtime_since"] is not None and r["runtime_since"] >= r["received_at"]
-        out.append({
+        item = {
             "agent": r["agent"], "message_id": r["id"], "since": r["received_at"],
             "state": "working" if took_it else ("busy" if busy else "queued"),
             "working_since": r["runtime_since"] if took_it else None,
-        })
+        }
+        # not at work on it, and its last wake failed: say so, and when the
+        # Runner tries again (none after it gave up, agent.broken)
+        if not busy and r["wake"] in ("agent.wake_failed", "agent.broken"):
+            said = r["wake_said"] or {}
+            item["state"] = "failing"
+            item["reason"] = said.get("reason") or said.get("error")
+            retry = said.get("retry_in_seconds") if r["wake"] == "agent.wake_failed" else None
+            item["retry_at"] = (r["wake_at"] + timedelta(seconds=int(retry))) if retry else None
+        out.append(item)
     out.sort(key=lambda x: x["since"])
     return {"desk_id": desk_id, "waiting": out}
 

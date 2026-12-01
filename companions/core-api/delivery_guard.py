@@ -5,7 +5,7 @@ every message the person sends: an answer, a silence, a stop, an error, a
 cancel, or "not delivered", never nothing. The paths that write an outcome live
 in the gateway and in brin, and a message lost between them (a restart of
 either, a session retired under it, a turn that died before its end was
-written) had none: the person saw "working" and then silence (task 590 review).
+written) had none: the person saw "working" and then silence.
 
 This pass is the one guard for all of those. It reads only the bus, so a
 restart loses nothing: a person's message with no outcome, older than

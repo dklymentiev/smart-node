@@ -1,4 +1,4 @@
-"""The end of a chat turn reaches the bus, whenever it comes (planner task 590).
+"""The end of a chat turn reaches the bus, whenever it comes.
 
 sn_core.messages is the chat of record. brin wrote a desk turn to it only when
 the turn ended inside the synchronous window; a turn that ran longer finished
@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sessions_v2_routes as routes  # noqa: E402
 
 RECORD = {"answering": 55, "desk": "d-590", "agent": "milo"}
+_TAKEN = []   # the last run: the steps already done when the message was marked read
 
 
 def _run(turn, record=RECORD, retire=False):
@@ -37,6 +38,12 @@ def _run(turn, record=RECORD, retire=False):
              routes.session_service.get_history, routes.context_handoff.content_for_first_turn,
              routes._complete_turn_async, routes.context_handoff.maybe_handoff,
              routes.context_handoff.emit_event, routes.session_service.discard_message)
+    saved_taken = routes._report_taken
+    _TAKEN.clear()
+
+    async def taken(rec):
+        _TAKEN.append(list(steps))
+    routes._report_taken = taken
     routes._post_record_webchat = post
     routes.session_service.get_session = lambda sid: {
         "status": "completed" if retire else "active", "model": "flint-cli/stub",
@@ -64,6 +71,7 @@ def _run(turn, record=RECORD, retire=False):
          routes.session_service.get_history, routes.context_handoff.content_for_first_turn,
          routes._complete_turn_async, routes.context_handoff.maybe_handoff,
          routes.context_handoff.emit_event, routes.session_service.discard_message) = saved
+        routes._report_taken = saved_taken
     return got, writes, steps
 
 
@@ -313,7 +321,7 @@ def test_a_turn_that_died_is_on_the_bus_before_the_caller_hears_of_it():
 
 
 def test_a_completed_turn_with_no_words_is_not_written_as_an_error():
-    """D2 (task 590 review): any empty text became "This turn ended with an
+    """D2 (docs/chat-contract.md): any empty text became "This turn ended with an
     error...", a turn that answered through its tools and a stop before any
     word included. The error line is for an errored turn only."""
     _, writes, _ = _run(_answer(""))
@@ -325,3 +333,112 @@ def test_a_stop_before_any_word_is_written_as_a_stop_not_an_error():
     _, writes, _ = _run(_answer("", outcome="stopped"))
     assert writes[0]["turn_state"] == "stopped"
     assert writes[0]["turns"][0]["text"] == ""
+
+
+def test_the_message_is_read_before_the_turn_runs_and_its_answer_is_written():
+    marked_when_the_turn_ran = []
+
+    async def turn(*a, **k):
+        marked_when_the_turn_ran.append(len(_TAKEN))
+        return await _answer("here it is")()
+    _run(turn)
+    assert marked_when_the_turn_ran == [1]
+    assert _TAKEN == [[]]
+
+
+def test_a_message_dropped_with_its_retired_session_was_not_read():
+    _run(_answer("never"), retire=True)
+    assert _TAKEN == []
+
+
+def test_a_message_waiting_behind_a_running_turn_is_not_read_until_its_turn():
+    order = []
+    saved = (routes._post_record_webchat, routes.session_service.get_session,
+             routes.session_service.get_history, routes.context_handoff.content_for_first_turn,
+             routes._complete_turn_async, routes.context_handoff.maybe_handoff, routes._report_taken)
+
+    async def post(body):
+        order.append(("answered", body["answering"]))
+        return True
+
+    async def handoff(*a, **k):
+        return None
+
+    async def go():
+        first_may_end = asyncio.Event()
+
+        async def turn(session_id, sess, backend, history, content, user_msg_id):
+            if content == "one":
+                await first_may_end.wait()
+            return await _answer(content)()
+        routes._complete_turn_async = turn
+        loop = asyncio.get_running_loop()
+        tasks = [asyncio.create_task(routes._run_queued_turn_async(
+            "sess-q", object(), text, n, loop.create_future(), None, dict(RECORD, answering=n)))
+            for n, text in ((1, "one"), (2, "two"))]
+        await asyncio.sleep(0.05)
+        while_waiting = list(order)
+        first_may_end.set()
+        await asyncio.gather(*tasks)
+        return while_waiting
+
+    routes._post_record_webchat = post
+    routes.session_service.get_session = lambda sid: {
+        "status": "active", "model": "flint-cli/stub", "metadata": {"conversation": "milo:desk:d-590"}}
+    routes.session_service.get_history = lambda sid: []
+    routes.context_handoff.content_for_first_turn = lambda history, content: content
+    routes.context_handoff.maybe_handoff = handoff
+    async def taken(rec):
+        order.append(("read", rec["answering"]))
+    routes._report_taken = taken
+    try:
+        while_waiting = asyncio.run(go())
+    finally:
+        (routes._post_record_webchat, routes.session_service.get_session,
+         routes.session_service.get_history, routes.context_handoff.content_for_first_turn,
+         routes._complete_turn_async, routes.context_handoff.maybe_handoff, routes._report_taken) = saved
+    assert while_waiting == [("read", 1)]
+    assert order == [("read", 1), ("answered", 1), ("read", 2), ("answered", 2)]
+
+
+def test_the_gateway_reports_the_read_to_core_api_and_writes_nothing_itself():
+    sent = []
+
+    class Client:
+        def __init__(self, timeout):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            sent.append((url, json))
+            return type("R", (), {"status_code": 200, "text": ""})()
+
+    import httpx
+    import core_api_proof
+    saved = (httpx.AsyncClient, routes._CORE_API_URL, core_api_proof.service_headers)
+    httpx.AsyncClient, routes._CORE_API_URL = Client, "http://core"
+    core_api_proof.service_headers = lambda: {}
+    try:
+        asyncio.run(routes._report_taken(RECORD))
+    finally:
+        httpx.AsyncClient, routes._CORE_API_URL, core_api_proof.service_headers = saved
+    assert sent == [("http://core/api/messages/record-read", {"answering": 55, "agent": "milo"})]
+
+
+def test_a_lost_read_report_does_not_stop_the_turn():
+    class Down:
+        def __init__(self, timeout):
+            raise OSError("core-api down")
+
+    import httpx
+    saved = (httpx.AsyncClient, routes._CORE_API_URL)
+    httpx.AsyncClient, routes._CORE_API_URL = Down, "http://core"
+    try:
+        asyncio.run(routes._report_taken(RECORD))   # does not raise
+    finally:
+        httpx.AsyncClient, routes._CORE_API_URL = saved

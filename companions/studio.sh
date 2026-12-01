@@ -452,7 +452,9 @@ http:
       rule: "Host(\`studio.$SMART_NODE_DOMAIN\`)"
       entryPoints: ["$(web_entry)"]
       service: "smart-node-studio"
-      middlewares: ["smart-node-auth@docker"]
+      # Signed in first, then the proxy proof (defined with core-api's route):
+      # the Studio believes Remote-User only beside it.
+      middlewares: ["smart-node-auth@docker", "smart-node-proxy-proof@file"]
       $(web_tls_yaml)
     # The first-run page: the one door open before anyone has an account. Step 1
     # is guarded by the one-time setup token; later steps call the session /api.
@@ -462,6 +464,17 @@ http:
       entryPoints: ["$(web_entry)"]
       service: "smart-node-studio"
       $(web_tls_yaml)
+    # Authum under the Studio's own address: the Studio asks the
+    # signed-in person to confirm an important answer again (passkey or
+    # password) without leaving the page; the session cookie comes along and no
+    # other site can call it. Authum checks its own session, so no forward auth.
+    smart-node-studio-authum:
+      rule: "Host(\`studio.$SMART_NODE_DOMAIN\`) && PathPrefix(\`/_authum/\`) && (Query(\`action\`, \`reconfirm\`) || Query(\`action\`, \`reconfirm_challenge\`))"
+      priority: 120
+      entryPoints: ["$(web_entry)"]
+      service: "authum@docker"
+      middlewares: ["smart-node-studio-authum-strip"]
+      $(web_tls_yaml)
     # The installable-app files only (static, no data): no sign-in.
     smart-node-studio-app:
       rule: "Host(\`studio.$SMART_NODE_DOMAIN\`) && (Path(\`/manifest.webmanifest\`) || Path(\`/sw.js\`) || Path(\`/offline.html\`) || PathPrefix(\`/icons/\`))"
@@ -469,6 +482,10 @@ http:
       entryPoints: ["$(web_entry)"]
       service: "smart-node-studio"
       $(web_tls_yaml)
+  middlewares:
+    smart-node-studio-authum-strip:
+      stripPrefix:
+        prefixes: ["/_authum"]
   services:
     smart-node-studio:
       loadBalancer:

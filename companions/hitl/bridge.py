@@ -22,6 +22,8 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from recipient_bindings import resolve as recipient_actor
@@ -30,7 +32,21 @@ STATE = Path(os.environ.get("HITL_STATE", "/var/lib/smart-node/hitl/caller"))
 QUEUE = Path(os.environ.get("HITL_QUEUE", "/var/lib/smart-node/hitl-queue"))
 SOCKET = os.environ.get("HITL_AGENT_SOCKET", "/run/smart-node/hitl/agent.sock")
 CALLER = os.environ.get("HITL_CALLER", "/opt/smart-node/hitl/caller/hitl.py")
+# The rules of a request's form are the caller's own, in the file beside it,
+# so a request is checked here by the same rules in both modes.
+sys.path.insert(0, str(Path(CALLER).parent))
+import hitl_schema  # noqa: E402
+# How often a waiting request is asked about. The agent that asked waits for
+# this plus the delivery pass before it is woken with the answer, so it is
+# short (the asker learns the decision at once); a delivered request
+# costs one file check.
+WATCH_SECONDS = float(os.environ.get("HITL_WATCH_SECONDS", "5"))
 PYTHON = sys.executable
+# Where the person answers. 'studio': in the Studio, confirmed by
+# their sign-in (an important request: by a fresh check of that answer); the
+# HITL server is not asked. 'device': on the HITL server's signing page with a
+# device-key signature, as before. One setting for the whole node.
+MODE = os.environ.get("SN_HITL_MODE", "studio")
 AGENT_RE = re.compile(r"^agent-([a-z][a-z0-9-]{0,62})$")
 REQUEST_RE = re.compile(r"^[0-9a-f-]{36}$")
 RECIPIENT_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
@@ -159,6 +175,7 @@ def _existing(actor: str, reference: str, recipient: str) -> dict | None:
                     "reason": "another HITL request is pending for this task"}
         return {"status": "created", "request_id": rid,
                 "link": item["link"], "expires_at": item.get("expires_at"),
+                "mode": item.get("mode", "device"),
                 "recipient_actor_id": item["recipient_actor_id"]}
     return None
 
@@ -203,15 +220,22 @@ def _ask(actor: str, payload: dict) -> dict:
     ttl = payload.get("ttl_minutes", 1440)
     if type(ttl) is not int or not 15 <= ttl <= 10080:
         return {"status": "error", "reason": "ttl_minutes must be 15-10080"}
-    assurance = payload.get("assurance", "fresh")
+    # normal unless the agent marks it important (owner, 2026-11-29: not every
+    # decision is a financial document)
+    assurance = payload.get("assurance") or "session"
     if assurance not in ("fresh", "session"):
         return {"status": "error", "reason": "assurance must be fresh or session"}
     session_hours = payload.get("max_session_hours", 12)
     if type(session_hours) is not int or not 1 <= session_hours <= 24:
         return {"status": "error", "reason": "max_session_hours must be 1-24"}
-    manifest = {"title": title, "asked_by": actor,
-                "blocks": [{"type": "text", "text": body}],
-                "answers": {"choices": choices, "comment": {"max_length": 500}}}
+    # One form in both modes: the text first, then the agent's own
+    # blocks; its choices and fields as the answers. Checked by the caller's
+    # rules, so the Studio shows and takes exactly what the signing page would.
+    manifest = _manifest(actor, title, body, choices, payload.get("blocks"), payload.get("fields"))
+    if isinstance(manifest, str):
+        return {"status": "error", "reason": manifest}
+    if MODE == "studio":
+        return _ask_in_studio(actor, reference, recipient, title, body, choices, ttl, assurance, manifest)
     QUEUE.mkdir(parents=True, exist_ok=True)
     with (QUEUE / "ask.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -243,7 +267,7 @@ def _ask(actor: str, payload: dict) -> dict:
             item = {"request_id": result["request_id"], "agent": actor,
                     "reference": reference, "recipient": recipient,
                     "recipient_actor_id": recipient_actor_id, "title": title,
-                    "text": body,
+                    "text": body, "choices": choices, "manifest": manifest,
                     "link": result["link"], "expires_at": result.get("expires_at")}
             _save(QUEUE / "requests" / f"{result['request_id']}.json", item, shared=True)
             intent_path.unlink()
@@ -255,10 +279,61 @@ def _ask(actor: str, payload: dict) -> dict:
         return result
 
 
+def _manifest(actor: str, title: str, body: str, choices: list, blocks: object, fields: object) -> dict | str:
+    """The request's form, or what is wrong with it. In the Studio a request
+    carries no attachments yet, so a block that needs one is refused there."""
+    if blocks is not None and not isinstance(blocks, list):
+        return "blocks must be a list"
+    if fields is not None and not isinstance(fields, list):
+        return "fields must be a list"
+    answers = {"choices": choices, "comment": {"max_length": 500}}
+    if fields:
+        answers["fields"] = fields
+    manifest = {"title": title, "asked_by": actor,
+                "blocks": ([{"type": "text", "text": body}] if body.strip() else []) + (blocks or []),
+                "answers": answers}
+    problem = (hitl_schema.blocks_problem(manifest["blocks"], None if MODE == "studio" else set())
+               or hitl_schema.schema_problem(answers))
+    if problem:
+        return problem
+    if len(json.dumps(manifest, ensure_ascii=False)) > 200_000:
+        return "the request is too large (blocks and fields at most 200000 characters)"
+    return manifest
+
+
+def _ask_in_studio(actor: str, reference: str, recipient: str, title: str, body: str,
+                   choices: list, ttl: int, assurance: str, manifest: dict) -> dict:
+    """A request answered in the Studio: queued for the delivery worker, which
+    hands the task to the person and puts the request on their Approvals page.
+    Nothing is sent anywhere else, so there is nothing to recover after a crash
+    but this one file, written last."""
+    with (QUEUE / "ask.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = _existing(actor, reference, recipient)
+        if existing:
+            return existing
+        recipient_actor_id = recipient_actor(recipient)
+        if not recipient_actor_id:
+            return {"status": "error", "reason": "recipient has no operator-approved Planner actor binding"}
+        rid = str(uuid.uuid4())
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=ttl)).isoformat()
+        item = {"request_id": rid, "agent": actor, "reference": reference, "recipient": recipient,
+                "recipient_actor_id": recipient_actor_id, "title": title, "text": body,
+                "choices": choices, "manifest": manifest, "link": None, "expires_at": expires,
+                "mode": "studio", "assurance": assurance}
+        _save(QUEUE / "requests" / f"{rid}.json", item, shared=True)
+    return {"status": "created", "request_id": rid, "link": None, "expires_at": expires,
+            "mode": "studio", "recipient_actor_id": recipient_actor_id}
+
+
 def _check(actor: str, request_id: str) -> dict:
     item = _owner(request_id, actor)
     if not item:
         return {"status": "error", "reason": "request not found for caller"}
+    if item.get("mode") == "studio":
+        # its state lives in core-api; the agent's tool reads it there
+        return {"status": "pending", "mode": "studio", "request_id": request_id, "link": None,
+                "reference": item["reference"], "recipient_actor_id": item["recipient_actor_id"]}
     result = _run("check", request_id)
     if result.get("status") == "pending":
         result = {**result, "link": item["link"],
@@ -310,6 +385,8 @@ def settle(path: Path) -> None:
         return
     with path.open() as f:
         item = json.load(f)
+    if item.get("mode") == "studio":
+        return   # answered in the Studio; the delivery worker reads it from core-api
     rid = item["request_id"]
     result = _run("check", rid)
     if result.get("status") == "answered":
@@ -339,7 +416,7 @@ def watch() -> None:
                 settle(path)
             except Exception:
                 log.exception("watch failed for %s", path.name)
-        time.sleep(30)
+        time.sleep(WATCH_SECONDS)
 
 
 def main() -> None:

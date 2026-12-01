@@ -3,7 +3,7 @@
 The gateway answers 202 when a turn runs past the sync window; the turn ends in
 the background. A message queued behind a context handoff can then find its
 session retired: the gateway drops it and lists its bus id as undelivered (D1,
-task 590 review). This watch sends it again once, through the caller's usual
+docs/chat-contract.md). This watch sends it again once, through the caller's usual
 path (a clean session, the same text), and says "not delivered" when that
 fails too. Never silence.
 """

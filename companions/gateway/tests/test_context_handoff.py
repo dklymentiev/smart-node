@@ -829,7 +829,7 @@ def test_turn_claim_is_released_on_failure(monkeypatch):
 
 
 def test_a_retired_message_is_listed_undelivered_until_it_is_sent_again(monkeypatch):
-    """D1 (task 590 review): a message queued behind a handoff found its session
+    """D1 (docs/chat-contract.md): a message queued behind a handoff found its session
     retired after brin already had its 202. The gateway dropped it and nobody
     sent it again. Now its bus id is listed as undelivered next to the desks in
     progress, which brin's watcher reads, until the same message is sent again."""

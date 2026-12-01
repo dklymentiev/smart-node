@@ -175,6 +175,7 @@ def page_app(name: str, key: str) -> Response:
     title = {"decide": "Decision requested", "inbox": "Pending requests"}.get(name, "Enrol a device")
     sodium = asset("/assets/vendor/libsodium.js", "src")
     wrappers = asset("/assets/vendor/libsodium-wrappers.js", "src")
+    form = asset("/assets/hitl-form.js", "src")
     js = asset("/assets/app.js", "src")
     # pdf.js loads only when a request contains a PDF; the module is preloaded with its SRI value
     # and the worker is fetched with its SRI value by app.js.
@@ -186,6 +187,7 @@ def page_app(name: str, key: str) -> Response:
 <main id="app"><p id="status">Loading...</p></main>
 <script {sodium}></script>
 <script {wrappers}></script>
+<script {form}></script>
 <script {js}></script>
 </body>
 </html>

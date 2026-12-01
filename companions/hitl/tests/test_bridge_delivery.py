@@ -22,6 +22,9 @@ sys.path.insert(0, str(ROOT))
 # died with PermissionError. Point every test at a private queue before the modules
 # are loaded.
 os.environ["HITL_QUEUE"] = tempfile.mkdtemp(prefix="hitl-queue-test-")
+# The bridge checks a request's form with the caller's rules, in the file beside
+# the caller program: the tree's own copy here, not an installed one.
+os.environ["HITL_CALLER"] = str(ROOT.parent / "hitl-upstream" / "caller" / "hitl.py")
 
 
 def load(name, filename):
@@ -32,6 +35,9 @@ def load(name, filename):
 
 
 bridge = load("hitl_bridge", "bridge.py")
+# The tests above StudioModeTest are about the signing page (device mode); the
+# node default is the Studio, tested on its own below.
+bridge.MODE = "device"
 delivery = load("hitl_delivery", "deliver.py")
 bindings = load("hitl_bindings", "recipient_bindings.py")
 
@@ -164,7 +170,8 @@ class PeerIdentityTest(unittest.TestCase):
                                                 "text": "Deploy", "reference": "task:7"})
                 self.assertEqual(out["status"], "created")
                 self.assertEqual(captured["asked_by"], "alice")
-                self.assertIn("fresh", captured["cli_args"])
+                # a request is normal unless the agent marks it important
+                self.assertIn("session", captured["cli_args"])
                 stored = bridge._owner("a" * 36, "alice")
                 self.assertEqual(stored["agent"], "alice")
                 self.assertEqual(stored["recipient_actor_id"], "owner")
@@ -291,6 +298,84 @@ class DeliveryTest(unittest.TestCase):
                 delivery.process(path)
             self.assertEqual(task["assignee"], "admin")
             self.assertTrue(any(endpoint.endswith("/handoff") for _, endpoint, _ in calls))
+
+    def _studio_run(self, root, item, task, refuse_report=False, refuse_handoff=False):
+        """One delivery pass with a fake core-api; returns the calls made."""
+        path = root / "request.json"
+        path.write_text(json.dumps(item))
+        calls = []
+
+        def fake_api(method, endpoint, body=None):
+            calls.append((method, endpoint, body))
+            if endpoint == "/api/hitl/approval" and refuse_report:
+                raise RuntimeError("core-api busy")
+            if endpoint == "/api/hitl/recipient/admin":
+                return {"eligible": True}
+            if "/actors/" in endpoint:
+                return {"id": "admin", "active": True}
+            if method == "GET" and endpoint.endswith("/comments"):
+                return []
+            if method == "GET":
+                return dict(task)
+            if endpoint.endswith("/handoff") and not refuse_handoff:
+                task["assignee"] = body["to_actor"]
+            return {}
+
+        with patch.object(delivery, "MARKERS", root / "markers"), patch.object(
+            delivery, "QUEUE", root / "queue"
+        ), patch.object(delivery, "api", fake_api):
+            try:
+                delivery.process(path)
+            except Exception:   # noqa: BLE001 -- the assertions say what mattered
+                pass
+        return calls
+
+    _ITEM = {"request_id": "d" * 36, "agent": "alice", "recipient": "owner",
+             "recipient_actor_id": "admin", "reference": "task:7",
+             "title": "Approve release", "text": "Proceed?",
+             "link": "https://decide.example.com/r/abc", "expires_at": "2999-01-01T00:00:00Z"}
+
+    def test_the_studio_hears_of_a_request_only_once_the_person_owns_the_task(self):
+        # review: a Sign button before the handoff would let an answer
+        # through that ask_human told the agent to hold back
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            calls = self._studio_run(root, dict(self._ITEM), {"status": "in_progress", "assignee": "alice"})
+            endpoints = [e for _, e, _ in calls]
+            self.assertIn("/api/hitl/approval", endpoints)
+            handoff = next(i for i, e in enumerate(endpoints) if e.endswith("/handoff"))
+            self.assertGreater(endpoints.index("/api/hitl/approval"), handoff)
+            report = next(b for _, e, b in calls if e == "/api/hitl/approval")
+            self.assertEqual((report["request_id"], report["result"]), ("d" * 36, None))
+
+            refused = self._studio_run(Path(tempfile.mkdtemp(dir=temp)), dict(self._ITEM),
+                                       {"status": "in_progress", "assignee": "alice"}, refuse_handoff=True)
+            self.assertNotIn("/api/hitl/approval", [e for _, e, _ in refused])
+
+    def test_a_refused_report_holds_no_delivery_back(self):
+        with tempfile.TemporaryDirectory() as temp:
+            task = {"status": "in_progress", "assignee": "alice"}
+            self._studio_run(Path(temp), dict(self._ITEM), task, refuse_report=True)
+            self.assertEqual(task["assignee"], "admin")
+
+    def test_a_settled_report_is_repeated_until_core_api_took_it_also_after_delivery(self):
+        # review: a report lost to a core-api restart left the Studio
+        # offering to sign an answered request until it expired
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settled = dict(self._ITEM, result={"status": "answered", "request_id": "d" * 36,
+                                               "caller_ref": "task:7", "answer": {"choice": "yes"}})
+            task = {"status": "in_progress", "assignee": "admin"}
+            first = self._studio_run(root, settled, task, refuse_report=True)
+            self.assertIn("/api/hitl/approval", [e for _, e, _ in first])
+            (root / "markers").mkdir(exist_ok=True)
+            (root / "markers" / ("d" * 36 + ".json")).write_text("{}")      # delivered
+            again = self._studio_run(root, settled, task)
+            reports = [b for _, e, b in again if e == "/api/hitl/approval"]
+            self.assertEqual([r["result"]["status"] for r in reports], ["answered"])
+            self.assertEqual(len(again), 1)          # nothing else is redone after delivery
+            once_more = self._studio_run(root, settled, task)
+            self.assertEqual(once_more, [])          # taken: not reported again
 
     def test_planner_human_type_does_not_admit_unconfigured_actor(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -515,6 +600,149 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual([p["comment_type"] for p in posts],
                              ["workflow:request", "workflow:answer"])
             self.assertEqual(task["status"], "in_progress")
+
+
+class StudioModeTest(unittest.TestCase):
+    """Task 6190: the person answers in the Studio. The bridge queues the
+    request without the HITL server; the delivery worker hands the task over,
+    reads the answer from core-api and delivers it exactly like a signed one."""
+
+    def _ask(self, root, payload):
+        with patch.object(bridge, "MODE", "studio"), patch.object(bridge, "QUEUE", root), \
+                patch.object(bridge, "recipient_actor", return_value="admin"), \
+                patch.object(bridge, "_run", side_effect=AssertionError("the HITL server was asked")):
+            return bridge._ask("alice", {"recipient": "owner", "title": "Reply?", "text": "Draft",
+                                         "reference": "task:7", **payload})
+
+    def test_a_studio_request_is_queued_without_the_hitl_server_and_is_normal_by_default(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = self._ask(root, {"choices": [{"value": "publish", "label": "Publish"},
+                                               {"value": "skip", "label": "Skip"}]})
+            self.assertEqual((out["status"], out["mode"], out["link"]), ("created", "studio", None))
+            item = json.loads((root / "requests" / f"{out['request_id']}.json").read_text())
+            self.assertEqual((item["mode"], item["assurance"]), ("studio", "session"))
+            self.assertEqual([c["value"] for c in item["choices"]], ["publish", "skip"])
+            # asking again for the same task returns the same request
+            self.assertEqual(self._ask(root, {})["request_id"], out["request_id"])
+            # an important one keeps its level
+            other = self._ask(root, {"reference": "task:8", "assurance": "fresh"})
+            item = json.loads((root / "requests" / f"{other['request_id']}.json").read_text())
+            self.assertEqual(item["assurance"], "fresh")
+
+    def test_a_request_is_a_form_kept_whole_for_the_studio(self):
+        # what the person sees, in order, and what they fill in
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            quote = {"type": "quote", "text": "Managers become the bottleneck.", "cite": "@maria on X",
+                     "url": "https://x.com/maria/status/1"}
+            reply = {"name": "reply", "label": "Reply", "type": "select", "display": "list", "required": True,
+                     "options": [{"value": "a", "label": "Variant A", "note": "Перевод. Почему: ..."},
+                                 {"value": "b", "label": "Variant B"}]}
+            out = self._ask(root, {"blocks": [quote], "fields": [reply],
+                                   "choices": [{"value": "publish", "label": "Publish"},
+                                               {"value": "cancel", "label": "Skip"}]})
+            item = json.loads((root / "requests" / f"{out['request_id']}.json").read_text())
+            m = item["manifest"]
+            self.assertEqual(m["blocks"], [{"type": "text", "text": "Draft"}, quote])
+            self.assertEqual(m["answers"]["fields"], [reply])
+            self.assertEqual([c["value"] for c in m["answers"]["choices"]], ["publish", "cancel"])
+            self.assertEqual((m["title"], m["asked_by"]), ("Reply?", "alice"))
+
+    def test_a_form_the_engine_would_not_take_is_refused_with_why(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for n, (payload, why) in enumerate((
+                    ({"fields": [{"name": "x", "label": "X", "type": "radio"}]}, "known type"),
+                    ({"fields": [{"name": "x", "label": "X", "type": "text", "display": "list"}]}, "select only"),
+                    ({"blocks": [{"type": "video", "ref": "clip"}]}, "attachment"),
+                    ({"blocks": [{"type": "banner", "text": "x"}]}, "unknown block"),
+                    ({"blocks": [{"type": "quote", "text": "x", "url": "http://x"}]}, "https"),
+                    ({"blocks": "text"}, "list"),
+                    ({"fields": [{"name": "x", "label": "X", "type": "select", "display": "list",
+                                  "options": [{"value": "a", "label": "A", "note": 5}]}]}, "note"))):
+                out = self._ask(root, {"reference": f"task:{100 + n}", **payload})
+                self.assertEqual(out["status"], "error", payload)
+                self.assertIn(why, out["reason"])
+            self.assertFalse((root / "requests").exists() and any((root / "requests").iterdir()))
+
+    def test_the_watcher_leaves_a_studio_request_alone(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "requests" / ("e" * 36 + ".json")
+            bridge._save(path, {"request_id": "e" * 36, "agent": "alice", "reference": "task:7",
+                                "mode": "studio"})
+            with patch.object(bridge, "QUEUE", root), \
+                    patch.object(bridge, "_run", side_effect=AssertionError("asked the HITL server")):
+                bridge.settle(path)
+            self.assertFalse((root / "delivery").exists())
+
+    def _pass(self, root, item, task, outcome):
+        path = root / "request.json"
+        path.write_text(json.dumps(item))
+        calls = []
+
+        def fake_api(method, endpoint, body=None):
+            calls.append((method, endpoint, body))
+            if endpoint == "/api/hitl/recipient/admin":
+                return {"eligible": True}
+            if "/actors/" in endpoint:
+                return {"id": "admin", "active": True}
+            if endpoint.startswith("/api/hitl/approval/"):
+                return dict(outcome)
+            if method == "GET" and endpoint.endswith("/comments"):
+                return []
+            if method == "GET":
+                return dict(task)
+            if endpoint.endswith("/handoff"):
+                task["assignee"] = body["to_actor"]
+            return {}
+
+        with patch.object(delivery, "MARKERS", root / "markers"), \
+                patch.object(delivery, "QUEUE", root / "queue"), patch.object(delivery, "api", fake_api):
+            delivery.process(path)
+        return calls
+
+    _ITEM = {"request_id": "c" * 36, "agent": "alice", "recipient": "owner",
+             "recipient_actor_id": "admin", "reference": "task:7", "title": "Reply?",
+             "text": "Draft", "link": None, "expires_at": "2999-01-01T00:00:00Z",
+             "mode": "studio", "assurance": "session",
+             "choices": [{"value": "publish", "label": "Publish"}]}
+
+    def test_a_waiting_studio_request_is_handed_over_and_reported_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as temp:
+            task = {"id": 7, "assignee": "alice", "status": "in_progress"}
+            calls = self._pass(Path(temp), self._ITEM, task, {"status": "pending"})
+            self.assertEqual(task["assignee"], "admin")
+            reports = [b for m, e, b in calls if e == "/api/hitl/approval"]
+            self.assertEqual(reports[-1]["mode"], "studio")
+            self.assertFalse(any(e == "/api/hitl/wake" for _, e, _ in calls))
+
+    def test_an_answer_given_in_the_studio_wakes_the_agent_the_same_way(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            task = {"id": 7, "assignee": "alice", "status": "in_progress"}
+            self._pass(root, self._ITEM, task, {"status": "pending"})
+            answered = {"request_id": "c" * 36, "status": "answered",
+                        "answer": {"choice": "publish", "comment": ""},
+                        "decided_at": "2026-11-29T20:00:00+00:00", "assurance": "session",
+                        "confirmed_by": "studio-signin-passkey",
+                        "confirmation": "confirmed in the Studio by admin, signed in with a passkey"}
+            calls = self._pass(root, self._ITEM, task, answered)
+            comment = next(b for m, e, b in calls if m == "POST" and e.endswith("/comments")
+                           and b["comment_type"] == "workflow:answer")
+            content = json.loads(comment["content"])
+            self.assertEqual(content["answer"]["choice"], "publish")
+            self.assertIn("passkey", content["confirmation"])
+            self.assertEqual(task["assignee"], "alice")
+            self.assertTrue(any(e == "/api/hitl/wake" for _, e, _ in calls))
+            self.assertTrue((root / "markers" / ("c" * 36 + ".json")).exists())
+
+    def test_the_delivery_port_admits_the_outcome_read_and_nothing_wider(self):
+        with self.assertRaises(ValueError):
+            delivery.api("GET", "/api/approvals")
+        with self.assertRaises(ValueError):
+            delivery.api("POST", "/api/approvals/" + "c" * 36 + "/answer")
 
 
 if __name__ == "__main__":

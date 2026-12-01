@@ -466,7 +466,7 @@ async def _watch_working_turn(agent_slug: str, desk_id: str, turn_id: str,
     try:
         # A message the gateway could not deliver (its session was retired by a
         # handoff while it waited) is sent again once, else said "not delivered"
-        # (D1, task 590 review).
+        # (D1, docs/chat-contract.md).
         async def _resend() -> bool:
             return bool(resend) and await resend()
         how = await watch_turn(desk_id, bus_id, _gateway_work, _resend,
@@ -594,7 +594,7 @@ async def send_message(req: MessageRequest):
     _desk_claimed = False
     _turn_id = None
     # The person's message on the bus, written before the turn runs; the
-    # gateway writes the answer to it when the turn ends (task 590).
+    # gateway writes the answer to it when the turn ends.
     _bus_id = None
     _tail_block = None
     if _desk_id and _desk_agent:
@@ -620,7 +620,7 @@ async def send_message(req: MessageRequest):
              "claimed": _desk_claimed},
         )
         # What arrived in the chat since the agent last saw it goes with this
-        # turn, and the person's message records how far that was (task 590).
+        # turn, and the person's message records how far that was.
         _tail_block, _tail_upto = await fetch_tail(ctx, _desk_agent)
         _bus_id, _called = await record_person(ctx, _desk_agent, req.message,
                                                seen_up_to=_tail_upto,

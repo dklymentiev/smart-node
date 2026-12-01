@@ -139,8 +139,7 @@ def _sse(request: Request, q: asyncio.Queue, done) -> StreamingResponse:
                     continue
                 # This reader missed events (a full queue, a listener that
                 # reconnected). End the stream: the reader reconnects and reads
-                # everything once, rather than going on as if nothing was lost
-                # (planner task 587).
+                # everything once, rather than going on as if nothing was lost.
                 if event_stream.lagged(q):
                     return
                 yield f"data: {json.dumps(ev)}\n\n"

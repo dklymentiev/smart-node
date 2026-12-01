@@ -145,7 +145,7 @@
   // The stored answer to a turn: the chat agent's own answer to the person's
   // message, paired in order. Only the chat's own turns count: a colleague's
   // answer (kind relay) or a call (bus) that landed first was taken for the
-  // chat agent's answer and drawn twice (D7, task 590 review).
+  // chat agent's answer and drawn twice (D7, docs/chat-contract.md).
   function replyFor(msgs, turn) {
     const own = (m) => !m.kind || m.kind === 'turn';
     const list = msgs || [];

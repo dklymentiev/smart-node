@@ -693,7 +693,7 @@ def test_a_colleagues_call_answered_by_send_message_comes_into_the_chat(chat):
 
 
 def test_a_second_call_says_plainly_that_it_did_not_reach_the_colleague(chat):
-    """D4 (task 590 review): the second request to the same colleague before the
+    """D4 (docs/chat-contract.md): the second request to the same colleague before the
     person writes again wakes nobody, and the asker was told the colleague "sees
     this on its next turn there", which holds only if it is called again."""
     desk, person, *_ = chat
@@ -730,7 +730,7 @@ def _theo_replies(m, text):
 
 
 def test_an_answer_that_names_the_asker_wakes_it_once(chat):
-    """D5 (task 590 review): the answer to Milo's own @question wakes Milo by
+    """D5 (docs/chat-contract.md): the answer to Milo's own @question wakes Milo by
     itself; written into the chat, its "@milo" called Milo a second time, and
     Milo's answer to that call woke Theo again: about six turns, not two."""
     desk, person, answer, relay, mentions = chat

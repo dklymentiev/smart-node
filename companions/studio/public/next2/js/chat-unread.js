@@ -184,7 +184,7 @@
     .tab__meta:has(> .sn-unread) { display: grid; grid-template-columns: auto auto; justify-items: end;
       align-items: center; column-gap: 4px; row-gap: 4px; }
     .tab__meta:has(> .sn-unread) > .tab__age { grid-column: 1 / -1; }
-    #navChats { position: relative; }
+    .agent:has(> .sn-unread--nav) { position: relative; }
     /* at the row's end, where Mail keeps a count: over the icon it ran into the
        word ("3Chats"); on the collapsed rail, by the icon */
     .sn-unread--nav { position: absolute; top: 50%; right: 10px; transform: translateY(-50%);

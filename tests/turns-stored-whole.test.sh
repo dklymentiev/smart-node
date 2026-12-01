@@ -77,7 +77,7 @@ import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 assert "[:4000]" not in src, "a hard-coded 4000 cut is still in the file"
 # both voice paths, the web chat, and the answer to a person's message
-# (record-webchat with `answering`, task 590)
+# (record-webchat with `answering`)
 assert src.count("_stored_turn(t.text)") == 4, "the voice and web-chat inserts do not all use the helper"
 assert src.count("INSERT INTO sn_core.messages") >= 4
 PY
