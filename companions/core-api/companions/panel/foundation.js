@@ -173,8 +173,6 @@
         .then(function (s) {
           if (s.host && s.host.uptime_secs !== undefined) setText('uptime', fmtUptime(s.host.uptime_secs));
           if (s.registry && s.registry.events_total !== null && s.registry.events_total !== undefined) setText('events24h', String(s.registry.events_total));
-          var hbEl = document.querySelector('[data-field="heartbeat"]');
-          if (hbEl && s.heartbeat) hbEl.textContent = fmtRel(s.heartbeat.age_secs);
         })
         .catch(function () { /* silent */ });
     }

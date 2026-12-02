@@ -108,9 +108,29 @@
         s.textContent = last;
         rows.appendChild(s);
       }
+      for (const el of document.querySelectorAll('#tabs .tab--agent[data-id]')) {
+        const c = document.createElement('span');
+        c.className = 'm-chev';
+        c.setAttribute('aria-hidden', 'true');
+        c.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
+        el.appendChild(c);
+      }
       return r;
     };
   }
+
+  // In a chat the header is that chat's own tab, and a tap on it did nothing: the
+  // desktop has the agent's chats under its header. The tap opens the same menu here
+  // (New chat with the agent, its recent chats, all of them).
+  document.getElementById('tabs').addEventListener('click', (e) => {
+    if (!_phone.matches || list) return;
+    const tab = e.target.closest('.tab.is-active[data-id]');
+    const d = tab && desks.find((x) => x.id === tab.dataset.id);
+    const slug = d && deskAgent(d);
+    if (!slug) return;
+    e.stopPropagation();
+    openAgentTabMenu(tab, slug);
+  }, true);
 
   // ---- New chat as a screen; any popover closes by a tap outside it ----
   // On a phone the agent picker dropped from + over the whole screen, and the only
@@ -161,7 +181,7 @@
 
   const css = document.createElement('style');
   css.textContent = `
-    .m-title, .m-back, .m-last { display: none; }
+    .m-title, .m-back, .m-last, .m-chev { display: none; }
     @media (max-width: 760px) {
       /* the list */
       .app.m-list #task { display: none !important; }
@@ -218,6 +238,8 @@
       .app.m-chat .tabs > .tab.is-active { flex: 1 1 0; min-width: 0; width: auto; max-width: none; background: transparent;
         border-color: transparent; box-shadow: none; }
       .app.m-chat .tabs > .tab .tab__x { display: none; }
+      .app.m-chat .tabs > .tab.is-active .m-chev { display: grid; place-items: center; flex: 0 0 auto;
+        margin-left: auto; color: var(--sn-ink-mute); }
     }`;
   document.head.appendChild(css);
   apply();

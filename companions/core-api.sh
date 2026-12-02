@@ -1813,7 +1813,14 @@ lay_srv_skeleton() {
         die "attachment reader missing from package: $attachment_reader_src"
     fi
     retire_agent_runners
-    chown -R "$SERVICE_USER":"$SMART_NODE_GROUP" "$SN_AGENTS_ROOT" /srv/tools /srv/generated 2>/dev/null || true
+    chown -R "$SERVICE_USER":"$SMART_NODE_GROUP" "$SN_AGENTS_ROOT" /srv/generated 2>/dev/null || true
+    # /srv/tools: everything but what root owns. A root-owned file there is root's on purpose,
+    # so no agent can rewrite a tool it is trusted to run: the health checker and the
+    # attachment reader this script installs just above, and other companions' tools
+    # (communication's comm.sh, whose verify checks the owner). A chown -R took them all,
+    # and an update where core-api changed and communication did not then failed
+    # communication's verify (an update from 1.15.0 to 1.15.2).
+    find /srv/tools ! -user root -exec chown -h "$SERVICE_USER":"$SMART_NODE_GROUP" {} + 2>/dev/null || true
     # That chown also took each agent's own runtime folders away from the agent. They are the agent's: the wake runs
     # as the agent and writes its logs/, state/ and work/ there (bootstrap/permissions.list declares them 2750 with
     # the group only, so the owner is the only writer). admin-runner's ensure_agent_users hands them over once, when

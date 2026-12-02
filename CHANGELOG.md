@@ -13,6 +13,43 @@ and are not listed here.
 
 ## [Unreleased]
 
+## [1.15.3] - 2026-12-01
+
+Fixes found while updating a node from 1.15.0 to 1.15.2, and the Studio
+changes asked for after 1.15.2.
+
+- In a chat, the chat list under the header opens on a phone too: a tap on the
+  agent's name at the top. Its first item is "New chat with <agent>", on a
+  phone and on a computer.
+- A chat's own menu ("...") in that list opens beside the list, which stays
+  open; on a phone just under the row. It used to replace the list and hang
+  where the list had been.
+- "Mark all read" over the Unread list, with the number of unread messages,
+  and "Mark as read" on a chat's menu when it has something unread.
+- Chat list: the time and the unread count end at one line in every row; on a
+  phone the badge on the Unread chip is no longer cut in half.
+- Approvals has two tabs, Waiting and Decided, each with its count. Decided
+  cards stood among the waiting ones before.
+- A question an agent asked is withdrawn when its task is closed while it
+  waits: it leaves Waiting, shows "Withdrawn: task closed", and no agent is
+  woken on the closed task. A question answered before the close goes on as
+  before.
+- Every dropdown in the Studio opens the Studio's own menu, in its theme, with
+  a check on the chosen item; the browser drew its own list before. The time of
+  a reminder is chosen from a list of quarter hours in the same menu.
+- Dashboard: the cards of one row keep one height whatever they hold, and the
+  scrollbar of a long list sits off the text.
+- System status reads healthy when the database answers. It used to require a
+  heartbeat that no node ever sent, so every node read unhealthy, and looking
+  for it walked the whole event log: 15-25 s on a large node, long enough to
+  fail an update's check. The heartbeat script and the status field are gone.
+- Installing core-api no longer takes ownership of the tools other components
+  keep root-owned under `/srv/tools`. An update where core-api changed and
+  communication did not stopped at communication's check ("agent CLI owned by
+  root"); communication's contract update now also lays its CLI again, which
+  repairs a node an earlier update left that way.
+- One portrait was removed from the avatar library.
+
 ## [1.15.2] - 2026-11-30
 
 Everything after 1.15.0 is in this release; there is no 1.15.1.

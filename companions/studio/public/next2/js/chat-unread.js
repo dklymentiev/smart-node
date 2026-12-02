@@ -114,24 +114,32 @@
     }
   }
 
-  async function mark() {
-    const id = reading();
+  // The read mark of one chat: shown at once, then kept on the server (PATCH read_upto),
+  // so the phone and the computer agree. False when there was nothing to mark.
+  function markRead(id) {
     const at = id && M.readMark(rows[id], sent[id]);
-    if (!at) return;
+    if (!at) return false;
     sent[id] = at;
     rows[id] = Object.assign({}, rows[id], { unread: 0, read_upto: at });
-    paint();
-    try {
-      const r = await fetch('/api/desks/' + encodeURIComponent(id), {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ read_upto: at }),
-      });
-      if (!r.ok) throw new Error('http ' + r.status);
-    } catch {
-      delete sent[id];
-    }
+    fetch('/api/desks/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ read_upto: at }),
+    }).then((r) => { if (!r.ok) throw new Error('http ' + r.status); }).catch(() => { delete sent[id]; });
+    return true;
   }
+  function mark() {
+    if (markRead(reading())) paint();
+  }
+  // "Mark as read" on a chat's menu, "Mark all read" over the Unread list: the given
+  // chats, or every chat with something unread (the owner, 2026-11-30: 99 messages
+  // took opening every chat one by one).
+  window.snMarkRead = (ids) => {
+    const list = ids || Object.keys(rows).filter((id) => rows[id].unread > 0);
+    let any = false;
+    for (const id of list) any = markRead(id) || any;
+    if (any) paint();
+  };
 
   {
     const _rt = renderTabs;
@@ -184,6 +192,10 @@
     .tab__meta:has(> .sn-unread) { display: grid; grid-template-columns: auto auto; justify-items: end;
       align-items: center; column-gap: 4px; row-gap: 4px; }
     .tab__meta:has(> .sn-unread) > .tab__age { grid-column: 1 / -1; }
+    /* with no chats menu beside it the badge takes the whole width, flush right under the
+       time: in a column of its own it was centred in the share of a long time (yesterday)
+       and every row put it somewhere else */
+    .tab__meta:has(> .sn-unread):not(:has(> .tab__chev)) > .sn-unread { grid-column: 1 / -1; }
     .agent:has(> .sn-unread--nav) { position: relative; }
     /* at the row's end, where Mail keeps a count: over the icon it ran into the
        word ("3Chats"); on the collapsed rail, by the icon */

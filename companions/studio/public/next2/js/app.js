@@ -458,6 +458,8 @@ function openAgentTabMenu(anchor, slug) {
       + `${unreadOf(d) ? `<b class="sn-unread pop__unread">${unreadOf(d)}</b>` : ''}<span class="pop__when"><time class="pop__it__at">${relTime(when(d))}</time><span class="pop__more" data-more="${d.id}" title="More">&middot;&middot;&middot;</span></span></button>`).join('')
     : '<div class="pop__empty">no chats yet</div>';
   const pop = showPop(anchor, `
+    <button class="pop__it pop__new" data-act="new"><i data-lucide="plus"></i> New chat with ${esc(nm)}</button>
+    <div class="pop__sep"></div>
     <div class="pop__lbl">Recent chats with ${esc(nm)}</div>
     ${recentHtml}
     ${mine.length > 5 ? `<div class="pop__sep"></div><button class="pop__it" data-act="all"><i data-lucide="list"></i> View all ${mine.length} chats</button>` : ''}`);
@@ -470,18 +472,24 @@ function openAgentTabMenu(anchor, slug) {
   }));
   const ba = pop.querySelector('[data-act="all"]');
   if (ba) ba.addEventListener('click', () => { closePop(); openAgentPage(slug, { tab: 'chats' }); });
+  // a new chat with this agent, from inside one of its chats (createDeskFor opens the
+  // blank one if there is one already, as New chat does)
+  pop.querySelector('[data-act="new"]').addEventListener('click', () => { closePop(); createDeskFor(slug, 'New chat'); });
 }
 // A chat's own menu: Rename and Delete, each asking in a window in the middle.
 function openChatRowMenu(anchor, id) {
-  // The "..." lives in the menu this one replaces, and showPop closes that menu
-  // first, so the new one is placed at a stand-in where the "..." was.
-  const r = anchor.getBoundingClientRect(), at = document.createElement('span');
-  at.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;pointer-events:none`;
-  document.body.appendChild(at);
-  const pop = showPop(at, '<button class="pop__it" data-act="rename"><i data-lucide="pencil"></i> Rename</button>'
+  // From a row of an open menu (the chat list in a chat's header) it opens beside
+  // that menu, which stays: replacing it left this one hanging where the list had
+  // been, with the list gone (owner, 2026-12-01). From the chat list it is a menu
+  // of its own.
+  const inPop = !!(_pop && _pop.contains(anchor));
+  const unread = window.snUnreadOf ? window.snUnreadOf(id) : 0;
+  const pop = (inPop ? showSubPop : showPop)(anchor, (unread ? '<button class="pop__it" data-act="read"><i data-lucide="check-check"></i> Mark as read</button>' : '')
+    + '<button class="pop__it" data-act="rename"><i data-lucide="pencil"></i> Rename</button>'
     + '<button class="pop__it" data-act="link"><i data-lucide="link"></i> Copy link</button>'
     + (deskIsSystem(desks.find((d) => d.id === id)) ? '' : '<button class="pop__it pop__it--danger" data-act="delete"><i data-lucide="trash-2"></i> Delete</button>'));
-  at.remove();
+  const rd = pop.querySelector('[data-act="read"]');
+  if (rd) rd.addEventListener('click', () => { closePop(); if (window.snMarkRead) window.snMarkRead([id]); });
   pop.querySelector('[data-act="rename"]').addEventListener('click', () => renameChat(id));
   pop.querySelector('[data-act="link"]').addEventListener('click', async () => {
     closePop();
@@ -923,13 +931,39 @@ async function createDeskFor(slug, title) {
 
 /* ---- agent / new-chat popovers ---- */
 let _pop = null;
-let _scrim = null, _popArrow = null;
+let _scrim = null, _popArrow = null, _sub = null;
 function closePop() {
+  closeSubPop();
   if (_popArrow) { _popArrow.remove(); _popArrow = null; }
   if (_scrim) { _scrim.remove(); _scrim = null; }
   if (_pop) { _pop.remove(); _pop = null; document.removeEventListener('mousedown', _popOutside, true); }
 }
-function _popOutside(e) { if (_pop && !_pop.contains(e.target)) closePop(); }
+function _popOutside(e) {
+  if (_sub && _sub.contains(e.target)) return;
+  if (_pop && !_pop.contains(e.target)) closePop();
+  else if (_sub && !(e.target.closest && e.target.closest('[data-more]'))) closeSubPop();
+}
+function closeSubPop() { if (_sub) { _sub.remove(); _sub = null; } }
+// A menu for one row of the open menu, beside it, the open menu staying: to the
+// right of the menu (to its left where the screen ends), level with the row; on a
+// phone, where the menu spans the screen, just under the row and over the menu.
+function showSubPop(anchor, html) {
+  closeSubPop();
+  _sub = document.createElement('div');
+  _sub.className = 'pop pop--sub';
+  _sub.innerHTML = html;
+  document.body.appendChild(_sub);
+  const row = (anchor.closest && anchor.closest('.pop__it')) || anchor;
+  const r = row.getBoundingClientRect(), m = _pop.getBoundingClientRect();
+  const w = _sub.offsetWidth, h = _sub.offsetHeight;
+  let left, top;
+  if (_phone.matches) { left = r.right - w; top = r.bottom + 2; }
+  else { left = m.right + w + 12 <= window.innerWidth ? m.right + 4 : m.left - w - 4; top = r.top - 6; }
+  _sub.style.left = Math.max(8, Math.min(left, window.innerWidth - w - 8)) + 'px';
+  _sub.style.top = Math.max(8, Math.min(top, window.innerHeight - h - 8)) + 'px';
+  if (window.lucide) lucide.createIcons();
+  return _sub;
+}
 function showPop(anchor, html, cls) {
   closePop();
   _pop = document.createElement('div');

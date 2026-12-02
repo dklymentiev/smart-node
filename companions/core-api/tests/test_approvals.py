@@ -275,6 +275,27 @@ def test_a_report_never_settles_a_studio_request_and_a_signing_page_one_is_not_a
     assert e.value.status_code == 409
 
 
+def test_a_question_whose_task_closed_is_withdrawn_also_from_the_studio(node):
+    sql, _ = node
+    rid = str(uuid.uuid4())
+    _studio(rid)
+    from routes import hitl
+    body = hitl.ApprovalReport(request_id=rid, reference="task:42", agent="quill", recipient="owner",
+                               recipient_actor_id="admin", mode="studio", withdrawn=True,
+                               result={"status": "expired"})
+    with patch.object(hitl, "_delivery_peer"):
+        assert hitl.approval(body, SimpleNamespace())["status"] == "expired"
+    assert sql(f"SELECT confirmed_by FROM sn_core.approvals WHERE request_id = '{rid}'").strip() == "task-closed"
+    # withdrawn says nothing for an answer: a report still never answers a Studio request
+    other = str(uuid.uuid4())
+    _studio(other)
+    body = hitl.ApprovalReport(request_id=other, reference="task:42", agent="quill", recipient="owner",
+                               recipient_actor_id="admin", mode="studio", withdrawn=True,
+                               result={"status": "answered", "request_id": other, "answer": {"choice": "skip"}})
+    with patch.object(hitl, "_delivery_peer"):
+        assert hitl.approval(body, SimpleNamespace())["changed"] is False
+
+
 def test_the_asking_agent_reads_how_its_answer_was_confirmed_and_nobody_else(node):
     from auth import Principal
     from routes import hitl

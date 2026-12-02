@@ -3,7 +3,6 @@
 GET /api/system/status -- aggregated health snapshot:
   - host (hostname + uptime)
   - db (smartnode reachable?)
-  - heartbeat (last controller.heartbeat ts + delta)
   - registry counts (mcp_servers, crons, tools, integrations, secrets, agents)
   - service version
 
@@ -167,7 +166,6 @@ def system_status():
 
     db_status = {"reachable": False}
     counts = {}
-    heartbeat = {"last_ts": None, "age_secs": None}
 
     try:
         with cursor() as cur:
@@ -175,20 +173,6 @@ def system_status():
             cur.fetchone()
             db_status["reachable"] = True
 
-            cur.execute(
-                """
-                SELECT ts FROM sn_core.events
-                WHERE event_type = 'controller.heartbeat'
-                ORDER BY id DESC LIMIT 1
-                """
-            )
-            row = cur.fetchone()
-            if row:
-                last_ts = row["ts"]
-                if last_ts.tzinfo is None:
-                    last_ts = last_ts.replace(tzinfo=timezone.utc)
-                heartbeat["last_ts"] = last_ts.isoformat()
-                heartbeat["age_secs"] = int((now - last_ts).total_seconds())
 
             count_specs = (
                 ("mcp_servers", "SELECT COUNT(*) AS n FROM sn_config.mcp_servers"),
@@ -213,11 +197,11 @@ def system_status():
     except Exception as ex:
         log.warning("system status db probe failed: %s", ex)
 
-    healthy = (
-        db_status["reachable"]
-        and heartbeat["age_secs"] is not None
-        and heartbeat["age_secs"] < 120
-    )
+    # Healthy is the database answering. It also asked for a controller heartbeat younger
+    # than 120 s, but nothing ever installed the heartbeat (heartbeat.sh shipped, never
+    # scheduled), so every node read unhealthy, and looking for an event that never came
+    # read the whole event log: 15-25 s on a busy node, past the install check's 6 s.
+    healthy = db_status["reachable"]
 
     return {
         "healthy": healthy,
@@ -225,7 +209,6 @@ def system_status():
         "checked_at": now.isoformat(),
         "host": host,
         "db": db_status,
-        "heartbeat": heartbeat,
         "registry": counts,
     }
 

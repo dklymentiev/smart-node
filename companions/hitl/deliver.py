@@ -83,7 +83,7 @@ def report(item: dict) -> bool:
             "mode": item.get("mode", "device"),
             "assurance": item.get("assurance"),
             "link": item.get("link"), "expires_at": item.get("expires_at"),
-            "result": item.get("result"),
+            "result": item.get("result"), "withdrawn": bool(item.get("withdrawn")),
         })
         return True
     except Exception as exc:  # noqa: BLE001 -- the Studio view waits, the answer does not
@@ -128,6 +128,15 @@ def process(path: Path) -> None:
         return  # the settled copy owns this request now
 
     task = api("GET", task_path(task_id))
+    # The task was closed while its question waited (done another way, or
+    # dropped): the question leaves the person's Approvals as withdrawn, and no
+    # agent is woken on a closed task (owner, 2026-12-01). Kept for the next
+    # pass while core-api has not taken it.
+    if item.get("result") is None and (task.get("state") or task.get("status")) == "closed":
+        if report({**item, "result": {"status": "expired"}, "withdrawn": True}):
+            MARKERS.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps({"request_id": rid, "task_id": task_id, "status": "withdrawn"}))
+        return
     person = api("GET", "/api/planner/api/v1/actors/" + quote(recipient_actor_id, safe=""))
     if not person.get("active"):
         raise ValueError(f"{rid}: recipient actor is inactive")

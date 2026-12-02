@@ -117,13 +117,22 @@
   }
   // a new reminder on the picked day: the agent that will remind you in its chat
   // (core picks that agent's latest chat), the time on your clock
+  // every quarter hour of the day, on the person's clock (12 or 24 hours, as the
+  // browser shows times), and the given time if it is between two of them
+  function timeOpts(sel) {
+    const out = [];
+    for (let q = 0; q < 96; q++) out.push(String(Math.floor(q / 4)).padStart(2, '0') + ':' + String((q % 4) * 15).padStart(2, '0'));
+    if (!out.includes(sel)) out.push(sel), out.sort();
+    const label = (v) => new Date(2000, 0, 1, +v.slice(0, 2), +v.slice(3)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return out.map((v) => `<option value="${v}"${v === sel ? ' selected' : ''}>${label(v)}</option>`).join('');
+  }
   function addForm() {
     const now = new Date();
     const at = dayKey(picked) === dayKey(now) ? new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours() + 1) : new Date(0, 0, 0, 9);
     const opts = agentsList.map((a) => `<option value="${esc(a.slug)}">${esc(a.title || a.slug)}</option>`).join('');
     return `<form class="calv__add" data-add data-for="${esc(dayKey(picked))}"><b>New reminder</b>`
       + `<label class="sn-field"><input name="text" placeholder="What to remind you of" required maxlength="2000"></label>`
-      + `<div class="calv__add-row"><label class="sn-field"><input name="time" type="time" value="${hm(at)}" required></label>`
+      + `<div class="calv__add-row"><label class="sn-field"><select name="time" aria-label="Time" required>${timeOpts(hm(at))}</select></label>`
       + `<label class="sn-field"><select name="repeat" aria-label="Repeat"><option value="">Once</option><option value="day">Every day</option><option value="week">Every week</option><option value="month">Every month</option></select></label></div>`
       + `<label class="sn-field"><select name="agent" aria-label="Who reminds you">${opts}</select></label>`
       + `<p class="calv__add-err" hidden></p>`

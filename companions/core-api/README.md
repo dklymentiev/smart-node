@@ -41,7 +41,7 @@ This directory is the source of truth (see `VENDORED`; the separate
 | `lib/` | Shared logic: secret store, crontab projection, supervisor, system chat |
 | `mcp_agents.py`, `mcp_reminders.py`, `mcp_secrets.py` | stdio MCP servers spawned for agents; `core-api.sh` registers them as `agents`, `reminders` and `secrets` |
 | `seed-*.py` | Idempotent seeds run as `ExecStartPre` on every start |
-| `companions/` | Host-side helpers: crontab and tool-registry renderers, prompt recomposition, grant sync, heartbeat |
+| `companions/` | Host-side helpers: crontab and tool-registry renderers, prompt recomposition, grant sync |
 | `role-library/` | Role templates; laid down read-only at `/srv/smart-node/specialists` |
 
 Interactive API docs are served at `/api/_docs`; health at `/api/health`.

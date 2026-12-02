@@ -78,7 +78,8 @@
   head.innerHTML = `<div class="cs-head__row"><span class="cs-head__t">Chats</span></div>`
     + `<button type="button" class="sn-btn sn-btn--primary cs-new">${I_COMPOSE}New chat</button>`
     + `<label class="cs-search">${I_SEARCH}<input type="search" placeholder="Search chats" aria-label="Search chats"></label>`
-    + '<div class="cs-chips" role="tablist"></div>';
+    + '<div class="cs-chips" role="tablist"></div>'
+    + '<div class="cs-readall" hidden><span class="cs-readall__n"></span><button type="button" class="cs-readall__b">Mark all read</button></div>';
   top.insertBefore(head, tabsEl);
   head.querySelector('.cs-new').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -87,6 +88,7 @@
     openNewChatPicker(e.currentTarget);
   });
   head.querySelector('input').addEventListener('input', (e) => { query = e.target.value; applyFilter(); });
+  head.querySelector('.cs-readall__b').addEventListener('click', () => { if (window.snMarkRead) window.snMarkRead(); });
   const empty = document.createElement('div');
   empty.className = 'cs-empty';
   function rowsFromTabs() {
@@ -153,6 +155,11 @@
         applyFilter();
       }));
     }
+    // over the Unread list: how many, and one press to read them all
+    const ra = head.querySelector('.cs-readall');
+    ra.hidden = !(filter === 'unread' && unreadMsgs > 0);
+    const raT = unreadMsgs + ' unread';
+    if (ra.firstChild.textContent !== raT) ra.firstChild.textContent = raT;
     paintRecent();
     if (recent) { if (empty.isConnected) empty.remove(); return; }
     const none = listOn() && rows.length && !keep.size;
@@ -462,6 +469,9 @@
   const css = document.createElement('style');
   css.textContent = `
     .cs-head, .cs-chead, .cs-info, .cs-empty { display: none; }
+    /* the phone list says it is empty too ("Nothing unread", "No chat matches"): it showed a
+       blank screen, the line was drawn only in the desktop shell */
+    .app.m-list .cs-empty { display: block; padding: 28px 16px; color: var(--sn-ink-mute); font-size: 15px; text-align: center; }
     /* the avatar circle, wide screen and phone (Recent rows) */
     .cs-av { position: relative; width: 38px; height: 38px; flex: 0 0 38px; border-radius: 50%; display: inline-grid;
       place-items: center; background: var(--sn-surface-2); border: 1px solid var(--sn-rule); font: 600 14px/1 var(--sn-font);
@@ -473,6 +483,11 @@
       background: var(--sn-surface); border: 1px solid var(--sn-rule); color: var(--sn-ink-mute); }
     .cs-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--sn-ink); font: inherit; font-size: 13.5px; }
     .cs-chips { display: flex; gap: 6px; margin-top: 12px; }
+    .cs-readall { display: flex; align-items: center; justify-content: space-between; margin-top: 10px;
+      font-size: 12.5px; color: var(--sn-ink-mute); }
+    .cs-readall[hidden] { display: none; }
+    .cs-readall__b { border: 0; background: none; padding: 2px 0; color: var(--sn-ink); font: inherit; cursor: pointer;
+      text-decoration: underline; text-underline-offset: 3px; }
     .cs-chip { position: relative; border: 1px solid var(--sn-rule); background: none; color: var(--sn-ink-mute); border-radius: var(--sn-r-sm);
       padding: 3px 11px; font: 400 12.5px/1.5 var(--sn-font); cursor: pointer; }
     .cs-chip.is-on { background: var(--sn-surface-2); color: var(--sn-ink); }

@@ -66,6 +66,9 @@ class ApprovalReport(BaseModel):
     # the request's form, {title, asked_by, blocks, answers}, checked by the
     # bridge with the engine's rules
     manifest: dict | None = None
+    # its task was closed while it waited: settled as expired, for a Studio
+    # request too, and marked so the Studio says why
+    withdrawn: bool = False
 
 
 def _delivery_peer(request: Request) -> None:
@@ -219,6 +222,7 @@ def approval(report: ApprovalReport, request: Request):
         raise HTTPException(400, "invalid HITL approval report")
     result = report.result or {}
     status = result.get("status") if result.get("status") in ("answered", "expired") else "pending"
+    withdrawn = report.withdrawn and status == "expired"
     choices = [{"value": str(c["value"])[:100], "label": str(c["label"])[:200]}
                for c in (report.choices or [])[:10]
                if isinstance(c, dict) and "value" in c and "label" in c] or None
@@ -240,13 +244,15 @@ def approval(report: ApprovalReport, request: Request):
             "  CASE WHEN %(status)s = 'pending' THEN NULL "
             "       WHEN %(status)s = 'expired' THEN LEAST(COALESCE(%(expires)s::timestamptz, now()), now()) "
             "       ELSE COALESCE(%(signed)s::timestamptz, now()) END, %(choices)s, %(mode)s, "
-            "  %(assurance)s, CASE WHEN %(status)s = 'answered' THEN 'device-key' END, %(manifest)s) "
+            "  %(assurance)s, CASE WHEN %(withdrawn)s THEN 'task-closed' "
+            "                     WHEN %(status)s = 'answered' THEN 'device-key' END, %(manifest)s) "
             "ON CONFLICT (request_id) DO UPDATE SET "
             "  status = EXCLUDED.status, answer = EXCLUDED.answer, decided_at = EXCLUDED.decided_at, "
             "  confirmed_by = EXCLUDED.confirmed_by, updated_at = now() "
-            # a Studio request is settled in the Studio (routes/approvals.py), never by a report
+            # a Studio request is settled in the Studio (routes/approvals.py), never by a
+            # report, except withdrawn: nobody can answer for a closed task any more
             "WHERE sn_core.approvals.status = 'pending' AND EXCLUDED.status <> 'pending' "
-            "  AND sn_core.approvals.mode = 'device' "
+            "  AND (sn_core.approvals.mode = 'device' OR %(withdrawn)s) "
             "RETURNING request_id, status",
             {"rid": report.request_id, "task": int(ref.group(1)), "agent": report.agent,
              "recipient": report.recipient[:200], "actor": report.recipient_actor_id,
@@ -255,7 +261,7 @@ def approval(report: ApprovalReport, request: Request):
              "answer": Json(result.get("answer")) if status == "answered" else None,
              "signed": result.get("signed_at"),
              "choices": Json(choices) if choices else None,
-             "mode": report.mode, "assurance": report.assurance,
+             "mode": report.mode, "assurance": report.assurance, "withdrawn": withdrawn,
              "manifest": Json(manifest) if manifest is not None else None})
         changed = cur.fetchone()
         if changed:

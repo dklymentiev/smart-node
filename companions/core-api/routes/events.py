@@ -5,7 +5,7 @@ POST /api/events  -- emit an event (loopback / Docker-network only, for bash com
 
 The in-process emit() helper (events_emit.emit) is the path used by other
 route modules and any Python code inside core-api. This HTTP endpoint
-exists for bash companions (heartbeat.sh, cron-runner.sh, etc.).
+exists for bash companions (cron-runner.sh and the like).
 """
 
 import ipaddress

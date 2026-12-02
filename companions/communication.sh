@@ -1765,7 +1765,7 @@ SQL
 # INSTALL (skip): ensure_python (interpreter, no state written),
 #   probe_before (log-only, no state written), create_service_user (OS
 #   account, one-time), install_tree (application files, version-gated),
-#   install_agent_cli (sn-comm binary, version-gated), build_venv (pip
+#   build_venv (pip
 #   install, version-gated), setup_db_role (pg role, one-time).
 #
 # CONTRACT (run): load_persistence_contract (needed to resolve channel
@@ -1777,7 +1777,7 @@ SQL
 #   on every restart -- must be current), install_services (systemd unit
 #   files -- must be current), register_companion (companions.d record for
 #   version tracking), register_comm_tool (sn_config row -- must be
-#   current), stage_mark done.
+#   current), install_agent_cli (one root-owned file; see below), stage_mark done.
 run_contracts_only() {
     require_root
     log "companion communication -- contracts only (v$STAGE_VERSION)"
@@ -1801,6 +1801,11 @@ run_contracts_only() {
     publish_fast_channels
     publish_budget_notifications
     install_services
+    # The agent CLI again, though its version did not change: it is one root-owned file and
+    # cheap to lay, and a node updated before core-api stopped re-owning /srv/tools has it
+    # owned by core-api, which this companion's verify refuses (an agent must not be able
+    # to rewrite its own tool).
+    install_agent_cli
     register_companion "$STAGE_ID" "$STAGE_VERSION" "B02,dispatcher"
     register_comm_tool
     stage_mark "$STAGE_ID" done \

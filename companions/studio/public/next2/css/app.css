@@ -86,7 +86,9 @@
   .tab__title { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
   .tab:hover { background: var(--sn-surface); }
   .tab.is-active { background: var(--sn-surface); color: var(--sn-ink); }
-  .tab__x { width: 17px; height: 17px; margin-left: 2px; border-radius: 5px; display: grid; place-items: center; color: var(--sn-ink-faint); font-size: 14px; line-height: 1; opacity: 0; transition: opacity var(--sn-t-fast), background var(--sn-t-fast); }
+  /* never shrunk: a long row squeezed it to 9px, so the time and the count beside it
+     ended somewhere else in each row */
+  .tab__x { flex: 0 0 17px; width: 17px; height: 17px; margin-left: 2px; border-radius: 5px; display: grid; place-items: center; color: var(--sn-ink-faint); font-size: 14px; line-height: 1; opacity: 0; transition: opacity var(--sn-t-fast), background var(--sn-t-fast); }
   .tab:hover .tab__x, .tab.is-active .tab__x { opacity: 1; }
   .tab__x:hover { background: var(--sn-inset); color: var(--sn-ink); }
   .tab-add { width: 30px; height: 30px; border-radius: var(--sn-r-sm); display: grid; place-items: center; color: var(--sn-ink-mute); border: none; background: transparent; font-size: 18px; cursor: pointer; flex: 0 0 auto; }
@@ -353,6 +355,20 @@
 .pop__lbl { font-family: var(--sn-mono); font-size: 9px; letter-spacing: .1em; text-transform: uppercase; color: var(--sn-ink-faint); padding: 7px 9px 4px; }
 .pop__empty { font-size: 12px; color: var(--sn-ink-faint); padding: 4px 9px 8px; }
 .pop__sep { height: 1px; background: var(--sn-rule); margin: 4px 0; }
+/* sn-select.js: the button that stands for a <select>, and its list (the popover above) */
+.sn-sel__native { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.sn-sel { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; background: transparent; border: none;
+  color: var(--sn-ink); font: 400 14px var(--sn-font); padding: 6px 0; cursor: pointer; text-align: left; }
+.sn-field .sn-sel { flex: 1; }
+.sn-sel__v { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sn-sel__chev { width: 14px; height: 14px; flex: 0 0 auto; fill: none; stroke: var(--sn-ink-mute); stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.sn-sel:disabled { opacity: .5; cursor: default; }
+.sn-sel:focus-visible { outline: 2px solid var(--sn-ink-faint); outline-offset: 2px; border-radius: var(--sn-r-xs); }
+.pop--sel { max-height: min(340px, 60vh); overflow-y: auto; max-width: 320px; }
+.sn-sel__it.is-cur { color: var(--sn-ink); font-weight: 600; }
+.sn-sel__check { width: 15px; height: 15px; flex: 0 0 auto; margin-left: auto; fill: none; stroke: currentColor;
+  stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
 .pop__av { width: 30px; height: 30px; border-radius: 5px; background: var(--sn-surface-2); border: 1px solid var(--sn-rule); display: inline-grid; place-items: center; font-size: 15px; font-weight: 600; color: var(--sn-ink); flex: 0 0 auto; }
 /* the tab icon is a button; it opens the chat card */
 .tab__ic { padding: 0; font: 600 15px/1 var(--sn-font); cursor: pointer; border-radius: 50%; }   /* a button: its letter must not take the tab 13px */
@@ -411,6 +427,8 @@ a.ccard__btn { text-decoration: none; }
 .pop--modal .pop__row { padding: 0; }
 .pop--modal .pop__btn { height: 38px; flex: 1; }
 /* the scrim under a phone sheet or a modal: a real element, so the dismissing tap stops here */
+/* a row's own menu beside an open menu (showSubPop), over it and over a phone's scrim */
+.pop.pop--sub { z-index: 203; }
 .pop-scrim { position: fixed; inset: 0; z-index: 200; background: rgba(0, 0, 0, .45); }
 /* closing the tab: a labelled action at the bottom of the card, never an x that reads as "close this card" */
 .ccard__close { display: flex; align-items: center; gap: 8px; width: 100%; margin-top: 8px; padding: 9px 8px 2px; border: none; border-top: 1px solid var(--sn-rule); background: transparent; color: var(--sn-ink-mute); font: 12.5px var(--sn-font); cursor: pointer; text-align: left; }
@@ -1350,9 +1368,12 @@ a.ccard__btn { text-decoration: none; }
 .dshm__mut { color: var(--sn-ink-faint); }
 .dshm__grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: var(--sn-sp-4); align-items: start; }
 /* All panels are canonical .sn-card tokens; one radius, one padding, one shadow. */
-.dc { border: 1px solid var(--sn-rule); border-radius: var(--sn-r-lg); background: var(--sn-surface); padding: var(--sn-sp-5); box-shadow: var(--sn-shadow-s); max-height: 360px; display: flex; flex-direction: column; overflow: hidden; }
+.dc { border: 1px solid var(--sn-rule); border-radius: var(--sn-r-lg); background: var(--sn-surface); padding: var(--sn-sp-5); box-shadow: var(--sn-shadow-s); height: 360px; display: flex; flex-direction: column; overflow: hidden; }
 .dc__h { flex: 0 0 auto; }
-.dc > div:not(.dc__h) { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+/* the list scrolls inside the card; its scrollbar sits out in the card padding, near the
+   border, with room before the text (it was pressed against the text, owner 2026-12-01) */
+.dc > div:not(.dc__h) { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: thin;
+  margin-right: calc(var(--sn-sp-3) * -1); padding-right: var(--sn-sp-3); }
 /* content-aware tile widths (12-col): email wide, messages narrow */
 .dc--decs { grid-column: span 5; }
 .dc--coming { grid-column: span 4; }
@@ -1460,9 +1481,9 @@ a.ccard__btn { text-decoration: none; }
 .owt__pri { font: 500 12px var(--sn-font); color: var(--sn-ink-mute); }
 
 /* second row cards are taller (richer content) */
-/* a cap, not a size: an empty card was 560px of nothing; a long
-   list still scrolls inside */
-.dc--feed, .dc--emails, .dc--msgs { max-height: 560px; }
+/* a size, not a cap: cards of one row keep one height whatever they hold, so the
+   borders line up (owner 2026-12-01); a long list scrolls inside */
+.dc--feed, .dc--emails, .dc--msgs { height: 560px; }
 
 /* skeleton shimmer placeholder while data loads */
 @keyframes sn-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
@@ -2173,7 +2194,10 @@ a.ccard__btn { text-decoration: none; }
   .app.m-list .cs-chip { padding: 5px 13px; font-size: 14px; }
 }
 .app.m-list .cs-head__row { display: none; }
-.app.m-list .cs-chips { overflow-x: auto; scrollbar-width: none; }
+.app.m-list .cs-chips { overflow-x: auto; scrollbar-width: none;
+  /* a scrolling row clips what sticks out of it, and the count badge sits 7px above its
+     chip: the room is inside the row now (the same 12px from the search field) */
+  margin-top: 4px; padding: 8px 8px 0 0; }
 .app.m-list .cs-rec { padding: 0 8px; }
 .app.m-list .cs-rec__row { padding: 10px 8px; }
 /* the agent's page (js/agent-page.js): the kit's page grammar; geometry only here */
@@ -2269,6 +2293,8 @@ a.ccard__btn { text-decoration: none; }
   .apv-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
   .apv-col { max-width: 920px; margin: 0 auto; padding: 24px 24px 32px; }
   .apv-quiet { color: var(--sn-ink-faint); margin: 24px 0; }
+  .apv-tabs { margin: 0 0 22px 2px; }
+  .apv-tabs__n { font-weight: 600; color: var(--sn-ink); margin-left: 4px; }
   .apv-group { margin-bottom: 32px; }
   .apv-group__h { font-size: 13px; font-weight: 600; color: var(--sn-ink-mute); margin: 0 0 10px 4px; }
   .apv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }

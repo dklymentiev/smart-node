@@ -738,6 +738,21 @@ class StudioModeTest(unittest.TestCase):
             self.assertTrue(any(e == "/api/hitl/wake" for _, e, _ in calls))
             self.assertTrue((root / "markers" / ("c" * 36 + ".json")).exists())
 
+    def test_a_question_on_a_closed_task_is_withdrawn_and_wakes_nobody(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            task = {"id": 7, "assignee": "admin", "status": "closed", "state": "closed"}
+            calls = self._pass(root, self._ITEM, task, {"status": "pending"})
+            reports = [b for m, e, b in calls if e == "/api/hitl/approval"]
+            self.assertEqual(len(reports), 1)
+            self.assertTrue(reports[0]["withdrawn"])
+            self.assertEqual(reports[0]["result"], {"status": "expired"})
+            self.assertFalse(any(e == "/api/hitl/wake" or e.endswith("/handoff") for _, e, _ in calls))
+            self.assertTrue((root / "markers" / ("c" * 36 + ".json")).exists())
+            # and the next pass leaves it alone
+            calls = self._pass(root, self._ITEM, task, {"status": "pending"})
+            self.assertFalse(any(e == "/api/hitl/approval" for _, e, _ in calls))
+
     def test_the_delivery_port_admits_the_outcome_read_and_nothing_wider(self):
         with self.assertRaises(ValueError):
             delivery.api("GET", "/api/approvals")

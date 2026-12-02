@@ -100,6 +100,7 @@
   function hitlState(a) {
     if (isLive(a)) return { text: by(a.expires_at), done: false };
     if (a.status === 'answered') { const c = choiceLabel(a); return { text: c ? 'Answered: ' + c : 'Answered', done: true }; }
+    if (a.confirmed_by === 'task-closed') return { text: 'Withdrawn: task closed', done: true };
     return { text: 'Expired', done: true };
   }
   const TASK_STATES = { in_progress: 'Approved', queued: 'Approved', done: 'Done', closed: 'Closed',
@@ -138,15 +139,28 @@
     const live = S.hitl.filter(isLive);
     const done = S.hitl.filter((a) => !isLive(a));
     const tasks = S.tasks.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    const waitingTasks = tasks.filter((t) => stageOf(t) === 'awaiting_approval');
+    const decidedTasks = tasks.filter((t) => stageOf(t) !== 'awaiting_approval');
+    // Two tabs: what waits for the person, and what is decided. In one list the
+    // decided cards stood among the waiting ones and it was not clear which needed
+    // an answer (owner, 2026-11-30). The count on Waiting is the menu's count.
+    const nWait = live.length + waitingTasks.length, nDone = done.length + decidedTasks.length;
+    const tab = S.tab === 'decided' ? 'decided' : 'waiting';
     const group = (title, rows) => rows.length
       ? `<section class="apv-group"><h2 class="apv-group__h">${esc(title)}</h2><div class="apv-grid">${rows.join('')}</div></section>` : '';
-    host.innerHTML = '<div class="apv-col">'
-      + ((live.length || tasks.length || done.length)
-        ? group('Waiting for you', live.map(hitlRow))
-          + group('Tasks to approve', tasks.map(taskRow))
-          + group('Decided today', done.map(hitlRow))
+    const seg = `<div class="sn-seg apv-tabs" role="tablist">`
+      + `<button type="button" role="tab" data-tab="waiting" aria-selected="${tab === 'waiting'}" class="${tab === 'waiting' ? 'is-on' : ''}">Waiting${nWait ? ` <b class="apv-tabs__n">${nWait}</b>` : ''}</button>`
+      + `<button type="button" role="tab" data-tab="decided" aria-selected="${tab === 'decided'}" class="${tab === 'decided' ? 'is-on' : ''}">Decided${nDone ? ` <b class="apv-tabs__n">${nDone}</b>` : ''}</button></div>`;
+    const body = tab === 'waiting'
+      ? (nWait ? group('Questions from agents', live.map(hitlRow)) + group('Tasks to approve', waitingTasks.map(taskRow))
         : '<p class="apv-quiet">Nothing waits for your decision.</p>')
-      + '</div>';
+      : (nDone ? group('Questions', done.map(hitlRow)) + group('Tasks', decidedTasks.map(taskRow))
+        : '<p class="apv-quiet">Nothing decided yet.</p>');
+    host.innerHTML = '<div class="apv-col">' + seg + body + '</div>';
+    host.querySelectorAll('.apv-tabs [data-tab]').forEach((b) => b.addEventListener('click', () => {
+      S.tab = b.dataset.tab;
+      renderList();
+    }));
   }
 
   // ---- one decision ----
