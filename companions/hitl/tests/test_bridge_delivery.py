@@ -666,6 +666,84 @@ class StudioModeTest(unittest.TestCase):
                 self.assertIn(why, out["reason"])
             self.assertFalse((root / "requests").exists() and any((root / "requests").iterdir()))
 
+    _PIC = "6f1c2d3e-0a1b-4c2d-8e3f-123456789abc"
+
+    def test_pictures_to_pick_from_are_kept_in_the_form(self):
+        # "make variants, I pick one": the pictures are files on the task, named by ref;
+        # a list option and an image block name them
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pics = [{"ref": f"v{i}", "id": self._PIC[:-1] + str(i), "type": "image/webp", "name": f"v{i}.webp"}
+                    for i in range(3)]
+            pick = {"name": "style", "label": "Style", "type": "select", "display": "list", "required": True,
+                    "options": [{"value": f"v{i}", "label": f"Style {i}", "image": f"v{i}"} for i in range(3)]}
+            out = self._ask(root, {"attachments": pics, "fields": [pick],
+                                   "blocks": [{"type": "image", "ref": "v0"}],
+                                   "choices": [{"value": "use", "label": "Use this"},
+                                               {"value": "cancel", "label": "Not now"}]})
+            self.assertEqual(out["status"], "created", out)
+            m = json.loads((root / "requests" / f"{out['request_id']}.json").read_text())["manifest"]
+            self.assertEqual(m["attachments"], pics)
+            self.assertEqual(m["answers"]["fields"], [pick])
+
+    def test_pictures_that_do_not_fit_are_refused_with_why(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pic = {"ref": "a", "id": self._PIC, "type": "image/png"}
+            lst = lambda img: [{"name": "s", "label": "S", "type": "select", "display": "list",
+                                "options": [{"value": "a", "label": "A", "image": img}]}]
+            for n, (payload, why) in enumerate((
+                    ({"attachments": [{**pic, "type": "application/pdf"}]}, "picture type"),
+                    ({"attachments": [{**pic, "id": "../etc/passwd"}]}, "attachment id"),
+                    ({"attachments": [pic, pic]}, "used twice"),
+                    ({"attachments": [pic] * 25}, "at most 24"),
+                    ({"attachments": [pic], "fields": lst("b")}, "not attached"),
+                    ({"attachments": [pic], "blocks": [{"type": "video", "ref": "a"}]}, "image block"),
+                    ({"blocks": [{"type": "image", "ref": "a"}]}, "missing attachment"))):
+                out = self._ask(root, {"reference": f"task:{200 + n}", **payload})
+                self.assertEqual(out["status"], "error", payload)
+                self.assertIn(why, out["reason"])
+
+    def test_pictures_are_refused_where_the_signing_page_asks(self):
+        with patch.object(bridge, "MODE", "device"):
+            got = bridge._manifest("alice", "Pick", "", [{"value": "a", "label": "A"}, {"value": "cancel", "label": "No"}],
+                                   None, None, [{"ref": "a", "id": self._PIC, "type": "image/png"}])
+        self.assertIn("Studio only", got)
+
+    def test_a_question_from_a_chat_is_queued_with_its_chat(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            desk = "desk:0b1c2d3e-0a1b-4c2d-8e3f-123456789abc"
+            out = self._ask(root, {"reference": desk})
+            self.assertEqual(out["status"], "created", out)
+            item = json.loads((root / "requests" / f"{out['request_id']}.json").read_text())
+            self.assertEqual(item["reference"], desk)
+        with patch.object(bridge, "MODE", "device"):
+            got = bridge._ask("alice", {"recipient": "owner", "title": "Q", "text": "", "reference": desk})
+        self.assertIn("Studio only", got["reason"])
+
+    def test_a_chat_question_is_reported_and_done_when_answered_without_any_task(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            item = {**self._ITEM, "reference": "desk:0b1c2d3e-0a1b-4c2d-8e3f-123456789abc"}
+            calls = []
+
+            def fake_api(method, endpoint, body=None):
+                calls.append((method, endpoint, body))
+                if endpoint.startswith("/api/hitl/approval/"):
+                    return {"status": state}
+                return {}
+            path = root / "request.json"
+            path.write_text(json.dumps(item))
+            with patch.object(delivery, "MARKERS", root / "markers"), patch.object(delivery, "api", fake_api):
+                state = "pending"
+                delivery.process(path)
+                self.assertFalse((root / "markers").exists())
+                state = "answered"
+                delivery.process(path)
+            self.assertTrue((root / "markers" / ("c" * 36 + ".json")).exists())
+            self.assertFalse(any("/planner/" in e or e == "/api/hitl/wake" for _, e, _ in calls))
+
     def test_the_watcher_leaves_a_studio_request_alone(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

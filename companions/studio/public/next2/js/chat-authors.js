@@ -556,7 +556,8 @@
     const live = el.dataset.pending || el.querySelector('.sn-think, .sn-thinking, .turn-stop');
     let body = el.querySelector(':scope > .sn-body');
     let btn = el.querySelector(':scope > .sn-more');
-    if (live || el.hidden) {
+    // a question to answer in its card is never folded: its buttons would sit under the fold
+    if (live || el.hidden || el.querySelector('[data-inline]')) {
       if (el.classList.contains('sn-long')) el.classList.remove('sn-long', 'sn-clip');
       if (btn) btn.remove();
       return;

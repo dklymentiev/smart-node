@@ -42,4 +42,6 @@ ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS manifest jsonb;
 -- rows already there when the column comes count as announced (their agents
 -- told the person themselves); a new row starts NULL.
 ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS announced_at timestamptz DEFAULT now();
+-- the chat a question was asked from (an agent's question without a task)
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS desk_id text;
 ALTER TABLE sn_core.approvals ALTER COLUMN announced_at DROP DEFAULT;

@@ -20,6 +20,11 @@ from fastapi import HTTPException
 from disposable_pg import disposable_database, principals
 
 
+def messages_cursor():
+    from db import cursor
+    return cursor()
+
+
 @pytest.fixture(scope="module")
 def node():
     with disposable_database() as sql:
@@ -294,6 +299,105 @@ def test_a_question_whose_task_closed_is_withdrawn_also_from_the_studio(node):
                                result={"status": "answered", "request_id": other, "answer": {"choice": "skip"}})
     with patch.object(hitl, "_delivery_peer"):
         assert hitl.approval(body, SimpleNamespace())["changed"] is False
+
+
+def test_a_question_from_a_chat_is_answered_back_into_that_chat(node):
+    sql, people = node
+    from routes import hitl
+    rid = str(uuid.uuid4())
+    desk = sql(f"INSERT INTO sn_core.desks (title, owner_user_id, tenant_id, metadata) VALUES ('t', {people['owner'].user_id}, "
+               f"{people['owner'].tenant_id}, '{{\"agent\": \"quill\"}}') RETURNING id").strip().splitlines()[0]
+    pick = {"name": "style", "label": "Style", "type": "select", "display": "list", "required": True,
+            "options": [{"value": "v0", "label": "Warm"}, {"value": "v1", "label": "Silver"}]}
+    manifest = {"title": "Which style?", "asked_by": "quill", "blocks": [],
+                "answers": {"choices": [{"value": "use", "label": "Use this"}, {"value": "cancel", "label": "Not now"}],
+                            "fields": [pick], "comment": {"max_length": 500}}}
+    body = hitl.ApprovalReport(request_id=rid, reference=f"desk:{desk}", agent="quill", recipient="owner",
+                               recipient_actor_id="admin", title="Which style?", text="", mode="studio",
+                               manifest=manifest, choices=manifest["answers"]["choices"])
+    with patch.object(hitl, "_delivery_peer"):
+        hitl.approval(body, SimpleNamespace())
+    assert sql(f"SELECT desk_id || '|' || coalesce(task_id::text, '-') FROM sn_core.approvals WHERE request_id = '{rid}'").strip() == f"{desk}|-"
+    # answered through core-api itself, no Studio in between: the asking agent gets it,
+    # tied to the chat, and its reply goes back into that chat
+    _answer(rid, "use", _signed_in(people), _req(Remote_Auth_Method="passkey"), fields={"style": "v1"})
+    got = sql("SELECT recipient || '|' || (metadata->>'desk_id') || '|' || content FROM sn_core.messages "
+              f"WHERE metadata->>'source' = 'approval' AND metadata->>'approval_id' = '{rid}'")
+    assert got.startswith(f"quill|{desk}|")
+    assert 'Answer to "Which style?": Use this' in got and "Style: Silver (v1)" in got
+    from routes import messages
+    meta = json.loads(sql(f"SELECT metadata FROM sn_core.messages WHERE metadata->>'source' = 'approval' "
+                          f"AND metadata->>'approval_id' = '{rid}'"))
+    with messages_cursor() as cur:
+        assert messages._relay_desk_for(cur, meta["origin"], "system", meta, answering="quill") == f"desk:{desk}"
+
+
+def test_only_that_chat_agent_or_a_colleague_called_in_asks_from_a_chat(node):
+    sql, people = node
+    from routes import hitl
+    desk = sql(f"INSERT INTO sn_core.desks (title, owner_user_id, tenant_id, metadata) VALUES ('t', {people['owner'].user_id}, "
+               f"{people['owner'].tenant_id}, '{{\"agent\": \"quill\"}}') RETURNING id").strip().splitlines()[0]
+
+    def ask(agent):
+        body = hitl.ApprovalReport(request_id=str(uuid.uuid4()), reference=f"desk:{desk}", agent=agent,
+                                   recipient="owner", recipient_actor_id="admin", title="Pick", text="", mode="studio")
+        with patch.object(hitl, "_delivery_peer"):
+            return hitl.approval(body, SimpleNamespace())
+    assert ask("quill")["changed"] is True
+    with pytest.raises(HTTPException) as e:
+        ask("john")
+    assert e.value.status_code == 403
+    def call(ext, when):
+        meta = ('{"kind": "chat", "reason": "mentioned", "desk_id": "%s", '
+                '"origin": {"channel": "web-chat", "conversation": "desk:%s"}}' % (desk, desk))
+        sql("INSERT INTO sn_core.messages (channel_type, channel_id, external_id, thread_id, direction, sender, "
+            f"recipient, content, metadata, tenant_id, received_at) VALUES ('internal', 'chat', '{ext}', '{ext}', "
+            f"'inbound', 'owner', 'john', '@john look', '{meta}', {people['owner'].tenant_id}, now() - interval '{when}')")
+    # a call into the chat two days ago no longer lets him ask there
+    call(f"old-{desk}", "2 days")
+    with pytest.raises(HTTPException) as e:
+        ask("john")
+    assert e.value.status_code == 403
+    # called in now: he asks there
+    call(f"new-{desk}", "1 minute")
+    assert ask("john")["changed"] is True
+
+
+def test_the_question_card_in_a_chat_says_which_approval_it_is(node):
+    sql, people = node
+    from routes import hitl
+    desk = sql(f"INSERT INTO sn_core.desks (title, owner_user_id, tenant_id, metadata) VALUES ('t', {people['owner'].user_id}, "
+               f"{people['owner'].tenant_id}, '{{\"agent\": \"quill\"}}') RETURNING id").strip().splitlines()[0]
+    rid = str(uuid.uuid4())
+    body = hitl.ApprovalReport(request_id=rid, reference=f"desk:{desk}", agent="quill", recipient="owner",
+                               recipient_actor_id="admin", title="Pick", text="", mode="studio")
+    with patch.object(hitl, "_delivery_peer"):
+        hitl.approval(body, SimpleNamespace())
+    assert sql(f"SELECT recipient FROM sn_core.messages WHERE metadata->>'approval_id' = '{rid}'").strip() == f"desk:{desk}"
+
+
+def test_a_chat_picture_is_stored_only_by_that_chat_agent(node):
+    import asyncio
+    sql, people = node
+    from routes import hitl
+    from auth import Principal
+    tenant = people["owner"].tenant_id
+    desk = sql(f"INSERT INTO sn_core.desks (title, owner_user_id, tenant_id, metadata) VALUES ('t', {people['owner'].user_id}, {tenant}, "
+               "'{\"agent\": \"quill\"}') RETURNING id").strip().splitlines()[0]
+    png = bytes.fromhex("89504e470d0a1a0a") + b"\x00" * 64
+    req = SimpleNamespace(headers={"x-filename": "v0.png"}, body=lambda: asyncio.sleep(0, png))
+    agent = lambda slug: Principal(username=slug, user_id=0, tenant_id=tenant, role="agent", actor_id=f"agent:{slug}",
+                                   actor_kind="agent", strength="proved")
+    with patch("routes.desks._ATTACHMENT_DIR", "/tmp/sn-test-attachments"):
+        row = asyncio.run(hitl.chat_picture(desk, req, agent("quill")))
+        assert row["content_type"] == "image/png"
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(hitl.chat_picture(desk, req, agent("john")))
+        assert e.value.status_code == 404
+        not_a_picture = SimpleNamespace(headers={}, body=lambda: asyncio.sleep(0, b"%PDF-1.7 hello"))
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(hitl.chat_picture(desk, not_a_picture, agent("quill")))
+        assert e.value.status_code == 415
 
 
 def test_the_asking_agent_reads_how_its_answer_was_confirmed_and_nobody_else(node):

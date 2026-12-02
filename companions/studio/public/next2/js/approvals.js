@@ -49,7 +49,7 @@
   async function load() {
     const [h, t] = await Promise.allSettled([getJson('/api/approvals'), getJson('/api/approvals/tasks')]);
     if (h.status === 'fulfilled') S.hitl = h.value.approvals || [];
-    if (t.status === 'fulfilled') S.tasks = (Array.isArray(t.value) ? t.value : []).filter((x) => stageOf(x) === 'awaiting_approval');
+    if (t.status === 'fulfilled') S.tasks = Array.isArray(t.value) ? t.value : [];
     S.loaded = true;
     paintBadge();
     if (S.view === 'list') renderList();
@@ -107,6 +107,7 @@
                         rejected: 'Rejected', cancelled: 'Cancelled', pending_review: 'In review' };
   function taskState(t) {
     const st = stageOf(t);
+    if (t.waits) return { text: when(t.updated_at || t.created_at), done: false };
     if (st === 'awaiting_approval') return { text: when(t.created_at), done: false };
     const word = TASK_STATES[st] || (st ? st.charAt(0).toUpperCase() + st.slice(1).replace(/_/g, ' ') : 'Decided');
     return { text: word + (word === 'Approved' && t.approved_at ? ' ' + when(t.approved_at) : ''), done: true };
@@ -117,19 +118,26 @@
       + `<span class="apv-card__side${state.done ? ' is-done' : ''}">${state.done ? CHECK : ''}${esc(state.text || '')}</span></span>`;
   }
   // A card (owner: cards, not a feed). A tone of the page, no frame, no shadow.
-  function row({ href, slug, title, sub, state, live }) {
+  function row({ href, slug, title, sub, state, live, pics }) {
     return `<a class="apv-card${live ? ' is-live' : ''}" href="${esc(href)}" data-apv="${esc(href.split('/').pop())}">`
       + top(slug, state)
       + `<span class="apv-card__title">${esc(title)}</span>`
-      + (sub ? `<span class="apv-card__text">${esc(sub)}</span>` : '') + '</a>';
+      + (sub ? `<span class="apv-card__text">${esc(sub)}</span>` : '')
+      // a question with pictures shows them on its card, in the chat and the list:
+      // what it is about is seen before it is opened (owner, 2026-12-01)
+      + (pics && pics.length ? `<span class="apv-card__pics">${pics.slice(0, 8).map((x) => `<img src="/api/attachments/${esc(x.id)}/content" alt="" loading="lazy">`).join('')}</span>` : '')
+      + '</a>';
   }
   function hitlRow(a) {
     return row({ href: '/approvals/' + a.request_id, slug: a.agent, title: a.title || 'A decision',
-                 sub: excerpt(a.text, 220), state: hitlState(a), live: isLive(a) });
+                 sub: excerpt(a.text, 220), state: hitlState(a), live: isLive(a),
+                 pics: ((a.manifest && a.manifest.attachments) || []) });
   }
+  // the face on a task's card: who asked for it, and on a review who did it
   function taskRow(t) {
-    return row({ href: '/approvals/' + t.id, slug: t.requester, title: t.title || 'Task ' + t.id,
-                 sub: excerpt(t.description, 220), state: taskState(t), live: stageOf(t) === 'awaiting_approval' });
+    return row({ href: '/approvals/' + t.id, slug: t.waits === 'review' ? (t.assignee || t.requester) : t.requester,
+                 title: t.title || 'Task ' + t.id, sub: excerpt(t.description, 220), state: taskState(t),
+                 live: !!t.waits || stageOf(t) === 'awaiting_approval' });
   }
   function renderList() {
     bar(false);
@@ -139,12 +147,11 @@
     const live = S.hitl.filter(isLive);
     const done = S.hitl.filter((a) => !isLive(a));
     const tasks = S.tasks.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-    const waitingTasks = tasks.filter((t) => stageOf(t) === 'awaiting_approval');
-    const decidedTasks = tasks.filter((t) => stageOf(t) !== 'awaiting_approval');
+    const of = (w) => tasks.filter((t) => t.waits === w).map(taskRow);
     // Two tabs: what waits for the person, and what is decided. In one list the
     // decided cards stood among the waiting ones and it was not clear which needed
     // an answer (owner, 2026-11-30). The count on Waiting is the menu's count.
-    const nWait = live.length + waitingTasks.length, nDone = done.length + decidedTasks.length;
+    const nWait = live.length + tasks.length, nDone = done.length;
     const tab = S.tab === 'decided' ? 'decided' : 'waiting';
     const group = (title, rows) => rows.length
       ? `<section class="apv-group"><h2 class="apv-group__h">${esc(title)}</h2><div class="apv-grid">${rows.join('')}</div></section>` : '';
@@ -152,10 +159,10 @@
       + `<button type="button" role="tab" data-tab="waiting" aria-selected="${tab === 'waiting'}" class="${tab === 'waiting' ? 'is-on' : ''}">Waiting${nWait ? ` <b class="apv-tabs__n">${nWait}</b>` : ''}</button>`
       + `<button type="button" role="tab" data-tab="decided" aria-selected="${tab === 'decided'}" class="${tab === 'decided' ? 'is-on' : ''}">Decided${nDone ? ` <b class="apv-tabs__n">${nDone}</b>` : ''}</button></div>`;
     const body = tab === 'waiting'
-      ? (nWait ? group('Questions from agents', live.map(hitlRow)) + group('Tasks to approve', waitingTasks.map(taskRow))
+      ? (nWait ? group('Questions from agents', live.map(hitlRow)) + group('Tasks to approve', of('approve'))
+          + group('Tasks to review', of('review')) + group('Handed to you', of('handed'))
         : '<p class="apv-quiet">Nothing waits for your decision.</p>')
-      : (nDone ? group('Questions', done.map(hitlRow)) + group('Tasks', decidedTasks.map(taskRow))
-        : '<p class="apv-quiet">Nothing decided yet.</p>');
+      : (nDone ? group('Questions', done.map(hitlRow)) : '<p class="apv-quiet">Nothing decided yet.</p>');
     host.innerHTML = '<div class="apv-col">' + seg + body + '</div>';
     host.querySelectorAll('.apv-tabs [data-tab]').forEach((b) => b.addEventListener('click', () => {
       S.tab = b.dataset.tab;
@@ -203,16 +210,19 @@
       + `<div class="apv-actions">${act || '<button type="button" class="sn-btn sn-btn--ghost apv-btn apv-btn--wide" data-back>Back</button>'}</div>`
       + '</article>';
   }
+  function answerButtons(a) {
+    const opts = answersOf(a).choices || [];
+    return '<div class="apv-pair">' + opts.map((c, i) =>
+      `<button type="button" class="sn-btn ${i === 0 ? 'sn-btn--primary' : 'sn-btn--ghost'} apv-btn" data-answer="${esc(c.value)}">${esc(c.label)}</button>`).join('') + '</div>'
+      + '<div class="apv-reason" data-pw hidden><input type="password" autocomplete="current-password" placeholder="Your password">'
+      + '<div class="apv-pair"><button type="button" class="sn-btn sn-btn--ghost apv-btn" data-pw-cancel>Cancel</button>'
+      + '<button type="button" class="sn-btn sn-btn--primary apv-btn" data-pw-send>Confirm</button></div></div>';
+  }
   function hitlDetail(a) {
     const live = isLive(a);
     let act = '';
     if (live && a.mode === 'studio') {
-      const opts = answersOf(a).choices || [];
-      act = '<div class="apv-pair">' + opts.map((c, i) =>
-        `<button type="button" class="sn-btn ${i === 0 ? 'sn-btn--primary' : 'sn-btn--ghost'} apv-btn" data-answer="${esc(c.value)}">${esc(c.label)}</button>`).join('') + '</div>'
-        + '<div class="apv-reason" data-pw hidden><input type="password" autocomplete="current-password" placeholder="Your password">'
-        + '<div class="apv-pair"><button type="button" class="sn-btn sn-btn--ghost apv-btn" data-pw-cancel>Cancel</button>'
-        + '<button type="button" class="sn-btn sn-btn--primary apv-btn" data-pw-send>Confirm</button></div></div>';
+      act = answerButtons(a);
     } else if (live && a.decide_link) {
       act = `<a class="sn-btn sn-btn--primary apv-btn apv-btn--wide" href="${esc(a.decide_link)}" target="_blank" rel="noopener">Answer</a>`;
     }
@@ -227,25 +237,72 @@
   // Drawn by the HITL engine's own renderer (hitl-form.js, the file its signing
   // page uses), so a block or a field looks and reads the same in both places;
   // only the dress is the Studio's: fields in the kit's frame, colours from its
-  // tokens (app.css). A request here carries no attachments, so the renderer
-  // gets no loader.
+  // tokens (app.css). A request's pictures (its attachments: files on its task)
+  // are drawn here from the node, by their file id; the renderer gets no loader.
   function mountForm(box, a) {
     const H = window.HitlForm;
     if (!H) { box.textContent = a.text || ''; return null; }
+    const pic = (ref) => {
+      const at = (a.manifest.attachments || []).find((x) => x.ref === ref);
+      if (!at) return null;
+      const img = document.createElement('img');
+      img.src = '/api/attachments/' + encodeURIComponent(at.id) + '/content';
+      img.alt = at.name || ref;
+      img.loading = 'lazy';
+      return img;
+    };
+    const atts = a.manifest.attachments || [];
+    const refs = new Set(atts.map((x) => x.ref));
+    const optPic = (o) => o.image || (refs.has(o.value) ? o.value : null);
+    const named = new Set([...(a.manifest.blocks || []).filter((b) => b.ref).map((b) => b.ref),
+      ...((a.manifest.answers || {}).fields || []).flatMap((f) => (f.options || []).map(optPic).filter(Boolean))]);
     for (const b of a.manifest.blocks || []) {
+      if (b.type === 'image' && b.ref) {
+        const img = pic(b.ref);
+        if (img) { img.className = 'apv-form__img'; box.append(img); }
+        continue;
+      }
       const node = H.renderBlock(b, {});
       // an HTML block takes the page's colours, as an HTML preview in a chat does
       if (node.tagName === 'IFRAME') node.addEventListener('load', () => F.themeFrame(node));
       box.append(node);
     }
+    const loose = atts.filter((x) => !named.has(x.ref));
+    if (loose.length) {
+      const strip = document.createElement('div');
+      strip.className = 'apv-form__pics';
+      loose.forEach((x) => { const img = pic(x.ref); if (img) strip.append(img); });
+      box.append(strip);
+    }
     const answers = answersOf(a);
     if (!isLive(a)) {
       box.append(...givenLines(answers, a.answer).map((t) => H.el('p', { class: 'apv-form__given' }, t)));
+      // a decided question shows the picture that was chosen
+      const given = (a.answer && a.answer.fields) || {};
+      for (const f of answers.fields || []) {
+        const o = (f.options || []).find((x) => x.value === given[f.name]);
+        const img = o && optPic(o) ? pic(optPic(o)) : null;
+        if (img) { img.className = 'apv-form__chosen'; box.append(img); }
+      }
       return null;
     }
     if (!(answers.fields || []).length) return null;
     const form = H.renderForm(answers, 'apv-f-');
     for (const n of form.nodes) box.append(dress(n));
+    // a list whose options name pictures: the pictures to tap, in a grid
+    // (owner, 2026-12-01: "make 15 variants, I pick one")
+    for (const f of answers.fields || []) {
+      if (f.type !== 'select' || f.display !== 'list' || !(f.options || []).some(optPic)) continue;
+      box.querySelectorAll(`input[type="radio"][name="apv-f-${f.name}"]`).forEach((input) => {
+        const o = f.options.find((x) => x.value === input.value);
+        const img = o && optPic(o) ? pic(optPic(o)) : null;
+        if (!img) return;
+        const label = input.closest('label');
+        label.classList.add('pick--pic');
+        label.prepend(img);
+        label.closest('.list').classList.add('list--pics');
+      });
+    }
     // a problem said about the form goes once the person changes it
     box.addEventListener('change', () => { const m = document.querySelector('#apvBody .apv-msg'); if (m) m.textContent = ''; });
     return { answers, read: form.read };
@@ -281,6 +338,8 @@
     // it (app.js pickAgent), and app.js decisionBody sends #tdDoer with the
     // decision, as on the task page
     const doer = t.assignee || t.proposed_assignee || '';
+    // waiting for this person: said as waiting since, as on its card in the list
+    const w = S.tasks.find((x) => String(x.id) === String(t.id));
     const act = stageOf(t) === 'awaiting_approval'
       ? `<div class="apv-pair"><input type="hidden" id="tdDoer" value="${esc(doer)}">`
         + `<button type="button" class="sn-btn sn-btn--ghost apv-btn apv-doer" data-doer title="Who does it">${doerFace(doer)}</button>`
@@ -288,8 +347,22 @@
         + '<button type="button" class="sn-btn sn-btn--primary apv-btn" data-decide="approve">Approve</button></div>'
         + '<div class="apv-reason" hidden><textarea rows="3" placeholder="Why it is rejected"></textarea>'
         + '<button type="button" class="sn-btn sn-btn--danger apv-btn apv-btn--wide" data-decide="reject-send">Reject with this reason</button></div>'
-      : '';
-    return opened({ slug: t.requester, state: taskState(t), title: t.title || 'Task ' + t.id, text: t.description,
+      // in review, and this person is the reviewer: confirm it done, or send it
+      // back; either with a note (the planner wants the report, the doer the why)
+      : stageOf(t) === 'pending_review' && typeof tdViewerMatches === 'function' && tdViewerMatches(meIdentity.user, t.reviewer)
+        ? '<div class="apv-pair"><button type="button" class="sn-btn sn-btn--ghost apv-btn" data-review="send_back">Send back</button>'
+          + '<button type="button" class="sn-btn sn-btn--primary apv-btn" data-review="close">Confirm</button></div>'
+          + '<div class="apv-reason" hidden><textarea rows="3"></textarea>'
+          + '<button type="button" class="sn-btn sn-btn--primary apv-btn apv-btn--wide" data-review-send>Send</button></div>'
+        // handed to this person and not started: it is theirs to finish or drop here;
+        // a card with only Back gave them nothing to do with it (owner, 2026-12-01)
+        : w && w.waits === 'handed'
+          ? '<div class="apv-pair"><button type="button" class="sn-btn sn-btn--ghost apv-btn" data-review="drop">Not needed</button>'
+            + '<button type="button" class="sn-btn sn-btn--primary apv-btn" data-review="done">Done</button></div>'
+            + '<div class="apv-reason" hidden><textarea rows="3"></textarea>'
+            + '<button type="button" class="sn-btn sn-btn--primary apv-btn apv-btn--wide" data-review-send>Send</button></div>'
+          : '';
+    return opened({ slug: t.requester, state: taskState(w ? { ...t, waits: w.waits } : t), title: t.title || 'Task ' + t.id, text: t.description,
                     taskId: t.id, act });
   }
 
@@ -302,6 +375,18 @@
       renderDetail(id, true);
     } catch (e) {
       if (msg) msg.textContent = 'Could not record your decision: ' + e.message;
+      btns.forEach((b) => { b.disabled = false; });
+    }
+  }
+  async function review(id, decision, note, btns) {
+    btns.forEach((b) => { b.disabled = true; });
+    const msg = document.querySelector('#apvBody .apv-msg');
+    try {
+      await postReviewDecision(id, decision, note);
+      await load();
+      renderDetail(id, true);
+    } catch (e) {
+      if (msg) msg.textContent = 'Could not record your review: ' + e.message;
       btns.forEach((b) => { b.disabled = false; });
     }
   }
@@ -331,6 +416,22 @@
     }, true));
     host.querySelectorAll('[data-answer]').forEach((b) => b.addEventListener('click', () =>
       answerHere(id, b.dataset.answer, [...host.querySelectorAll('[data-answer]')])));
+    const rbtns = [...host.querySelectorAll('[data-review], [data-review-send]')];
+    let rdec = null;
+    host.querySelectorAll('[data-review]').forEach((b) => b.addEventListener('click', () => {
+      rdec = b.dataset.review;
+      const r = host.querySelector('.apv-reason'), ta = r.querySelector('textarea');
+      ta.placeholder = { close: 'What was checked', send_back: 'Why it goes back and what to fix',
+                         done: 'What was done', drop: 'Why it is not needed' }[rdec];
+      r.hidden = false; ta.focus();
+    }));
+    const rsend = host.querySelector('[data-review-send]');
+    if (rsend) rsend.addEventListener('click', () => {
+      const note = host.querySelector('.apv-reason textarea').value.trim();
+      if (!note) { host.querySelector('.apv-msg').textContent = { close: 'Say what was checked.', send_back: 'Say what to fix.',
+                                                                  done: 'Say what was done.', drop: 'Say why it is not needed.' }[rdec]; return; }
+      review(id, rdec, note, rbtns);
+    });
     const btns = [...host.querySelectorAll('[data-decide]')];
     btns.forEach((b) => b.addEventListener('click', () => {
       const d = b.dataset.decide;
@@ -398,14 +499,12 @@
     if (!ch.password) throw new Error('this account has no passkey on this device and signs in without a password');
     await authum('reconfirm', { bind, password: await askPassword(host) });
   }
-  async function answerHere(id, choice, btns) {
-    const host = document.getElementById('apvBody');
+  async function answerHere(id, choice, btns, host = document.getElementById('apvBody'), form = S.form, done = null) {
     const msg = host.querySelector('.apv-msg');
     msg.textContent = '';
     // the form's fields, checked by the engine's rules before anything is sent
     // (Skip is cancel and needs none); the node checks them again
     let fields = null;
-    const form = S.form;
     if (form && choice !== 'cancel') {
       try {
         fields = form.read();
@@ -431,7 +530,7 @@
         throw new Error(detail);
       }
       await load();
-      renderDetail(id, true);
+      if (done) done(); else renderDetail(id, true);
     } catch (e) {
       msg.textContent = 'Your answer was not recorded: ' + e.message;
       btns.forEach((b) => { b.disabled = false; });
@@ -444,10 +543,17 @@
     try {
       if (kind === 'approval') {
         const a = await getJson('/api/approvals/' + encodeURIComponent(id));
+        if (isLive(a) && a.mode === 'studio' && a.manifest) {
+          return { a, html: `<div class="apv-card apv-card--inline" data-inline="${esc(a.request_id)}">${top(a.agent, hitlState(a))}`
+            + `<a class="apv-card__title" href="/approvals/${esc(a.request_id)}">${esc(a.title || 'A decision')}</a>`
+            + '<div class="apv-form" data-form></div>'
+            + `<div class="apv-actions">${answerButtons(a)}</div><p class="apv-msg" role="status"></p></div>` };
+        }
         return hitlRow(a);
       }
       const t = await getJson('/api/tasks/' + encodeURIComponent(id));
-      if (stageOf(t) === 'awaiting_approval') return taskRow(t);
+      const w = S.tasks.find((x) => String(x.id) === String(t.id));
+      if (w || stageOf(t) === 'awaiting_approval') return taskRow(w ? { ...t, waits: w.waits } : t);
       return row({ href: '/tasks/' + t.id, slug: t.assignee || t.requester, title: t.title || 'Task ' + t.id,
                    sub: excerpt(t.description, 160), state: taskState(t) });
     } catch (e) {
@@ -461,7 +567,17 @@
     const key = el.dataset.ref + ':' + el.dataset.id;
     el.dataset.done = '1';
     if (fresh || !_ref.has(key)) _ref.set(key, refCard(el.dataset.ref, el.dataset.id));
-    el.innerHTML = await _ref.get(key);
+    const got = await _ref.get(key);
+    if (typeof got === 'string') { el.innerHTML = got; return; }
+    // a question answered in place: its form, live, in the card
+    el.innerHTML = got.html;
+    const card = el.querySelector('[data-inline]');
+    const form = mountForm(card.querySelector('[data-form]'), got.a);
+    const btns = [...card.querySelectorAll('[data-answer]')];
+    btns.forEach((b) => b.addEventListener('click', (e) => {
+      e.preventDefault();
+      answerHere(got.a.request_id, b.dataset.answer, btns, card, form, () => hydrate(el, true));
+    }));
   }
   function hydrateAll(fresh) {
     document.querySelectorAll('.snobj--ref').forEach((el) => {

@@ -1393,6 +1393,8 @@ a.ccard__btn { text-decoration: none; }
 .dec, .fd__i, .up__i, .ms__i { padding: var(--sn-sp-3) 0; border-top: 1px solid var(--sn-rule-2); }
 .dec:first-of-type, .fd__i.first, .up__i.first, .ms__i.first { border-top: 0; }
 .dec { display: grid; grid-template-columns: 42px 1fr auto; gap: var(--sn-sp-3); align-items: center; }
+/* the way from the Dashboard card to the rest of the list, in Approvals */
+.dec__more { border: 0; background: none; padding: var(--sn-sp-3) 0 0; color: var(--sn-ink-mute); font: inherit; font-size: 13px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 .fd__i { display: grid; grid-template-columns: 28px 1fr auto; gap: var(--sn-sp-3); align-items: start; }
 /* One avatar: rounded-square (kit .sn-av shape), one size. */
 .dec .sn-av, .fd__i .sn-av { width: 42px; height: 42px; font-size: 16px; border-radius: var(--sn-r-sm); }
@@ -1987,8 +1989,49 @@ a.ccard__btn { text-decoration: none; }
 #thread > .sn-msg--agent .sn-live-text + .sn-think { border-top: 0; margin-top: 8px; }
 /* the composer: one quiet pill, no heavy shadow */
 .composer { border-color: var(--sn-rule); box-shadow: var(--sn-shadow-s); border-radius: 24px; }
-/* the agents are the list column; the sidebar keeps the sections only */
-.sb__group:has(#agents) { display: none; }
+/* The agents in the sidebar are the ones at work right now, each opening its chat;
+   the group stays, empty, while nobody works (owner, 2026-12-01: with the agent list gone it
+   was not visible who was working, or how many after one agent called three). */
+#agents .agent:not(.is-busy) { display: none; }
+/* a round face with a thin round ring; the square frame of the avatar box is not drawn here */
+#agents .agent.is-busy .sn-av { border-radius: 50%; border-color: transparent; background: transparent;
+  box-shadow: 0 0 0 2px var(--sn-bg-2), 0 0 0 3.5px var(--sn-ink-mute); animation: sn-pulse var(--sn-t-amb) infinite; }
+@media (prefers-reduced-motion: reduce) { #agents .agent.is-busy .sn-av { animation: none; } }
+.sb__n { font-variant-numeric: tabular-nums; margin-left: 4px; }
+/* a section folds on its name: a chevron at the name's end, down when open, right when
+   folded; a folded section keeps only its name (on the rail, its line) */
+.sb__top > .sb__group > .sb__lbl { position: relative; cursor: pointer; user-select: none; }
+.sb__top > .sb__group > .sb__lbl::after { content: ""; position: absolute; right: 8px; top: 3px; width: 5px; height: 5px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: 0;
+  transition: opacity var(--sn-t-fast); }
+.sb__top > .sb__group > .sb__lbl:hover::after, .sb__top > .sb__group.is-folded > .sb__lbl::after { opacity: 1; }
+.sb__top > .sb__group.is-folded > .sb__lbl::after { transform: rotate(-45deg); }
+.sb__top > .sb__group.is-folded > .sb__list { display: none !important; }
+/* the rail (collapsed sidebar): the faces under the section icons, the count above them */
+@media (min-width: 761px) {
+  .app.sb-collapsed .sb__top > .sb__group > .sb__lbl { display: block; font-size: 0; height: 14px; padding: 0; margin: 2px 6px;
+    text-align: center; }
+  .app.sb-collapsed .sb__top > .sb__group > .sb__lbl::before { content: ""; position: absolute; left: 0; right: 0; top: 7px;
+    border-top: 1px solid var(--sn-rule); }
+  .app.sb-collapsed .sb__top > .sb__group > .sb__lbl:hover::before { border-top-color: var(--sn-ink-faint); }
+  .app.sb-collapsed .sb__top > .sb__group > .sb__lbl::after { right: auto; left: calc(50% - 3px); top: 2px; background: var(--sn-bg-2);
+    color: var(--sn-ink-mute); }
+  .app.sb-collapsed .sb__top > .sb__group:first-child > .sb__lbl::before { display: none; }
+  .app.sb-collapsed .sb__top > .sb__group + .sb__group { margin-top: 0 !important; padding-top: 0 !important; border-top: 0 !important; }
+  .app.sb-collapsed .sb__group:has(#agents) .sb__n { position: relative; z-index: 1; font-size: 10px; margin: 0; padding: 0 4px;
+    background: var(--sn-bg-2); line-height: 14px; }
+  .app.sb-collapsed .sb__group:has(#agents):not(.is-folded) > .sb__lbl:not(:hover)::after { opacity: 0; }
+  .app.sb-collapsed #agents { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 0; }
+  .app.sb-collapsed #agents .agent { width: 40px; height: 40px; padding: 0; justify-content: center; }
+  .app.sb-collapsed #agents .agent > div:not(.sn-av) { display: none; }
+  .app.sb-collapsed #agents .agent .sn-av { width: 30px; height: 30px; flex: 0 0 30px; }
+  .app.sb-collapsed #agents .agent .sn-av__st { display: none; }
+}
+/* the phone has no sidebar: how many work, on the Agents tab */
+.sn-tabbar__i .sn-working { position: absolute; top: 2px; left: calc(50% + 6px); min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: var(--sn-r-pill); background: var(--sn-ink); color: var(--sn-bg); font: 600 10px/16px var(--sn-font); text-align: center;
+  animation: sn-pulse var(--sn-t-amb) infinite; }
+@media (prefers-reduced-motion: reduce) { .sn-tabbar__i .sn-working { animation: none; } }
 /* the agent's name over its messages starts where the text does (no avatar now) */
 /* a chat row in the conversations menu: "..." in the time's place on hover */
 .pop__when { position: relative; margin-left: auto; flex: 0 0 auto; display: inline-flex; justify-content: flex-end; min-width: 34px; }
@@ -2281,6 +2324,9 @@ a.ccard__btn { text-decoration: none; }
   .snobj__frame { width: 100%; background: var(--sn-inset); }
   .snobj__frame iframe { width: 100%; height: 100%; border: 0; display: block; }
   .snobj__video, .snobj__img { display: block; width: 100%; max-height: 480px; object-fit: contain; background: var(--sn-inset); }
+  /* a picture in a chat is a picture, not a banner: portrait size (owner, 2026-12-01) */
+  .snobj:has(> .snobj__img), .snobj:has(.snobj__img) { max-width: 300px; }
+  .snobj__img { max-height: 360px; object-fit: cover; }
   .snobj__link { display: block; padding: 10px 12px; color: var(--sn-link); word-break: break-all; }
   .snobj--ref { border: 0; background: none; }
 
@@ -2347,6 +2393,31 @@ a.ccard__btn { text-decoration: none; }
   .apv-form .list .pick:has(input:checked) { border-color: var(--sn-ink); }
   .apv-form .list .pick span { white-space: pre-wrap; }
   .apv-form .list .pick .note { display: block; margin-top: 8px; line-height: 1.5; }
+  /* pictures in a question: one shown whole, or options to tap as a grid of pictures */
+  .apv-form__img { display: block; max-width: 100%; border-radius: var(--sn-r-md); }
+  /* a question answered in its chat card: the pictures in one row, the buttons under them */
+  /* the card keeps to the chat column: nothing in it may push it wider (seen: the right edge out of its frame) */
+  .apv-card--inline { cursor: default; max-width: 100%; min-width: 0; box-sizing: border-box; overflow: hidden; }
+  .apv-card--inline .apv-form, .apv-card--inline .apv-actions, .apv-card--inline .apv-pair { min-width: 0; max-width: 100%; }
+  .apv-card--inline .apv-pair .apv-btn { min-width: 0; }
+  .apv-card--inline .apv-card__title { color: inherit; text-decoration: none; }
+  .apv-card--inline .apv-form { margin-top: 10px; }
+  .apv-card--inline .apv-form .list.list--pics { grid-template-columns: repeat(auto-fit, minmax(58px, 1fr)); gap: 6px; }
+  .apv-card--inline .apv-form .list .pick.pick--pic { padding: 3px; gap: 3px; }
+  .apv-card--inline .apv-form .list .pick.pick--pic span { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .apv-card--inline .apv-form .list .pick.pick--pic .note { display: none; }
+  .apv-card--inline .apv-actions { margin-top: 12px; }
+  .apv-card__pics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
+  .apv-card__pics img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--sn-r-xs); }
+  .apv-form__chosen { display: block; width: 180px; max-width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--sn-r-md); }
+  .apv-form__pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .apv-form__pics img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--sn-r-sm); }
+  .apv-form .list.list--pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .apv-form .list .pick.pick--pic { position: relative; flex-direction: column; align-items: stretch; gap: 8px; padding: 8px; }
+  .apv-form .list .pick.pick--pic img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--sn-r-sm); }
+  .apv-form .list .pick.pick--pic input { position: absolute; opacity: 0; pointer-events: none; }
+  .apv-form .list .pick.pick--pic span { font-size: 13px; text-align: center; }
+  .apv-form .list .pick.pick--pic:has(input:checked) { box-shadow: 0 0 0 1px var(--sn-ink); }
   .apv-form input[type="radio"], .apv-form input[type="checkbox"] { flex: 0 0 auto; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--sn-ink); }
   .apv-form .fragment { display: block; width: 100%; min-height: 60px; border: 1px solid var(--sn-rule); border-radius: var(--sn-r-md); background: var(--sn-bg); }
   .apv-form .image { display: block; max-width: 100%; height: auto; border-radius: var(--sn-r-md); }

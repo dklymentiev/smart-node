@@ -404,6 +404,22 @@ app.get('/api/desks/:id/attachments/:aid/content', async (req, res) => {
     res.status(502).json({ error: 'core-api unreachable', detail: String(e) });
   }
 });
+app.get('/api/attachments/:aid/content', async (req, res) => {
+  const user = remoteUser(req, res);
+  if (!user) return;
+  try {
+    const upstream = await fetch(`${CORE_API_URL}/api/attachments/${encodeURIComponent(req.params.aid)}/content`,
+      { headers: relayHeaders(user) });
+    res.status(upstream.status);
+    for (const h of ['content-type', 'content-disposition', 'x-content-type-options', 'cache-control']) {
+      const v = upstream.headers.get(h);
+      if (v) res.set(h, v);
+    }
+    res.send(Buffer.from(await upstream.arrayBuffer()));
+  } catch (e) {
+    res.status(502).json({ error: 'core-api unreachable', detail: String(e) });
+  }
+});
 app.delete('/api/desks/:id/attachments/:aid', (req, res) =>
   proxyCore(req, res, `/api/desks/${encodeURIComponent(req.params.id)}/attachments/${encodeURIComponent(req.params.aid)}`, { method: 'DELETE' }));
 
@@ -614,30 +630,55 @@ app.post('/api/desks/:id/cancel-queued', async (req, res) => {
   }
 });
 
-// What waits for the person's decision: their HITL requests from
-// core-api, and the planner's tasks waiting for approval, without descriptions
-// (a card shows the title; the approval page reads the one task in full).
+// What waits for the person's decision: their HITL requests from core-api,
+// and the planner's tasks that wait for them, without descriptions (a card
+// shows the title; the approval page reads the one task in full).
+// The tasks are one rule, read by the Approvals page, its count and the
+// Dashboard's "Needs your call" alike; each says why it waits (`waits`):
+//   approve  waiting for approval, the owner's gate before work starts
+//   review   done and in review, and this person is its reviewer
+//   handed   given to this person by somebody else, and not started yet: a task
+//            in progress under their name is being done, not waiting for them
+// The two lists used to differ: neither had the reviews, only the Dashboard
+// had the handed tasks (owner, 2026-12-01).
 // /api/approvals/tasks is declared before /api/approvals/:id, which would take
 // "tasks" for an id.
 app.get('/api/approvals', (req, res) => proxyCore(req, res, '/api/approvals'));
 app.get('/api/approvals/tasks', async (req, res) => {
   const user = remoteUser(req, res);
   if (!user) return;
-  try {
-    const up = await fetch(`${CORE_API_URL}/api/planner/api/v1/tasks?status_filter=awaiting_approval&limit=500`,
-                           { headers: relayHeaders(user) });
-    if (!up.ok) return res.status(up.status).type(up.headers.get('content-type') || 'application/json').send(await up.text());
+  // the planner names a person by slug, the sign-in by address: compared by
+  // the part before @, as the task page does
+  const local = (v) => String(v || '').toLowerCase().trim().split('@')[0];
+  const me = local(user);
+  const isMe = (ref) => !!local(ref) && (local(ref) === me || local(ref) === 'owner');
+  const list = async (qs) => {
+    const up = await fetch(`${CORE_API_URL}/api/planner/api/v1/tasks?${qs}&limit=500`, { headers: relayHeaders(user) });
+    if (!up.ok) throw Object.assign(new Error(await up.text()), { status: up.status });
     const page = await up.json();
-    if (!Array.isArray(page)) return res.status(502).json({ error: 'planner answered a non-list' });
-    res.json(page.map(({ description, external_detail, ...slim }) => slim));
+    if (!Array.isArray(page)) throw Object.assign(new Error('planner answered a non-list'), { status: 502 });
+    return page;
+  };
+  try {
+    const [approve, review, mine] = await Promise.all([
+      list('status_filter=awaiting_approval'), list('status_filter=pending_review'),
+      list('assignee=' + encodeURIComponent(me))]);
+    const stage = (t) => t.stage || t.status;
+    const open = (t) => (t.state || t.status) === 'queued' && !['awaiting_approval', 'pending_review'].includes(stage(t));
+    const out = [
+      ...approve.map((t) => ({ ...t, waits: 'approve' })),
+      ...review.filter((t) => isMe(t.reviewer)).map((t) => ({ ...t, waits: 'review' })),
+      ...mine.filter((t) => open(t) && !isMe(t.requester)).map((t) => ({ ...t, waits: 'handed' })),
+    ];
+    res.json(out.map(({ description, external_detail, ...slim }) => slim));
   } catch (e) {
-    res.status(502).json({ error: 'core-api unreachable', detail: String(e) });
+    res.status(e.status && e.status !== 200 ? e.status : 502).json({ error: 'could not read the tasks', detail: String(e.message || e) });
   }
 });
 app.get('/api/approvals/:id', (req, res) =>
   proxyCore(req, res, `/api/approvals/${encodeURIComponent(req.params.id)}`));
 // The person's answer to an agent's question; core-api decides
-// whether it stands.
+// whether it stands, and takes the answer to the asking agent itself.
 app.post('/api/approvals/:id/answer', (req, res) =>
   proxyCore(req, res, `/api/approvals/${encodeURIComponent(req.params.id)}/answer`,
     { method: 'POST', body: req.body ?? {} }));

@@ -97,6 +97,32 @@ function sbFitScreen() {
 _phone.addEventListener('change', sbFitScreen);
 sbFitScreen();
 
+/* ---- the sidebar's sections (Studio, Planner, Working) fold and unfold ----
+   A press on a section's name folds it; on the rail, where the names are not shown,
+   the line over the section is the name's place. Which ones are folded is kept in this
+   browser (sn-sb-folded), as the rail itself is. */
+(function sbFolds() {
+  const key = (g) => (g.querySelector(':scope > .sb__lbl')?.firstChild?.textContent || '').trim().toLowerCase();
+  let folded = [];
+  try { folded = JSON.parse(localStorage.getItem('sn-sb-folded') || '[]'); } catch (e) {}
+  document.querySelectorAll('.sb__top > .sb__group').forEach((g) => {
+    const lbl = g.querySelector(':scope > .sb__lbl');
+    const k = key(g);
+    if (!lbl || !k) return;
+    lbl.setAttribute('role', 'button');
+    lbl.tabIndex = 0;
+    const paint = () => { const on = folded.includes(k); g.classList.toggle('is-folded', on); lbl.setAttribute('aria-expanded', String(!on)); lbl.title = (on ? 'Show ' : 'Hide ') + k; };
+    const flip = () => {
+      folded = folded.includes(k) ? folded.filter((x) => x !== k) : folded.concat(k);
+      try { localStorage.setItem('sn-sb-folded', JSON.stringify(folded)); } catch (e) {}
+      paint();
+    };
+    lbl.addEventListener('click', flip);
+    lbl.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); } });
+    paint();
+  });
+})();
+
 /* ---- docs view: collapse the tree (left) / recent (right) panels like the sidebar.
    Open/closed state persists in localStorage (sn-docs-lcol / sn-docs-rcol). ---- */
 const _dkv = () => $('#docsView');
@@ -1246,6 +1272,7 @@ let _agentState = {};
 let _agentStateLoaded = false;        // an empty map before the first answer is "not known", not "nobody"
 function paintAgentState() {
   if (typeof paintLastSeen === 'function') paintLastSeen();
+  paintWorking();
   document.querySelectorAll('.agent[data-slug], .acard[data-slug]').forEach((el) => {
     const s = _agentState[el.dataset.slug];
     const st = !s ? 'free' : (s.status === 'busy' ? (s.stale ? 'stale' : 'busy') : (s.status || 'free'));
@@ -1298,6 +1325,20 @@ function paintAgentState() {
     }
     row.hidden = false;
   });
+}
+// How many agents work right now: beside "Working" in the sidebar, and on the phone's
+// Agents tab, where there is no sidebar (the Chats tab carries the unread count;
+// owner, 2026-12-01: the agents' icon is where to look for who works).
+function paintWorking() {
+  const n = Object.values(_agentState).filter((a) => a.status === 'busy' && !a.stale).length;
+  const lbl = document.getElementById('workingN');
+  if (lbl) lbl.textContent = n ? String(n) : '';
+  const tab = document.querySelector('#tabbar [data-for="#navAgents"]');
+  if (!tab) return;
+  let b = tab.querySelector(':scope > .sn-working');
+  if (!n) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement('b'); b.className = 'sn-working'; b.title = 'Agents at work'; tab.appendChild(b); }
+  b.textContent = String(n);
 }
 // The task an agent is on: its in-progress task touched most recently, preferring the
 // one its latest tool call named. Only on the agent page, where its tasks are loaded.
@@ -4385,6 +4426,26 @@ async function loadDetail(id, host, titleEl) {
 // status:'in_progress' and a note explaining what to fix. Both had no button in
 // the Studio panel, so a reviewer had to shell out to close their own task; the
 // task review was blocked on that missing surface.
+// The reviewer's answer on a task in review: close it as done with a report, or
+// send it back to work with what to fix. The task page and the Approvals page
+// both send it from here; the planner refuses anyone but the reviewer.
+async function postReviewDecision(id, decision, note) {
+  // done / drop: the person closes a task handed to them, as done or as not needed
+  const body = decision === 'done' ? { status: 'closed', close_outcome: 'completed' }
+    : decision === 'drop' ? { status: 'closed', close_outcome: 'cancelled' }
+    : { status: decision === 'close' ? 'done' : 'in_progress' };
+  if (note) body.comment = note;
+  const r = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    let detail = 'API ' + r.status;
+    try { const j = await r.json(); if (j && j.detail) detail = j.detail; } catch (_) {}
+    throw new Error(detail);
+  }
+}
 // The body of an approve / modify / reject: the note, and the doer the owner chose on the
 // card when the task had none (the planner refuses to start work on a task with nobody to do it).
 function decisionBody(note, host) {
@@ -4413,19 +4474,7 @@ async function gateDecide(id, decision, btns, statusGate, note, host) {
   (btns || []).forEach((b) => { if (b) b.disabled = true; });
   try {
     if (decision === 'close' || decision === 'send_back') {
-      const nextStatus = decision === 'close' ? 'done' : 'in_progress';
-      const body = { status: nextStatus };
-      if (note) body.comment = note;
-      const r = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!r.ok) {
-        let detail = 'API ' + r.status;
-        try { const j = await r.json(); if (j && j.detail) detail = j.detail; } catch (_) {}
-        throw new Error(detail);
-      }
+      await postReviewDecision(id, decision, note);
     } else if (statusGate) {
       await postTaskDecision(id, decision, decisionBody(note, host));
     } else {
@@ -5116,7 +5165,8 @@ function dshActLine(e) {
 }
 
 // One awaiting-approval task -> a "Needs your call" row that deep-links to it.
-function dshDecRow(tk, handedOver) {
+function dshDecRow(tk) {
+  const handedOver = tk.waits === 'handed';
   // Who brought it: the assignee, else the requester. The planner calls the
   // latter `requester`; this read `created_by`, which does not exist, so every
   // row fell back to "Studio" and showed an O that read as a zero (2026-09-24).
@@ -5128,8 +5178,9 @@ function dshDecRow(tk, handedOver) {
   const desc = esc(String(tk.description || '').replace(/\s+/g, ' ').slice(0, 90));
   return `
     <div class="dec"><div class="nf__av" title="${esc(who)}">${avInner(avBySlug(slug), dshInitial(who))}</div>
-      <div style="min-width:0"><div class="dec__t">${title}</div><div class="dec__d">${handedOver ? 'Waiting on you &middot; task from ' + esc(who) : (desc || 'Awaiting your approval')}</div></div>
-      <div class="dec__act"><button class="sn-btn sn-btn--primary" type="button" data-id="${esc(tk.id)}">${handedOver ? 'Open' : 'Review'}</button></div>
+      <div style="min-width:0"><div class="dec__t">${title}</div><div class="dec__d">${handedOver ? 'Waiting on you &middot; task from ' + esc(who)
+        : tk.waits === 'review' ? 'Waiting for your review' : (desc || 'Awaiting your approval')}</div></div>
+      <div class="dec__act"><button class="sn-btn sn-btn--primary" type="button" data-go="/approvals/${esc(tk.id)}">Open</button></div>
     </div>`;
 }
 
@@ -5476,6 +5527,29 @@ async function dshLoadNow() {
   finally { _dshNowBusy = false; }
 }
 
+// "Needs your call": the first of what the Approvals page lists as waiting,
+// from the same two reads (agents' questions, and the tasks that wait for this
+// person), with the same count; the rest is one tap away in Approvals.
+async function dshLoadCalls() {
+  const decs = $('#dshDecs'), decN = $('#dshDecN');
+  if (!decs) return;
+  const get = (u) => fetch(u, { headers: { Accept: 'application/json' } }).then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))));
+  const [h, t] = await Promise.allSettled([get('/api/approvals'), get('/api/approvals/tasks')]);
+  const live = h.status === 'fulfilled' ? (h.value.approvals || []).filter((a) => a.status === 'pending' && (!a.expires_at || Date.parse(a.expires_at) > Date.now())) : [];
+  const tasks = t.status === 'fulfilled' && Array.isArray(t.value) ? t.value : [];
+  const ask = (a) => {
+    const who = dshPretty(a.agent || '');
+    return `<div class="dec"><div class="nf__av" title="${esc(who)}">${avInner(avBySlug(a.agent), dshInitial(who))}</div>
+      <div style="min-width:0"><div class="dec__t">${esc(a.title || 'A decision')}</div><div class="dec__d">Question from ${esc(who)}</div></div>
+      <div class="dec__act"><button class="sn-btn sn-btn--primary" type="button" data-go="/approvals/${esc(a.request_id)}">Open</button></div></div>`;
+  };
+  const rows = live.map(ask).concat(tasks.map(dshDecRow));
+  if (decN) decN.textContent = rows.length || '0';
+  decs.innerHTML = rows.length
+    ? rows.slice(0, 8).join('') + (rows.length > 8 ? `<button type="button" class="dec__more" data-go="/approvals">All ${rows.length} in Approvals</button>` : '')
+    : '<div class="dec__d" style="padding:6px 2px">Nothing waiting on you.</div>';
+  decs.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => window.snGo(b.dataset.go)));
+}
 async function dshLoadLive() {
   const feed = $('#dshFeed'), decs = $('#dshDecs'), decN = $('#dshDecN');
   const openBox = $('#dshOpen'), statsBox = $('#dshStats'), okBadge = $('#dshOkBadge');
@@ -5503,24 +5577,12 @@ async function dshLoadLive() {
       _dshTaskTitles = {};
       all.forEach((t) => { _dshTaskTitles[String(t.id)] = t.title || ''; _dshFrom.set(String(t.id), t.requester || ''); });
       dshLoadNow();                               // titles just arrived; do not wait for the next state poll
-      const waiting = all.filter((t) => tkStage(t) === 'awaiting_approval');
-      // Work that stands on the owner because somebody handed it over: assigned to the
-      // owner, asked for by somebody else, not finished. The owner's own tasks under
-      // his own name are not listed; nobody is waiting on those.
-      const handed = all.filter((t) => tkStage(t) !== 'awaiting_approval' && !['done', 'rejected', 'escalated'].includes(tkStage(t))
-        && dshIsOwner(t.assignee) && !dshIsOwner(t.requester) && !dshIsJunkTask(t));
-      const calls = waiting.map((t) => dshDecRow(t)).concat(handed.map((t) => dshDecRow(t, true)));
+      dshLoadCalls();
+      const waiting = all.filter((t) => tkStage(t) === 'awaiting_approval');   // the Today card's count
       const inProg = all.filter((t) => tkStage(t) === 'in_progress');
       const open = all.filter((t) => tkStage(t) === 'open' && !dshIsJunkTask(t));
       const doneToday = dsh24h(all.filter((t) => tkStage(t) === 'done'), 'completed_at');
 
-      if (decs) {
-        if (decN) decN.textContent = calls.length || '0';
-        decs.innerHTML = calls.length
-          ? calls.slice(0, 8).join('')
-          : '<div class="dec__d" style="padding:6px 2px">Nothing waiting on you.</div>';
-        decs.querySelectorAll('button[data-id]').forEach((b) => b.addEventListener('click', () => openTask(b.dataset.id)));
-      }
       if (openBox) {
         openBox.innerHTML = open.length
           ? `<table class="owt"><thead><tr><th>Task</th><th>Owner</th><th>Pri</th></tr></thead><tbody>${open.slice(0, 14).map(dshOpenRow).join('')}</tbody></table>`
@@ -6100,7 +6162,11 @@ if (drSaveBody) drSaveBody.addEventListener('click', async () => {
 
 $('#agents').addEventListener('click', (e) => {
   const el = e.target.closest('.agent');
-  if (el) openAgentPage(el.dataset.slug);
+  if (!el) return;
+  const ref = String((_agentState[el.dataset.slug] || {}).current_ref || '');
+  const desk = ref.startsWith('desk-') ? ref.slice(5) : null;
+  if (desk && desks.some((d) => d.id === desk)) { history.pushState({}, '', '/chats/' + encodeURIComponent(desk)); setActive(desk); }
+  else openAgentPage(el.dataset.slug);
 });
 
 /* ---- Agent page (workspace launcher): header + Mail|Chats|Activity.

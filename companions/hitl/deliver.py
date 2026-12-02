@@ -19,6 +19,7 @@ QUEUE = Path(os.environ.get("HITL_QUEUE", "/var/lib/smart-node/hitl-queue"))
 SOCKET = os.environ.get("SN_CORE_API_SOCKET", "/run/smart-node/api/core-api.sock")
 MARKERS = QUEUE / "delivered"
 TASK_REF = re.compile(r"^task:([1-9][0-9]*)$")
+DESK_REF = re.compile(r"^desk:([0-9a-f-]{36})$")
 # A settled request waits for this pass before its agent is woken
 # (the asker learns the decision at once); a delivered request is skipped by
 # its marker.
@@ -105,10 +106,31 @@ def task_path(task_id: int, suffix: str = "") -> str:
     return f"/api/planner/api/v1/tasks/{task_id}{suffix}"
 
 
+def process_chat_question(item: dict) -> None:
+    """A question an agent asked from a chat (Studio only). There is no task to
+    hand over: it is reported to core-api, which puts it in that chat and on the
+    person's Approvals page; the Studio sends the answer into the chat as the
+    person's message, which runs the agent there. Here it only stays reported
+    until it is settled, then it is done."""
+    rid = item["request_id"]
+    marker = MARKERS / f"{rid}.json"
+    if marker.exists():
+        return
+    if not report(item):
+        return
+    outcome = api("GET", f"/api/hitl/approval/{rid}")
+    if outcome.get("status") in ("answered", "expired"):
+        MARKERS.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"request_id": rid, "reference": item["reference"],
+                                      "status": outcome["status"]}))
+
+
 def process(path: Path) -> None:
     with path.open() as f:
         item = json.load(f)
     rid = item["request_id"]
+    if DESK_REF.fullmatch(item.get("reference", "")):
+        return process_chat_question(item)
     match = TASK_REF.fullmatch(item.get("reference", ""))
     if not match:
         raise ValueError(f"{rid}: invalid task reference")

@@ -10,6 +10,7 @@ import re
 import socket
 import http.client
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Optional
 
@@ -82,6 +83,54 @@ def _core(method: str, path: str) -> tuple[int, dict]:
         conn.close()
 
 
+PICTURE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                 ".gif": "image/gif", ".webp": "image/webp"}
+PICTURE_MAX = 10 * 1024 * 1024
+
+
+def _store_picture(where: str, p: object) -> dict | str:
+    """One picture of a question, stored through core-api where the person may
+    read it (the task's files, or the chat's): {ref, id, type, name}, or what is wrong.
+    Read here, as the agent: only a file the agent itself can read goes out."""
+    if not isinstance(p, dict) or not isinstance(p.get("ref"), str) or not isinstance(p.get("path"), str):
+        return "each picture is {ref, path}"
+    path = Path(p["path"]).expanduser()
+    ctype = PICTURE_TYPES.get(path.suffix.lower())
+    if not ctype:
+        return f"picture {p['ref']}: a png, jpeg, gif or webp file"
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        return f"picture {p['ref']}: cannot read {path}: {e.strerror}"
+    if not data or len(data) > PICTURE_MAX:
+        return f"picture {p['ref']}: empty or larger than 10 MB"
+    conn = _CoreConnection("localhost", timeout=60)
+    try:
+        conn.request("POST", where, body=data,
+                     headers={"Content-Type": ctype, "X-Filename": urllib.parse.quote(path.name)})
+        r = conn.getresponse()
+        body = json.loads(r.read() or b"{}")
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return f"picture {p['ref']}: could not store it: {e}"
+    finally:
+        conn.close()
+    if r.status not in (200, 201) or not body.get("id"):
+        return f"picture {p['ref']}: the node did not store it ({r.status}: {body.get('detail', body)})"
+    return {"ref": p["ref"], "id": body["id"], "type": ctype, "name": path.name, "path": str(path.resolve())}
+
+
+def _picture_urls(attachments: list) -> list:
+    """Where each picture of a question is seen (the node's own address, which a chat
+    object of type image shows) and the agent's own file of it: [{ref, url, path}]."""
+    return [{"ref": a["ref"], "url": f"/api/attachments/{a['id']}/content",
+             **({"path": a["path"]} if a.get("path") else {})} for a in attachments or []]
+
+
+def _for_bridge(attachments: list) -> list:
+    """What the form keeps of a picture: no path of the agent's disk."""
+    return [{k: v for k, v in a.items() if k != "path"} for a in attachments]
+
+
 def _stopped_for_another_reason(task: dict) -> bool:
     """A task queued for a reason of its own (a person, a dependency, a date,
     an error, the owner): a question on it would cross that stop. Queued for
@@ -115,17 +164,22 @@ def hitl_recipients() -> str:
 
 
 @mcp.tool()
-def ask_human(recipient: str, title: str, text: str, task_id: int,
+def ask_human(recipient: str, title: str, text: str, task_id: int = 0,
               choices: Optional[list[dict]] = None, ttl_minutes: int = 1440,
               assurance: Optional[str] = None, max_session_hours: int = 12,
-              blocks: Optional[list[dict]] = None, fields: Optional[list[dict]] = None) -> str:
+              blocks: Optional[list[dict]] = None, fields: Optional[list[dict]] = None,
+              pictures: Optional[list[dict]] = None) -> str:
     """Ask a person for a decision. The node shows it to them: on their
     Approvals page, as a card in your chat with them, and with a short notice
     on their phone. Do not send them the link or the question yourself, and do
     not repeat it in the chat.
 
-    The answer is recorded on Planner task_id and the task comes back to you
-    with it: the choice, the fields filled in, any comment. This receipt does
+    From a chat (the person asked you there), leave task_id out: the question
+    appears in that chat and on their Approvals page, and their answer comes
+    back into the chat as a message you then act on. No task is needed.
+    On a task (task_id, assigned to you), the answer is recorded on the task and
+    the task comes back to you with it: the choice, the fields filled in, any
+    comment. This receipt does
     not bypass any separate session approval or outbound action gate.
 
     The request is a form, drawn the same way everywhere:
@@ -147,13 +201,30 @@ def ask_human(recipient: str, title: str, text: str, task_id: int,
       {"value": "cancel", "label": "Skip"}]. To let the person decline, use
       the value "cancel": it is always allowed and needs no field filled in.
       Never write "A = ..., B = ..." in text: options are a field or choices.
+    pictures: images to show, files in your workspace, at most 24, each up to
+      10 MB, png / jpeg / gif / webp: [{"ref": "a", "path": "out/style-a.png"}].
+      Show one with a block {"type": "image", "ref": "a"}, or let the person
+      pick one: a select field with display "list" whose options name them,
+      {"value": "a", "label": "Clay", "image": "a"} (an option whose value is a
+      picture's ref shows that picture too); the Studio shows them as pictures
+      to tap. A picture no block or option names is shown after the text.
+      The result (and check_human) gives each picture's url: to show one in the
+      chat as well, put in your message a block ```sn-object with
+      {"type": "image", "url": "<that url>"}, and its path, your own file of it:
+      when the person picks one, use that file. Never generate a picture again to
+      show it or to use it, and never put pictures into documents to show them. For "make N variants and let me choose": generate them,
+      then one question with all of them as options and a choice "Use this".
+      The files are stored on the task, where you can read them back.
     assurance: leave it out for an ordinary decision (one tap). Give "fresh"
     only for an important one: money, deleting something, access rights, or
     publishing in the person's name; the person then confirms that answer
     again with a passkey or their password.
     """
     try:
-        if task_id <= 0:
+        if not task_id:
+            return _ask_from_chat(recipient, title, text, choices, ttl_minutes, assurance,
+                                  max_session_hours, blocks, fields, pictures)
+        if task_id < 0:
             raise ValueError("task_id must be positive")
         status, task = _planner("GET", task_id)
         actor = os.environ.get("SN_AGENT_SLUG") or Path.cwd().name
@@ -162,15 +233,24 @@ def ask_human(recipient: str, title: str, text: str, task_id: int,
         if _stopped_for_another_reason(task):
             return json.dumps({"status": "error", "reason": "task is stopped for another reason "
                                                            f"({task.get('wait_reason')})"})
+        attachments = []
+        for p in pictures or []:
+            stored = _store_picture(f"/api/planner/api/v1/tasks/{task_id}/attachments", p)
+            if isinstance(stored, str):
+                return json.dumps({"status": "error", "reason": stored})
+            attachments.append(stored)
         response = json.loads(_call({"op": "ask_human", "recipient": recipient,
                                      "title": title, "text": text,
                                      "reference": f"task:{task_id}",
                                      "choices": choices, "ttl_minutes": ttl_minutes,
                                      "blocks": blocks, "fields": fields,
+                                     "attachments": _for_bridge(attachments) or None,
                                      "assurance": assurance,
                                      "max_session_hours": max_session_hours}))
         if response.get("status") != "created":
             return json.dumps(response)
+        if attachments:
+            response = {**response, "pictures": _picture_urls(attachments)}
         rid = response["request_id"]
         recipient_actor_id = response["recipient_actor_id"]
         # The dedicated delivery worker applies the handoff from its durable
@@ -192,6 +272,33 @@ def ask_human(recipient: str, title: str, text: str, task_id: int,
         return json.dumps({"status": "hold", "reason": f"HITL ask failed: {e}"})
 
 
+def _ask_from_chat(recipient, title, text, choices, ttl_minutes, assurance, max_session_hours,
+                   blocks, fields, pictures) -> str:
+    """A question from the chat this turn works in (SN_MESSAGE_ORIGIN_CONVERSATION,
+    desk:<id>): no task, its pictures among the chat's files."""
+    conv = os.environ.get("SN_MESSAGE_ORIGIN_CONVERSATION", "")
+    if not re.fullmatch(r"desk:[0-9a-f-]{36}", conv):
+        return json.dumps({"status": "error", "reason": "no task_id, and this turn is not in a chat: "
+                                                       "ask on a task assigned to you"})
+    desk = conv[len("desk:"):]
+    attachments = []
+    for p in pictures or []:
+        stored = _store_picture(f"/api/hitl/picture/{desk}", p)
+        if isinstance(stored, str):
+            return json.dumps({"status": "error", "reason": stored})
+        attachments.append(stored)
+    response = json.loads(_call({"op": "ask_human", "recipient": recipient, "title": title, "text": text,
+                                 "reference": conv, "choices": choices, "ttl_minutes": ttl_minutes,
+                                 "blocks": blocks, "fields": fields, "attachments": _for_bridge(attachments) or None,
+                                 "assurance": assurance, "max_session_hours": max_session_hours}))
+    if response.get("status") != "created":
+        return json.dumps(response)
+    out = _studio_link(response)
+    if attachments:
+        out = {**out, "pictures": _picture_urls(attachments)}
+    return json.dumps(out)
+
+
 @mcp.tool()
 def check_human(request_id: str) -> str:
     """Read a request you created, including its link after human handoff."""
@@ -203,9 +310,10 @@ def check_human(request_id: str) -> str:
             if status != 200:
                 return json.dumps({"status": "hold", "request_id": request_id,
                                    "reason": "the request's state is unavailable"})
+            pics = {"pictures": _picture_urls(result["attachments"])} if result.get("attachments") else {}
             if outcome.get("status") == "pending":
-                return json.dumps(_studio_link({**result, **outcome}))
-            return json.dumps(outcome)
+                return json.dumps({**_studio_link({**result, **outcome}), **pics})
+            return json.dumps({**outcome, **pics})
         if result.get("status") == "pending" and result.get("link"):
             match = re.fullmatch(r"task:([1-9][0-9]*)", result.get("reference", ""))
             if not match:

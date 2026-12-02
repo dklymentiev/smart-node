@@ -206,8 +206,12 @@ def _ask(actor: str, payload: dict) -> dict:
         return {"status": "error", "reason": "title must be 1-200 characters"}
     if not isinstance(body, str) or len(body) > 4000:
         return {"status": "error", "reason": "text must be at most 4000 characters"}
-    if not isinstance(reference, str) or not re.fullmatch(r"task:[1-9][0-9]*", reference):
-        return {"status": "error", "reason": "reference must be task:<id>"}
+    # task:<id>, a decision on a task; or desk:<chat id>, a question from a chat,
+    # answered back into that chat (Studio only: the signing page answers on a task)
+    if not isinstance(reference, str) or not re.fullmatch(r"task:[1-9][0-9]*|desk:[0-9a-f-]{36}", reference):
+        return {"status": "error", "reason": "reference must be task:<id> or desk:<chat id>"}
+    if reference.startswith("desk:") and MODE != "studio":
+        return {"status": "error", "reason": "a question from a chat is answered in the Studio only"}
     choices = payload.get("choices") or [
         {"value": "approve", "label": "Approve"},
         {"value": "reject", "label": "Reject"},
@@ -231,7 +235,8 @@ def _ask(actor: str, payload: dict) -> dict:
     # One form in both modes: the text first, then the agent's own
     # blocks; its choices and fields as the answers. Checked by the caller's
     # rules, so the Studio shows and takes exactly what the signing page would.
-    manifest = _manifest(actor, title, body, choices, payload.get("blocks"), payload.get("fields"))
+    manifest = _manifest(actor, title, body, choices, payload.get("blocks"), payload.get("fields"),
+                         payload.get("attachments"))
     if isinstance(manifest, str):
         return {"status": "error", "reason": manifest}
     if MODE == "studio":
@@ -279,23 +284,68 @@ def _ask(actor: str, payload: dict) -> dict:
         return result
 
 
-def _manifest(actor: str, title: str, body: str, choices: list, blocks: object, fields: object) -> dict | str:
-    """The request's form, or what is wrong with it. In the Studio a request
-    carries no attachments yet, so a block that needs one is refused there."""
+# A picture in a Studio question: a file the agent stored on the question's task
+# (POST .../tasks/<id>/attachments, done by its ask_human tool), named here by a
+# short ref the blocks and the options use. Pictures only, and a few: the person
+# looks at them and picks one (owner, 2026-12-01: "generate 15 variants").
+ATTACHMENT_REF = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+ATTACHMENT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+PICTURE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+MAX_ATTACHMENTS = 24
+
+
+def _attachments_problem(attachments: object) -> str | None:
+    if not isinstance(attachments, list) or len(attachments) > MAX_ATTACHMENTS:
+        return f"attachments must be a list of at most {MAX_ATTACHMENTS}"
+    refs = set()
+    for a in attachments:
+        if (not isinstance(a, dict) or set(a) - {"ref", "id", "type", "name"}
+                or not isinstance(a.get("ref"), str) or not ATTACHMENT_REF.fullmatch(a["ref"])
+                or not isinstance(a.get("id"), str) or not ATTACHMENT_ID.fullmatch(a["id"])
+                or a.get("type") not in PICTURE_TYPES
+                or ("name" in a and (not isinstance(a["name"], str) or len(a["name"]) > 200))):
+            return "each attachment is {ref, id, type, name}: a short ref, the task attachment id, a picture type"
+        if a["ref"] in refs:
+            return f"attachment ref {a['ref']} is used twice"
+        refs.add(a["ref"])
+    return None
+
+
+def _manifest(actor: str, title: str, body: str, choices: list, blocks: object, fields: object,
+              attachments: object = None) -> dict | str:
+    """The request's form, or what is wrong with it. A Studio question may carry
+    pictures (attachments, above); the signing page's requests carry none from
+    here, so a block that needs one is refused there."""
     if blocks is not None and not isinstance(blocks, list):
         return "blocks must be a list"
     if fields is not None and not isinstance(fields, list):
         return "fields must be a list"
+    if attachments and MODE != "studio":
+        return "pictures are shown in the Studio only (this node asks on the signing page)"
+    if attachments:
+        problem = _attachments_problem(attachments)
+        if problem:
+            return problem
+    refs = {a["ref"] for a in attachments or []}
     answers = {"choices": choices, "comment": {"max_length": 500}}
     if fields:
         answers["fields"] = fields
     manifest = {"title": title, "asked_by": actor,
                 "blocks": ([{"type": "text", "text": body}] if body.strip() else []) + (blocks or []),
                 "answers": answers}
-    problem = (hitl_schema.blocks_problem(manifest["blocks"], None if MODE == "studio" else set())
+    if attachments:
+        manifest["attachments"] = attachments
+    problem = (hitl_schema.blocks_problem(manifest["blocks"], refs if MODE == "studio" else set())
                or hitl_schema.schema_problem(answers))
     if problem:
         return problem
+    # a block names a picture, and an option of a list may show one: only of this request
+    if any(b.get("ref") is not None and b.get("type") != "image" for b in manifest["blocks"]):
+        return "only an image block can name a picture here"
+    for f in fields or []:
+        for o in f.get("options") or []:
+            if "image" in o and o["image"] not in refs:
+                return f"field {f.get('name')}: option {o.get('value')} names picture {o['image']}, which is not attached"
     if len(json.dumps(manifest, ensure_ascii=False)) > 200_000:
         return "the request is too large (blocks and fields at most 200000 characters)"
     return manifest
@@ -333,7 +383,9 @@ def _check(actor: str, request_id: str) -> dict:
     if item.get("mode") == "studio":
         # its state lives in core-api; the agent's tool reads it there
         return {"status": "pending", "mode": "studio", "request_id": request_id, "link": None,
-                "reference": item["reference"], "recipient_actor_id": item["recipient_actor_id"]}
+                "reference": item["reference"], "recipient_actor_id": item["recipient_actor_id"],
+                **({"attachments": item["manifest"]["attachments"]}
+                   if (item.get("manifest") or {}).get("attachments") else {})}
     result = _run("check", request_id)
     if result.get("status") == "pending":
         result = {**result, "link": item["link"],

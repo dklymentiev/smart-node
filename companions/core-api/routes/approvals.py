@@ -11,6 +11,7 @@ chats, hence desks.read; who sees which row is decided here, by the caller.
 """
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import os
 import re
@@ -28,7 +29,7 @@ from permissions import requires
 
 router = APIRouter(prefix="/api/approvals", tags=["approvals"])
 REQUEST_ID = re.compile(r"^[0-9a-f-]{36}$")
-_COLS = ("request_id, kind, task_id, agent, title, text, decide_link, expires_at, status, "
+_COLS = ("request_id, kind, task_id, desk_id, agent, title, text, decide_link, expires_at, status, "
          "answer, decided_at, created_at, updated_at, choices, mode, assurance, confirmed_by, "
          "confirmed_actor, recipient_actor_id, manifest")
 # How long a re-confirmation (passkey or password, asked by the Studio for an
@@ -188,7 +189,8 @@ def answer(request_id: str, body: Answer, request: Request,
     the fields of their types, the required ones filled in), only once. An
     important request ('fresh') also needs a re-confirmation bound to this
     answer. The asking agent is woken by the delivery worker, the same way as
-    for an answer from the signing page."""
+    for an answer from the signing page; for a question from a chat, by the
+    message this answer writes to it (to_agent_in_chat)."""
     if principal.strength != "session":
         raise HTTPException(403, "answer from a signed-in Studio session")
     if not REQUEST_ID.fullmatch(request_id) or len(body.comment) > 500:
@@ -221,4 +223,52 @@ def answer(request_id: str, body: Answer, request: Request,
         emit(cur, actor=principal.username, event_type="approval.changed", entity_type="approval",
              entity_id=request_id, payload={"status": "answered",
                                             "recipient_actor_id": row["recipient_actor_id"]})
+        if row.get("desk_id"):
+            to_agent_in_chat(cur, row, given, principal)
     return {"ok": True, "status": "answered", "confirmed_by": how}
+
+
+def to_agent_in_chat(cur, row: dict, given: dict, principal) -> int:
+    """The answer to a question an agent asked from a chat goes to that agent as an
+    internal message tied to the chat, in the answer's own transaction: it is kept
+    until the agent takes it, whichever surface answered (the Studio, the phone, the
+    API), and the agent's reply is relayed into the chat (routes/messages.py
+    _relay_desk_for), as for a reminder."""
+    desk = str(row["desk_id"])
+    ext = email.utils.make_msgid(domain="approvals.local")
+    body = (chat_line(row, given, principal)
+            + "\nThe person answered your question in the chat. What you answer goes into the person's chat.")
+    # the seed-state trigger on sn_core.messages INSERTs into message_state unqualified
+    cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
+    cur.execute(
+        "INSERT INTO sn_core.messages (channel_type, channel_id, external_id, thread_id, direction, "
+        "sender, recipient, content, content_type, metadata, tenant_id) "
+        "VALUES ('internal', 'system', %s, %s, 'inbound', 'system', %s, %s, 'text/plain', %s, %s) RETURNING id",
+        (ext, ext, row["agent"], body,
+         Json({"source": "approval", "approval_id": row["request_id"], "desk_id": desk,
+               "origin": {"channel": "web-chat", "conversation": f"desk:{desk}"}}),
+         principal.tenant_id))
+    mid = cur.fetchone()["id"]
+    emit(cur, actor="component:core-api", event_type="message.inbound", entity_type="message",
+         entity_id=str(mid), payload={"from": "system", "to": row["agent"], "channel": "internal",
+                                      "preview": body[:120]})
+    return mid
+
+
+def chat_line(row: dict, given: dict, principal) -> str:
+    """The answer to a question an agent asked from a chat, as the line the agent
+    reads next in that chat: what was chosen, in the form's own words."""
+    schema = answers_of(row)
+    choice = next((c["label"] for c in schema.get("choices") or [] if c.get("value") == given.get("choice")),
+                  given.get("choice"))
+    parts = [f'Answer to "{row["title"]}": {choice}']
+    for f in schema.get("fields") or []:
+        v = (given.get("fields") or {}).get(f["name"])
+        if v is None:
+            continue
+        label = lambda x: next((o.get("label", x) for o in f.get("options") or [] if o.get("value") == x), x)
+        shown = ", ".join(str(label(x)) for x in v) if isinstance(v, list) else label(v)
+        parts.append(f'{f.get("label", f["name"])}: {shown} ({v})' if label(v) != v else f'{f.get("label", f["name"])}: {v}')
+    if given.get("comment"):
+        parts.append("Comment: " + given["comment"])
+    return "\n".join(parts)

@@ -1445,6 +1445,12 @@ def _relay_desk_for(cur, origin, asker, meta=None, answering=None):
         return conv
     if exists and asker == "system" and answering and owner == answering:
         return conv
+    # the answer to a question the agent asked from this chat, a colleague called
+    # into it included: core-api wrote it after checking the agent may ask there
+    # (routes/approvals.py to_agent_in_chat)
+    if exists and asker == "system" and isinstance(meta, dict) and meta.get("source") == "approval" \
+            and conv == "desk:%s" % (meta.get("desk_id") or ""):
+        return conv
     if exists and _chat_mention_desk(meta) == conv and _desk_owned_by(cur, conv, asker):
         return conv
     # an agent's @name in the chat, written by the node
@@ -1826,7 +1832,7 @@ def _after_voice_answer(cur, answer_id, origin):
 
 
 def _system_relay(cur, desk, answer_id, answered_by, origin, text, tenant_id, *,
-                  calls=True, skip=()):
+                  calls=True, skip=(), meta=None):
     """Write the answer into the asker's desk as the SYSTEM. It is an ordinary
     intent row: the watcher still decides, and passes it because the sender is
     'system'. Who answered is the row's record (provenance answered_by), not a
@@ -1842,7 +1848,7 @@ def _system_relay(cur, desk, answer_id, answered_by, origin, text, tenant_id, *,
         # The colleague's words alone: who answered is the row's record
         # (provenance answered_by), read by the chat as the sender.
         (desk, ext, ext, desk, text,
-         Json({"source": "system-relay", "relay_of": answer_id}),
+         Json({"source": "system-relay", "relay_of": answer_id, **(meta or {})}),
          Json({"acting_service": "relay", "source_message_id": answer_id,
                "answered_by": answered_by, "origin": origin}),
          tenant_id),

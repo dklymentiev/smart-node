@@ -62,10 +62,13 @@ def announce(cur, row: dict, link: str | None) -> dict:
     person = _person(cur, row["recipient_actor_id"])
     if person is None:
         return done
-    desk = _chat_with(cur, person["id"], row["agent"])
+    # a question asked from a chat goes back into that chat; one on a task, into
+    # the person's chat with the agent they last wrote in
+    desk = row.get("desk_id") or _chat_with(cur, person["id"], row["agent"])
     if desk is not None:
+        # the row says which approval it is (messages are append-only: at insert)
         mid, _ = _system_relay(cur, f"desk:{desk}", None, row["agent"], None, card(row["request_id"]),
-                               person["tenant_id"], calls=False)
+                               person["tenant_id"], calls=False, meta={"approval_id": row["request_id"]})
         cur.execute("UPDATE sn_core.desks SET updated_at = now() WHERE id = %s", (desk,))
         done["card"] = mid
     # The notice comes from the asking agent's own Telegram bot, the one the

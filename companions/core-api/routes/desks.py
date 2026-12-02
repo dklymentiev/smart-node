@@ -1240,54 +1240,61 @@ async def upload_desk_attachment(desk_id: str, request: Request,
         ctype = "application/octet-stream"
     else:
         ctype = declared
-    status, reason = attachment_scan.verdict(attachment_scan.DESK_OWNER, True)
-    aid = str(uuid.uuid4())
-    digest = hashlib.sha256(data).hexdigest()
-
+    verdict = attachment_scan.verdict(attachment_scan.DESK_OWNER, True)
     with cursor(commit=True) as cur:
         d = _desk_for(cur, desk_id, principal, write=True)
-        did = str(d["id"])
+        return store_desk_file(cur, d, data, name, ctype, f"user:{principal.username}", verdict)
+
+
+def store_desk_file(cur, d, data: bytes, name: str, ctype: str, actor: str, verdict) -> dict:
+    """One file into a chat's files: the bytes on disk (temp then rename), the
+    row, the event. The owner's upload and an agent's picture for its question
+    (routes/hitl.py chat_picture) both store here."""
+    status, reason = verdict
+    aid = str(uuid.uuid4())
+    digest = hashlib.sha256(data).hexdigest()
+    did = str(d["id"])
+    cur.execute(
+        "SELECT COALESCE(sum(size_bytes), 0) AS total "
+        "FROM sn_core.message_attachments WHERE desk_id = %s",
+        (did,),
+    )
+    total = cur.fetchone()["total"]
+    if total + len(data) > _DESK_MAX_TOTAL:
+        raise HTTPException(413, f"this chat already holds {total} bytes of files; "
+                                 f"the limit per chat is {_DESK_MAX_TOTAL}")
+    ddir = _desk_dir(did)
+    os.makedirs(ddir, mode=0o750, exist_ok=True)
+    rel = os.path.join("desks", did, aid + attachment_scan.storage_suffix(ctype))
+    path = os.path.join(_ATTACHMENT_DIR, rel)
+    # Temp then rename: a crash mid-write leaves a .part, never a short file
+    # under a name a row points at.
+    tmp = path + ".part"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+    try:
         cur.execute(
-            "SELECT COALESCE(sum(size_bytes), 0) AS total "
-            "FROM sn_core.message_attachments WHERE desk_id = %s",
-            (did,),
+            "INSERT INTO sn_core.message_attachments "
+            "  (id, desk_id, tenant_id, channel_type, filename, content_type, size_bytes, "
+            "   content_hash, storage_path, status, scan_reason, received_at) "
+            "VALUES (%s, %s, %s, 'web-chat', %s, %s, %s, %s, %s, %s, %s, now()) "
+            "RETURNING id, filename, content_type, size_bytes, status, scan_reason, created_at",
+            (aid, did, d["tenant_id"], name, ctype, len(data), digest, rel, status, reason),
         )
-        total = cur.fetchone()["total"]
-        if total + len(data) > _DESK_MAX_TOTAL:
-            raise HTTPException(413, f"this chat already holds {total} bytes of files; "
-                                     f"the limit per chat is {_DESK_MAX_TOTAL}")
-        ddir = _desk_dir(did)
-        os.makedirs(ddir, mode=0o750, exist_ok=True)
-        rel = os.path.join("desks", did, aid + attachment_scan.storage_suffix(ctype))
-        path = os.path.join(_ATTACHMENT_DIR, rel)
-        # Temp then rename: a crash mid-write leaves a .part, never a short file
-        # under a name a row points at.
-        tmp = path + ".part"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
+        r = cur.fetchone()
+        emit(cur, actor=actor, event_type="attachment.stored",
+             entity_type="attachment", entity_id=aid,
+             payload={"desk": did, "filename": name, "content_type": ctype,
+                      "size_bytes": len(data), "status": status, "reason": reason})
+    except Exception:
+        # The bytes reached disk before the row. A row that failed must not
+        # leave a file nothing points at.
         try:
-            cur.execute(
-                "INSERT INTO sn_core.message_attachments "
-                "  (id, desk_id, tenant_id, channel_type, filename, content_type, size_bytes, "
-                "   content_hash, storage_path, status, scan_reason, received_at) "
-                "VALUES (%s, %s, %s, 'web-chat', %s, %s, %s, %s, %s, %s, %s, now()) "
-                "RETURNING id, filename, content_type, size_bytes, status, scan_reason, created_at",
-                (aid, did, d["tenant_id"], name, ctype, len(data), digest, rel, status, reason),
-            )
-            r = cur.fetchone()
-            emit(cur, actor=f"user:{principal.username}", event_type="attachment.stored",
-                 entity_type="attachment", entity_id=aid,
-                 payload={"desk": did, "filename": name, "content_type": ctype,
-                          "size_bytes": len(data), "status": status, "reason": reason})
-        except Exception:
-            # The bytes reached disk before the row. A row that failed must not
-            # leave a file nothing points at.
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            raise
+            os.remove(path)
+        except OSError:
+            pass
+        raise
     return _attachment_row(r)
 
 

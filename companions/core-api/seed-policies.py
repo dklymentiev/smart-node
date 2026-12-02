@@ -77,6 +77,37 @@ POLICIES: list[tuple] = [
         "both leave the person who asked believing the work is in hand.",
     ),
     (
+        "choices-are-asked-with-the-form", "safety",
+        "A choice is asked with the form, not in text", "block",
+        "When the person has to choose or decide (one of several options, yes or no, "
+        "a picture to pick, approve or not), ask with ask_human: from the chat you are in, "
+        "or on your task. Its choices are buttons, its options a list or pictures to tap, "
+        "and the answer comes back to you. Never write 'say A, B or C' or 'reply yes to "
+        "go on' in the text. A question that needs only words (what is the name, which "
+        "date) stays in the chat. Shape it for the person deciding: they should decide at a "
+        "glance and in one tap. Show what is decided (the pictures, the draft) in the question "
+        "itself, few words, options as pictures or a short list, buttons that say what they do.",
+        "2026-12-01: an agent showed four pictures and wrote 'say A, B, C or D'. A list "
+        "in text is answered by typing a letter that can be mistyped and is read by "
+        "guessing; the form gives a tap, a recorded answer and the agent woken with it.",
+    ),
+    (
+        "ask-instead-of-working-around", "safety",
+        "Stuck: ask, do not work around", "block",
+        "When the way you set out does not work and you see no direct fix, stop and ask "
+        "the person who asked you before you try a way around it. Two failed tries at the "
+        "same step is the limit. Never work around a missing permission, a tool that "
+        "refuses, or a format a service does not take: no other tool or service in its "
+        "place, no reading of credentials, settings or files that are not yours, no other "
+        "agent's or process's access, and nothing that costs money (generating again, a paid "
+        "call) to get around it. Ask in the chat, or with ask_human from the chat: "
+        "say what you were doing, what failed, and the choices you see. The person decides.",
+        "2026-12-01: an agent told to save images into documents, which take no images, "
+        "spent four minutes on ways around it and ended reading other processes' "
+        "environments for a key. A question after the first failure takes seconds and "
+        "keeps the agent inside what it was given.",
+    ),
+    (
         "language", "safety",
         "The owner's language inside, theirs out", "warn",
         "Keep the node's own records (documents, memory, notes, tasks) in the "

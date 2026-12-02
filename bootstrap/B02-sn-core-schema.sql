@@ -1736,6 +1736,9 @@ ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS confirmed_actor text;
 -- blocks, answers}: the Studio draws it with the HITL engine's own renderer and
 -- checks an answer against its answers. NULL for a request made before.
 ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS manifest jsonb;
+-- the chat a question was asked from (an agent's question without a task):
+-- its card goes there and the answer is written back there
+ALTER TABLE sn_core.approvals ADD COLUMN IF NOT EXISTS desk_id text;
 -- when the node put the request in front of the person (the card in their
 -- chat with the agent, the notice on their channels): once per request. The
 -- rows already there when the column comes count as announced (their agents

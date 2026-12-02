@@ -7,6 +7,7 @@ import logging
 import os
 import pwd
 import re
+import urllib.parse
 from urllib.parse import urlsplit
 from typing import Literal
 
@@ -208,6 +209,57 @@ async def wake(call: WakeCall, request: Request):
     raise HTTPException(409, "no component-authored HITL answer for this task")
 
 
+# A colleague speaks in a chat while its call there is fresh: an @call from a day ago
+# or more no longer lets it post pictures or questions into that chat.
+CALL_FRESH = "24 hours"
+
+
+def _in_chat(cur, desk_id: str, agent: str) -> dict | None:
+    """The chat (id, tenant_id, agent) when `agent` may ask in it: its own agent, or a
+    colleague called into it lately (an @call in that chat, by the person or by an
+    agent, names it). Else None."""
+    cur.execute("SELECT id, tenant_id, metadata->>'agent' AS agent FROM sn_core.desks WHERE id::text = %s",
+                (desk_id,))
+    d = cur.fetchone()
+    if d is None:
+        return None
+    if d["agent"] != agent:
+        # the shape of idx_messages_chat_calls (migrations/045), so it is an index read
+        cur.execute("SELECT 1 FROM sn_core.messages WHERE metadata->>'kind' = 'chat' "
+                    "AND metadata->>'reason' = 'mentioned' AND metadata->'origin'->>'conversation' = %s "
+                    "AND recipient = %s AND received_at > now() - %s::interval LIMIT 1",
+                    (f"desk:{desk_id}", agent, CALL_FRESH))
+        if cur.fetchone() is None:
+            return None
+    return d
+
+
+@router.post("/picture/{desk_id}", status_code=201)
+async def chat_picture(desk_id: str, request: Request, principal: Principal = Depends(requires("messages.send"))):
+    """A picture for a question an agent asks from a chat: stored among that
+    chat's files, by the chat's own agent or a colleague called into it, a proved image only (png, jpeg,
+    gif, webp). The person reads it as any file of their chat. A question on a
+    task keeps its pictures on the task (task attachments)."""
+    from routes import desks
+    if principal.actor_kind != "agent":
+        raise HTTPException(403, "an agent stores the pictures of its question")
+    data = await request.body()
+    if not data or len(data) > 10 * 1024 * 1024:
+        raise HTTPException(413, "a picture is 1 byte to 10 MB")
+    import attachment_scan
+    ctype = attachment_scan.sniff_image_type(data[:16])
+    if ctype not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+        raise HTTPException(415, "a picture is png, jpeg, gif or webp")
+    name = attachment_scan.safe_filename(urllib.parse.unquote(request.headers.get("x-filename", "")))
+    with cursor(commit=True) as cur:
+        d = _in_chat(cur, desk_id, principal.username)
+        if d is None or d["tenant_id"] != principal.tenant_id:
+            raise HTTPException(404, "no such chat of yours")
+        row = desks.store_desk_file(cur, d, data, name, ctype, f"agent:{principal.username}",
+                                    attachment_scan.verdict(attachment_scan.DESK_OWNER, True))
+    return row
+
+
 @router.post("/approval", dependencies=[Depends(requires("hitl.delivery"))])
 def approval(report: ApprovalReport, request: Request):
     """The delivery worker reports a HITL request, at first sight and when it
@@ -216,7 +268,8 @@ def approval(report: ApprovalReport, request: Request):
     changed, so a pass that finds nothing new is silent. A settled request never
     goes back to pending."""
     _delivery_peer(request)
-    ref = re.fullmatch(r"task:([1-9][0-9]*)", report.reference or "")
+    # task:<id>, or desk:<chat id> for a question an agent asked from a chat
+    ref = re.fullmatch(r"task:([1-9][0-9]*)|desk:([0-9a-f-]{36})", report.reference or "")
     if (not REQUEST_ID.fullmatch(report.request_id) or not AGENT.fullmatch(report.agent)
             or not ref or not PERSON.fullmatch("api/v1/actors/" + report.recipient_actor_id)):
         raise HTTPException(400, "invalid HITL approval report")
@@ -235,17 +288,22 @@ def approval(report: ApprovalReport, request: Request):
     if report.link and not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?/r/[A-Za-z0-9_-]{1,64}", report.link):
         raise HTTPException(400, "invalid HITL decide link")
     with cursor(commit=True) as cur:
+        # a question from a chat lands in that chat: only an agent that may ask there
+        # (otherwise any agent could name any chat of its recipient)
+        if ref.group(2) and _in_chat(cur, ref.group(2), report.agent) is None:
+            raise HTTPException(403, "a question from a chat is asked by that chat's agent "
+                                     "or a colleague called into it")
         cur.execute(
             "INSERT INTO sn_core.approvals (request_id, kind, task_id, agent, recipient, "
             "  recipient_actor_id, title, text, decide_link, expires_at, status, answer, decided_at, choices, "
-            "  mode, assurance, confirmed_by, manifest) "
+            "  mode, assurance, confirmed_by, manifest, desk_id) "
             "VALUES (%(rid)s, 'hitl', %(task)s, %(agent)s, %(recipient)s, %(actor)s, %(title)s, "
             "  %(text)s, %(link)s, %(expires)s::timestamptz, %(status)s, %(answer)s, "
             "  CASE WHEN %(status)s = 'pending' THEN NULL "
             "       WHEN %(status)s = 'expired' THEN LEAST(COALESCE(%(expires)s::timestamptz, now()), now()) "
             "       ELSE COALESCE(%(signed)s::timestamptz, now()) END, %(choices)s, %(mode)s, "
             "  %(assurance)s, CASE WHEN %(withdrawn)s THEN 'task-closed' "
-            "                     WHEN %(status)s = 'answered' THEN 'device-key' END, %(manifest)s) "
+            "                     WHEN %(status)s = 'answered' THEN 'device-key' END, %(manifest)s, %(desk)s) "
             "ON CONFLICT (request_id) DO UPDATE SET "
             "  status = EXCLUDED.status, answer = EXCLUDED.answer, decided_at = EXCLUDED.decided_at, "
             "  confirmed_by = EXCLUDED.confirmed_by, updated_at = now() "
@@ -254,7 +312,8 @@ def approval(report: ApprovalReport, request: Request):
             "WHERE sn_core.approvals.status = 'pending' AND EXCLUDED.status <> 'pending' "
             "  AND (sn_core.approvals.mode = 'device' OR %(withdrawn)s) "
             "RETURNING request_id, status",
-            {"rid": report.request_id, "task": int(ref.group(1)), "agent": report.agent,
+            {"rid": report.request_id, "task": int(ref.group(1)) if ref.group(1) else None,
+             "desk": ref.group(2), "agent": report.agent,
              "recipient": report.recipient[:200], "actor": report.recipient_actor_id,
              "title": report.title[:500], "text": report.text[:20000], "link": report.link,
              "expires": report.expires_at, "status": status,
@@ -288,7 +347,7 @@ def _announce(cur, request_id: str) -> dict | None:
     announced with it, so it is done once. The report comes once the task is the
     person's (deliver.py), so nothing is shown before it may be answered."""
     from lib import approval_notice
-    cur.execute("SELECT request_id, agent, recipient_actor_id, title FROM sn_core.approvals "
+    cur.execute("SELECT request_id, agent, recipient_actor_id, title, desk_id FROM sn_core.approvals "
                 "WHERE request_id = %s AND status = 'pending' AND announced_at IS NULL FOR UPDATE",
                 (request_id,))
     row = cur.fetchone()

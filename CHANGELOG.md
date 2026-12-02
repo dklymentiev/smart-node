@@ -13,6 +13,43 @@ and are not listed here.
 
 ## [Unreleased]
 
+## [1.15.4] - 2026-12-01
+
+Approvals that show everything waiting for the person, agents that ask from a
+chat with pictures, and who is working now in the Studio.
+
+- Approvals lists everything that waits for the person, by one rule shared
+  with the Dashboard: tasks to approve, tasks in review where they are the
+  reviewer, and tasks somebody handed them that are not started yet. A review
+  card has Confirm and Send back; a handed task has Done and Not needed.
+  Reviews were shown nowhere before, handed tasks only on the Dashboard.
+- An opened task that waits says since when, as its card does; the Dashboard
+  Today card keeps its count of tasks waiting for approval.
+- An agent can ask a question from a chat, without a task: `ask_human` without
+  `task_id` in a chat turn. The question card appears in that chat, and the
+  person answers right in the card. The agent that asked, or a colleague called
+  into the chat within the last day, gets the answer and goes on in the chat. A question from
+  another agent's chat is refused.
+- The answer to a chat question is delivered to the asking agent by core-api,
+  kept until the agent takes it, whichever screen answered it.
+- A question can carry pictures: a picture in the text, or a list of pictures
+  to tap and pick one. Pictures sit in a row with the answer buttons under
+  them; a decided question shows the picture that was chosen. `ask_human` and
+  `check_human` return each picture's address and file, so an agent shows or
+  uses a picture without making it again.
+- Two rules for every agent: when a step fails twice, ask the person instead
+  of working around it (no other tool in place of one that refuses, no reading
+  credentials or files that are not its own, nothing that costs money); and a
+  choice is asked with the form, shaped to be decided at a glance in one tap,
+  never as "reply A, B or C" in text.
+- The Studio sidebar shows who works now: "Working" with the faces of the
+  agents holding a turn, each opening the chat it works in. On a phone the
+  count is on the Agents tab.
+- The Studio, Planner and Working sections of the sidebar fold on their name,
+  remembered in the browser.
+- A picture in a chat message is shown at portrait size, and a question card
+  keeps to the chat column.
+
 ## [1.15.3] - 2026-12-01
 
 Fixes found while updating a node from 1.15.0 to 1.15.2, and the Studio
