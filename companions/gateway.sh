@@ -124,9 +124,9 @@ RUNTIME_SYSTEMD_PATH="/etc/systemd/system/$RUNTIME_UNIT"
 RUNAS_SUDOERS_PATH="/etc/sudoers.d/smart-node-gateway-runas"
 
 # Credential wrapper. sudo logs the full environment; the wrapper is
-# what sudo actually calls. It reads the credential from the agent-runtime.env
-# file (root:smart-node-agents, mode 0640) and execs the real CLI binary, so
-# the token never appears in the journal.
+# what sudo actually calls. It takes the gateway's token from a stdin frame
+# and execs the real CLI binary, so no token appears in the journal. Agents
+# never hold the node credential (agent-runtime.env is root:smart-node 0640).
 WRAPPER_BIN="$INSTALL_DIR/claude-agent-wrapper"
 
 # Flint is optional. The installed binary must be a reviewed stdio build;
@@ -480,10 +480,9 @@ resolve_flint_path() {
 }
 
 # install_wrapper -- install the credential wrapper that sudo calls in place of
-# the CLI binary. The wrapper reads CLAUDE_CODE_OAUTH_TOKEN from
-# /etc/smart-node/agent-runtime.env (root:smart-node-agents, mode 0640) and
-# execs the real CLI, so the token never passes through sudo's environment
-# logger. Must run AFTER install_snapshot so $INSTALL_DIR exists.
+# the CLI binary. The wrapper takes the gateway's token from a stdin frame
+# and execs the real CLI, so no token passes through sudo's environment
+# logger; the node credential stays with the gateway. Must run AFTER install_snapshot so $INSTALL_DIR exists.
 install_wrapper() {
     local src="$SCRIPT_DIR/gateway-ops/claude-agent-wrapper"
     [[ -f "$src" ]] \
@@ -528,8 +527,8 @@ install_runas_sudoers() {
 #
 # Runas is the GROUP, so adding an agent needs no edit here, and root is not a
 # member of it. SETENV is required so non-credential env vars from the gateway
-# are preserved; the credential itself is NOT in the preserved set -- it is
-# read from the agent-runtime.env file by the wrapper.
+# are preserved; the token itself is NOT in the preserved set -- it travels
+# in the wrapper's stdin frame.
 Defaults:$SERVICE_USER !requiretty
 $SERVICE_USER ALL=(%$SMART_NODE_AGENT_GROUP) NOPASSWD:SETENV: $WRAPPER_BIN, /usr/bin/kill
 EOF
@@ -562,12 +561,10 @@ render_unit_env() {
     CLI_ABS_PATH="${CLI_ABS_PATH:-$(resolve_cli_path)}"
     [[ -n "$CLI_ABS_PATH" ]] || CLI_ABS_PATH="/usr/local/bin/claude"
     cat <<EOF
-# The node's LLM credential (CLAUDE_CODE_OAUTH_TOKEN) lives in agent-runtime.env.
-# The gateway itself no longer reads this for spawned agents -- the credential
-# wrapper reads it directly as the target agent user, so the token never appears
-# in sudo's environment log. The EnvironmentFile is kept Optional (-) and
-# still loaded so the gateway's OWN Anthropic egress (non-sudo path) continues to
-# work.
+# The node's LLM credential (CLAUDE_CODE_OAUTH_TOKEN) lives in agent-runtime.env
+# (root:smart-node 0640). Only the gateway reads it: its door uses it for the
+# model calls it relays, and agents get a token of the gateway instead. Optional
+# (-) because a headless install defers the LLM login.
 EnvironmentFile=-/etc/smart-node/agent-runtime.env
 # The core-api address, as a node contract. cli_claude.py refreshes an agent's
 # system prompt from core-api before every run; with no address that call failed
@@ -596,8 +593,8 @@ EnvironmentFile=-/etc/smart-node/mesh.env
 Environment=CLI_PATH=$CLI_ABS_PATH
 Environment=FLINT_PATH=$FLINT_ABS_PATH
 # Absolute path to the credential wrapper. The gateway calls this via
-# sudo in place of the CLI directly. The wrapper reads the credential from
-# /etc/smart-node/agent-runtime.env and execs the real CLI with it set.
+# sudo in place of the CLI directly. The wrapper takes the gateway's token
+# from its stdin frame and execs the real CLI with it set.
 Environment=CLI_AGENT_WRAPPER_PATH=$WRAPPER_BIN
 EOF
 }

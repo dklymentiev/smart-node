@@ -2,6 +2,7 @@
 Chat Completions, the call leaves as a Responses request with the plan's token, and the answer comes
 back as chat chunks, recorded like any other model call."""
 import asyncio
+import provider_address  # noqa: E402
 import json
 import os
 
@@ -56,7 +57,7 @@ def door(monkeypatch):
     monkeypatch.setattr(model_door, "_get_client",
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(up.handler)))
     monkeypatch.setattr(model_door, "record_call", recorded.append)
-    routes = {"flint-cli": relay.Route("flint-cli", relay.CHATGPT_BASE, "", chatgpt=True)}
+    routes = {"flint-cli": relay.Route("flint-cli", provider_address.base_url("openai"), "", chatgpt=True)}
     monkeypatch.setattr(relay, "_load_route", lambda provider: routes.get(provider))
     relay.forget_routes()
 

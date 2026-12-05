@@ -105,11 +105,6 @@ CONTEXT_HANDOFF_RETRY_COOLDOWN = float(os.getenv("CONTEXT_HANDOFF_RETRY_COOLDOWN
 CONTEXT_HANDOFF_RETRY_GROWTH = float(os.getenv("CONTEXT_HANDOFF_RETRY_GROWTH", "1.15"))
 SKIP_PERMISSIONS = os.getenv("SKIP_PERMISSIONS", "false").lower() == "true"
 
-# The gateway relays every model call of an agent's Claude Code process and
-# hands the process a token of its own instead of the node credential
-# (anthropic_relay.py). Off, the process carries the credential itself and
-# calls the provider directly, as before.
-MODEL_RELAY = os.getenv("MODEL_RELAY", "true").lower() == "true"
 CLI_DEFAULT_CWD = os.getenv("CLI_DEFAULT_CWD", "/opt/smart-node/scratch")
 
 # ---------------------------------------------------------------------------
@@ -232,7 +227,6 @@ WRAPPER_PATH = Path(os.getenv("CLI_AGENT_WRAPPER_PATH",
 
 # Anthropic
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY") or None
-ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 ANTHROPIC_DEFAULT_MODEL = "claude-3-haiku-20240307"
 
 # Gemini
@@ -241,7 +235,6 @@ GEMINI_DEFAULT_MODEL = "gemini-pro"
 
 # OpenRouter
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY") or None
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_DEFAULT_MODEL = "anthropic/claude-sonnet-4.5"
 
 # Model whitelist (allowed models per provider)

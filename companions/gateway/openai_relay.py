@@ -48,6 +48,7 @@ from fastapi.responses import JSONResponse
 import chatgpt_responses
 import db
 import model_door
+import provider_address
 import secrets_store
 from core_api_proof import service_headers
 from config import DOOR_URL
@@ -56,14 +57,14 @@ from model_door import Refused
 logger = logging.getLogger("gateway.openai_relay")
 router = APIRouter(prefix="/openai/v1", tags=["openai-relay"])
 
-# FLINT_PROVIDER -> (upstream base, the env_vars name of its key). Flint's own
-# defaults, config/providers.json.
+# FLINT_PROVIDER -> the env_vars name of its key. The provider's address is
+# its sn_config.providers row (provider_address).
 UPSTREAMS = {
-    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-    "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "openrouter": "OPENROUTER_API_KEY",
+    "openai": "OPENAI_API_KEY",
 }
 CHAT_PATH = "chat/completions"
-CHATGPT_BASE = "https://api.openai.com/v1"      # where a ChatGPT plan's sign-in is accepted
+CHATGPT_PROVIDER = "openai"             # a ChatGPT plan's sign-in is accepted at OpenAI's address
 CHATGPT_UPSTREAM = "chatgpt"            # the provider row's SN_FLINT_UPSTREAM that sends calls there
 
 
@@ -116,15 +117,17 @@ def _load_route(provider: str) -> Optional[Route]:
                     (provider,), fetch=True, as_dict=True)
     env = secrets_store.resolve_env((rows[0].get("env_vars") or {}) if rows else {})
     if (env.get("SN_FLINT_UPSTREAM") or "") == CHATGPT_UPSTREAM:
-        return Route(provider, CHATGPT_BASE, "", chatgpt=True)
-    upstream = UPSTREAMS.get(env.get("FLINT_PROVIDER") or "openrouter")
-    if not upstream:
+        return Route(provider, provider_address.base_url(CHATGPT_PROVIDER), "", chatgpt=True)
+    vendor = env.get("FLINT_PROVIDER") or "openrouter"
+    key_name = UPSTREAMS.get(vendor)
+    if not key_name:
         return None
-    base = upstream_of(env.get("FLINT_BASE_URL"), upstream[0])
-    key = env.get(upstream[1]) or ""
+    default = provider_address.base_url(vendor)
+    base = upstream_of(env.get("FLINT_BASE_URL"), default)
+    key = env.get(key_name) or ""
     if key.lower() == "none":
         key = ""
-    if not key and base == upstream[0]:
+    if not key and base == default:
         return None
     return Route(provider, base, key)
 
@@ -268,10 +271,11 @@ async def _relay_plan(request: Request, path: str, body: bytes, rec: dict):
     headers.pop("authorization", None)
     headers.pop("content-length", None)
     headers["authorization"] = "Bearer " + token
-    headers["host"] = "api.openai.com"
+    base = provider_address.base_url(CHATGPT_PROVIDER)
+    headers["host"] = urlsplit(base).netloc
     if not is_chat:
         return await model_door.forward(
-            request, CHATGPT_BASE + "/models", headers, b"", rec, Tally(), error_body, metered=False,
+            request, base + "/models", headers, b"", rec, Tally(), error_body, metered=False,
             translate=lambda status: chatgpt_responses.Translator(status, "", False, kind="models"))
     try:
         chat = json.loads(body)
@@ -283,7 +287,7 @@ async def _relay_plan(request: Request, path: str, body: bytes, rec: dict):
     headers["content-type"] = "application/json"
     model, stream_out = chat.get("model") or "", bool(chat.get("stream"))
     return await model_door.forward(
-        request, CHATGPT_BASE + "/responses", headers, json.dumps(sent).encode(), rec, Tally(), error_body, metered=True,
+        request, base + "/responses", headers, json.dumps(sent).encode(), rec, Tally(), error_body, metered=True,
         translate=lambda status: chatgpt_responses.Translator(status, model, stream_out))
 
 

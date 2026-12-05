@@ -152,7 +152,7 @@
 # their model credential and stop working in a way that looks like an LLM outage.
 /etc/smart-node/local                  root                 root               0700  tree  # node-local settings, loaded last by every smart-node unit; the release never writes inside (bootstrap/local-layer.sh)
 /etc/smart-node/permissions.local.list root                root               0644        # the node's own state paths; read by permissions.sh, may only add under /var/lib/smart-node or /srv
-/etc/smart-node/agent-runtime.env      root                 smart-node-agents  0640
+/etc/smart-node/agent-runtime.env      root                 smart-node         0640
 /opt/smart-node/scratch                smart-node-agent     smart-node-agents  2770  cover
 # The log root must be TRAVERSABLE by agents, or the cron log tree below is
 # unreachable no matter what its own mode says. 0751: everyone can pass

@@ -11,7 +11,26 @@ section below, and names the missing version when it stops.
 1.14.0 is the first public release. Earlier versions were developed privately
 and are not listed here.
 
-## [Unreleased]
+## [1.15.5] - 2026-12-03
+
+- Studio chat list: only a chat with unread messages has a bold title and its last line in full ink; a read one is plain with a muted line. Every title used to be bold, so every chat looked unread.
+
+- Studio chat: a message sent while the agent is still working on an earlier one no longer hides that work. The picked-up turn was dropped as soon as the page had a turn of its own, a queued one included, so the live bubble vanished while the agent kept working.
+
+- Studio chat: an agent's question asked during a new chat's first turn shows in the open chat as it arrives. The page had no last-seen mark for a chat without stored messages and skipped it until a reload.
+
+- Release gates: every planner read in `tools/release.sh` now fails the gate on an HTTP error. Pointed at the planner's own port, which refuses a read without its key, the scope gate reported "no scope items" and the pending-review gate passed on an empty answer. The usage says to read through core-api's `/api/planner`, the default.
+
+- Security: agents can no longer read the node's model credential. `/etc/smart-node/agent-runtime.env` is now `root:smart-node 0640` (it was readable by every agent account); only the gateway reads it. The relay of agents' model calls has no off switch any more (`MODEL_RELAY` removed), and the agent wrapper refuses to start without the gateway's token.
+
+- Where the gateway sends a provider's API calls is now the node's setting, not
+  code. Each provider row in the database carries its address; a fresh node
+  gets the vendor's, an update never overwrites it, and the owner changes it on
+  the AI Gateway page (a router, a proxy, a local server). The gateway's own
+  clients for Anthropic, Google and OpenRouter, the Claude CLI's default
+  upstream, the OpenRouter fallback on a rate limit, and Flint's OpenAI and
+  OpenRouter upstreams all read it. A provider without an address fails with an
+  error that says where to set it.
 
 ## [1.15.4] - 2026-12-01
 

@@ -1636,6 +1636,18 @@
       ' input tokens · ' + (s.cache_entries != null ? s.cache_entries : '-') + ' sessions');
     var cBar = $('[data-field="cache-bar"]'); if (cBar) cBar.style.width = hp + '%';
 
+    // Where the gateway sends each provider's calls: the node's setting, changed here.
+    var addrBody = $('#aiAddrBody');
+    if (addrBody) {
+      var addrs = d.addresses || [];
+      addrBody.innerHTML = addrs.length ? addrs.map(function (a) {
+        return '<tr><td>' + escapeHtml(a.name || a.id) + ' <span style="color:var(--ink-mute)">' + escapeHtml(a.id) + '</span></td>' +
+          '<td style="font-family:\'JetBrains Mono\',ui-monospace,monospace;font-size:12px">' + escapeHtml(a.api_base_url) + '</td>' +
+          '<td><button type="button" class="btn-ghost" style="padding:5px 12px" data-addr="' + escapeAttr(a.id) +
+          '" data-url="' + escapeAttr(a.api_base_url) + '">Change</button></td></tr>';
+      }).join('') : '<tr><td colspan="3">No provider addresses.</td></tr>';
+    }
+
     var grid = $('#providerGrid');
     if (grid) {
       var provs = d.providers || [];
@@ -1881,7 +1893,7 @@
     gwMode = 'setkey'; gwPid = pid;
     setText($('#gwModalTitle'), 'Set API key · ' + pid);
     setText($('#gwModalStep'), 'Paste the provider API key. It is stored encrypted on this node and never shown again.');
-    gwShow('gwKeyWrap', true); gwShow('gwUrlWrap', false); gwShow('gwCodeWrap', false);
+    gwShow('gwKeyWrap', true); gwShow('gwAddrWrap', false); gwShow('gwUrlWrap', false); gwShow('gwCodeWrap', false);
     gwResult(''); var inp = $('#gwKeyInput'); if (inp) inp.value = '';
     var sub = $('#gwModalSubmit'); if (sub) { sub.textContent = 'Save'; sub.removeAttribute('hidden'); sub.disabled = false; }
     gwOpen(); if (inp) inp.focus();
@@ -1891,7 +1903,7 @@
     gwMode = 'connect'; gwPid = pid;
     setText($('#gwModalTitle'), 'Connect · ' + pid);
     setText($('#gwModalStep'), 'Requesting authorization URL…');
-    gwShow('gwKeyWrap', false); gwShow('gwUrlWrap', false); gwShow('gwCodeWrap', false);
+    gwShow('gwKeyWrap', false); gwShow('gwAddrWrap', false); gwShow('gwUrlWrap', false); gwShow('gwCodeWrap', false);
     gwResult(''); var code = $('#gwCodeInput'); if (code) code.value = '';
     var sub = $('#gwModalSubmit'); if (sub) { sub.textContent = 'Submit code'; sub.setAttribute('hidden', ''); sub.disabled = false; }
     gwOpen();
@@ -1910,6 +1922,34 @@
         if (code) code.focus();
       })
       .catch(function (e) { setText($('#gwModalStep'), 'Failed to start: ' + e.message); });
+  }
+
+  function openAddrModal(pid, url) {
+    gwMode = 'setaddr'; gwPid = pid;
+    setText($('#gwModalTitle'), 'Address · ' + pid);
+    setText($('#gwModalStep'), 'Where the gateway sends this provider\'s calls: the vendor, a router, a proxy or a local server.');
+    gwShow('gwKeyWrap', false); gwShow('gwAddrWrap', true); gwShow('gwUrlWrap', false); gwShow('gwCodeWrap', false);
+    gwResult(''); var inp = $('#gwAddrInput'); if (inp) inp.value = url || '';
+    var sub = $('#gwModalSubmit'); if (sub) { sub.textContent = 'Save'; sub.removeAttribute('hidden'); sub.disabled = false; }
+    gwOpen(); if (inp) inp.focus();
+  }
+
+  function gwSaveAddr() {
+    var inp = $('#gwAddrInput'); var val = (inp && inp.value || '').trim();
+    if (!/^https?:\/\/[^\s\/]+/.test(val)) { gwResult('<span style="color:#c93b3b">enter an http(s) address</span>'); return; }
+    var sub = $('#gwModalSubmit'); if (sub) sub.disabled = true;
+    gwResult('saving…');
+    fetch('/api/gateway/providers/' + encodeURIComponent(gwPid) + '/address',
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, credentials: 'same-origin',
+        body: JSON.stringify({ api_base_url: val }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; }); })
+      .then(function (o) {
+        if (!o.ok) throw new Error(snErr(o.status, o.j));
+        gwResult('<span style="color:#2e7d32">saved · the gateway uses it within a minute</span>');
+        aiReloadOnce();
+        setTimeout(gwClose, 700);
+      })
+      .catch(function (e) { gwResult('<span style="color:#c93b3b">save error: ' + e.message + '</span>'); if (sub) sub.disabled = false; });
   }
 
   function gwSaveKey() {
@@ -1982,10 +2022,15 @@
       if (act === 'clearkey') return gwClearKey(pid);
       if (act === 'connect') return openConnect(pid);
     });
+    var addrBody = $('#aiAddrBody');
+    if (addrBody) addrBody.addEventListener('click', function (e) {
+      var btn = e.target.closest && e.target.closest('button[data-addr]');
+      if (btn) openAddrModal(btn.getAttribute('data-addr'), btn.getAttribute('data-url'));
+    });
     var close = $('#gwModalClose'); if (close) close.addEventListener('click', gwClose);
     var cancel = $('#gwModalCancel'); if (cancel) cancel.addEventListener('click', gwClose);
     var scrim = $('#gwModalScrim'); if (scrim) scrim.addEventListener('click', function (e) { if (e.target === scrim) gwClose(); });
-    var sub = $('#gwModalSubmit'); if (sub) sub.addEventListener('click', function () { if (gwMode === 'setkey') gwSaveKey(); else gwSubmitCode(); });
+    var sub = $('#gwModalSubmit'); if (sub) sub.addEventListener('click', function () { if (gwMode === 'setkey') gwSaveKey(); else if (gwMode === 'setaddr') gwSaveAddr(); else gwSubmitCode(); });
     var codeInp = $('#gwCodeInput'); if (codeInp) codeInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') gwSubmitCode(); });
     var keyInp = $('#gwKeyInput'); if (keyInp) keyInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') gwSaveKey(); });
   }

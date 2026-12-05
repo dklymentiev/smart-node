@@ -499,16 +499,14 @@ def _ensure_agent_users(args: dict) -> dict:
 # on-store and on-demand without a confirm).
 # ---------------------------------------------------------------------------
 AGENT_ENV_TARGET = "/etc/smart-node/agent-runtime.env"
-# The AGENT group, not the service group.
+# The service group, not the agent group.
 #
-# This file is how an agent gets its model credential, and agents left the
-# service group when credentials moved to the agent group. Rendering
-# it root:smart-node made it unreadable to
-# every agent -- and the failure is silent: the wake runs, the CLI reports
-# "Not logged in", the agent exits 0 with an empty log, and it reads as an LLM
-# outage rather than a permission error. Service users that need it (the
-# gateway) are members of the agent group, so both sides can read it.
-AGENT_ENV_GROUP = "smart-node-agents"
+# The file holds the node's own model credential. Only the gateway reads it
+# (EnvironmentFile and config.credential_from_file); an agent's process gets a
+# token of the gateway instead and every model call passes the gateway's door.
+# Rendered for smart-node-agents it was readable by every agent account, and an
+# agent hunting for a key found it there (2026-12-01).
+AGENT_ENV_GROUP = "smart-node"
 GATEWAY_UNIT = "smart-node-gateway.service"
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 

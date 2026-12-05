@@ -70,15 +70,21 @@ stub("config", CLI_PATH="unused", FLINT_PATH="unused", FLINT_ENABLED=False,
      SKIP_PERMISSIONS=False, CLI_RUNAS_ENABLED=True, SUDO_PATH="unused",
      KILL_PATH="unused", STREAM_LIMIT=1024 * 1024, WRAPPER_PATH=str(wrapper),
      HOST="127.0.0.1", PORT=8000, DOOR_URL="http://127.0.0.1:8000",
-     RUNTIME_URL="http://127.0.0.1:8002", MODEL_RELAY=False,
+     RUNTIME_URL="http://127.0.0.1:8002",
      CLI_SESSION_TIMEOUT=3600, CLI_MAX_SESSIONS=10, CLI_QUEUE_TIMEOUT=1)
 sys.path.insert(0, str(gateway))
 cli = importlib.import_module("backends.cli_claude")
 manager_module = importlib.import_module("session_manager")
 manager_module.node_turn_bound_seconds = lambda: 600.0  # no registry DB in CLI fixture
+# An agent's process always gets a token of the gateway: no token store here.
+cli.model_tokens.issue = lambda *_a, **_k: "fixture-gateway-token"
+cli.anthropic_relay.relay_base_url = lambda: "http://127.0.0.1:8000/anthropic"
 
 PROMPT = "Private prompt sentinel\nnon-ASCII café\r\nquotes ' \" \\\n" + "large\n" * 20000
 MESSAGE = {"type": "user", "message": {"role": "user", "content": "first turn"}}
+_TOKEN = json.dumps({"ANTHROPIC_AUTH_TOKEN": "fixture-gateway-token",
+                     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000/anthropic"}).encode()
+TOKEN_FRAME = struct.pack("!Q", len(_TOKEN)) + _TOKEN
 
 FAKE_CLI = r'''#!/usr/bin/env python3
 import json, os, stat, sys
@@ -126,11 +132,8 @@ class PromptTransportTests(unittest.IsolatedAsyncioTestCase):
         self.fake_sudo = self.folder / "sudo"
         self.fake_sudo.write_text(FAKE_SUDO)
         self.fake_sudo.chmod(0o755)
-        cred = self.folder / "credential.env"
-        cred.write_text("ANTHROPIC_API_KEY=fixture-placeholder\n")
         self.env = {
             "PATH": os.environ["PATH"], "CLI_PATH": str(self.fake_cli),
-            "SMART_NODE_AGENT_ENV": str(cred),
             "AUDIT_FILE": str(self.folder / "audit.json"),
         }
         self.calls = []
@@ -192,7 +195,10 @@ class PromptTransportTests(unittest.IsolatedAsyncioTestCase):
                 os_user="agent-example", runtime="flint-cli",
             )
         result = await self.exchange(process, PROMPT)
-        self.assertEqual(result["env"]["OPENROUTER_API_KEY"], sentinel)
+        # Flint gets the gateway's token under the name it reads its key from, never the
+        # provider key itself
+        self.assertEqual(result["env"]["OPENROUTER_API_KEY"], "fixture-gateway-token")
+        self.assertNotIn(sentinel, json.dumps(result["env"]))
         audit = audit_file.read_text()
         self.assertNotIn(sentinel, audit)
         self.assertNotIn("Private prompt sentinel", audit)
@@ -248,13 +254,13 @@ class PromptTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrapper_consumes_only_frame_when_first_message_is_already_queued(self):
         process = await self.real_spawn(
-            str(wrapper), "--sn-system-prompt-stdin", "--print",
+            str(wrapper), "--sn-env-stdin", "--sn-system-prompt-stdin", "--print",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=self.env, limit=1024 * 1024,
         )
         payload = PROMPT.encode()
         output, error = await process.communicate(
-            struct.pack("!Q", len(payload)) + payload +
+            TOKEN_FRAME + struct.pack("!Q", len(payload)) + payload +
             (json.dumps(MESSAGE) + "\n").encode(),
         )
         self.assertEqual(process.returncode, 0, error.decode())
@@ -281,11 +287,11 @@ class PromptTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrapper_rejects_truncated_prompt_without_echoing_it(self):
         for data in (b"short", struct.pack("!Q", 9999) + b"private-payload"):
             process = await self.real_spawn(
-                str(wrapper), "--sn-system-prompt-stdin",
+                str(wrapper), "--sn-env-stdin", "--sn-system-prompt-stdin",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, env=self.env,
             )
-            output, error = await asyncio.wait_for(process.communicate(data), timeout=10)
+            output, error = await asyncio.wait_for(process.communicate(TOKEN_FRAME + data), timeout=10)
             self.assertNotEqual(process.returncode, 0)
             self.assertIn(b"incomplete system prompt frame", error)
             self.assertNotIn(b"private-payload", output + error)

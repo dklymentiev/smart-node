@@ -297,8 +297,13 @@ def ai_status(principal: Principal = Depends(get_principal)):
         # everywhere; the panel's card shows this on top with the slug as a
         # subtitle. A missing row keeps the slug as the name, so a newly plugged
         # backend is still named before this table knows about it.
-        cur.execute("SELECT slug, display_name FROM sn_config.providers")
-        display_name = {r["slug"]: r["display_name"] for r in cur.fetchall()}
+        cur.execute("SELECT slug, display_name, api_base_url FROM sn_config.providers ORDER BY display_name")
+        provider_rows = cur.fetchall()
+        display_name = {r["slug"]: r["display_name"] for r in provider_rows}
+        # Where the gateway sends each provider's API calls: the rows that have
+        # an address (a CLI provider's lives in its own env_vars).
+        addresses = [{"id": r["slug"], "name": r["display_name"], "api_base_url": r["api_base_url"]}
+                     for r in provider_rows if r["api_base_url"]]
 
     health = _gateway_health()
     gw_providers = (health or {}).get("providers") or {}
@@ -364,6 +369,7 @@ def ai_status(principal: Principal = Depends(get_principal)):
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "summary": summary,
         "providers": providers,
+        "addresses": addresses,
         "budgets": budgets,
         "sessions": sessions,
         "sessions_total": sessions_total,

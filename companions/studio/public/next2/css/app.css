@@ -2150,8 +2150,11 @@ a.ccard__btn { text-decoration: none; }
 .cs-rec__row.is-cur { background: var(--sn-surface-2); }
 .cs-rec__av { width: 32px; height: 32px; flex: 0 0 auto; }
 .cs-rec__t { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.cs-rec__t b { font: 600 13.5px/1.25 var(--sn-font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-rec__t b { font: 400 13.5px/1.25 var(--sn-font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cs-rec__t small { font-size: 12.5px; color: var(--sn-ink-mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* only an unread chat is bold, its last line in full ink; a read one stays plain */
+.cs-rec__row.is-unread .cs-rec__t b { font-weight: 600; }
+.cs-rec__row.is-unread .cs-rec__t small { color: var(--sn-ink); }
 .cs-rec__m { flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .cs-rec__m time { font-size: 11px; color: var(--sn-ink-faint); }
 /* the "..." takes the time's place on hover, as in the header's chat menu */

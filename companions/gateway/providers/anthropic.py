@@ -5,7 +5,7 @@ import json
 from typing import List, AsyncIterator
 from models import Message
 from providers.base import BaseProvider
-from config import ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_MODEL
+from config import ANTHROPIC_API_KEY, ANTHROPIC_DEFAULT_MODEL
 from sse_parser import SSEParser
 
 
@@ -21,7 +21,6 @@ class AnthropicProvider(BaseProvider):
     def __init__(self, api_key: str = None, model: str = None):
         self.api_key = api_key or ANTHROPIC_API_KEY
         self.model = model or ANTHROPIC_DEFAULT_MODEL
-        self.base_url = ANTHROPIC_BASE_URL
 
     def _headers(self):
         return {
@@ -44,7 +43,7 @@ class AnthropicProvider(BaseProvider):
 
         client = await self.get_client()
         response = await client.post(
-            f"{self.base_url}/messages",
+            f"{self.base_url}/v1/messages",
             headers=self._headers(),
             json={
                 "model": use_model,
@@ -83,7 +82,7 @@ class AnthropicProvider(BaseProvider):
 
         async with client.stream(
             "POST",
-            f"{self.base_url}/messages",
+            f"{self.base_url}/v1/messages",
             headers=self._headers(),
             json={
                 "model": use_model,
@@ -114,7 +113,7 @@ class AnthropicProvider(BaseProvider):
         try:
             client = await self.get_client()
             response = await client.post(
-                f"{self.base_url}/messages",
+                f"{self.base_url}/v1/messages",
                 headers=self._headers(),
                 json={
                     "model": self.model,

@@ -5,7 +5,7 @@ import json
 from typing import List, AsyncIterator
 from models import Message
 from providers.base import BaseProvider
-from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_DEFAULT_MODEL
+from config import OPENROUTER_API_KEY, OPENROUTER_DEFAULT_MODEL
 from secrets_store import get_provider_key
 from sse_parser import SSEParser
 
@@ -22,7 +22,6 @@ class OpenRouterProvider(BaseProvider):
     def __init__(self, api_key: str = None, model: str = None):
         self._explicit_key = api_key
         self.model = model or OPENROUTER_DEFAULT_MODEL
-        self.base_url = OPENROUTER_BASE_URL
 
     @property
     def api_key(self):

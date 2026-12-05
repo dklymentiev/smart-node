@@ -15,6 +15,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -178,6 +179,18 @@ class CliEnvPatch(BaseModel):
     env_vars: dict[str, str | None] = Field(default_factory=dict)
 
 
+class ProviderAddress(BaseModel):
+    api_base_url: str = Field(min_length=1, max_length=512)
+
+
+def valid_address(url: str) -> bool:
+    """An http(s) address with a host, no credentials in it, no whitespace."""
+    if any(c.isspace() for c in url):
+        return False
+    parts = urlsplit(url)
+    return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+
+
 def _require_session_owner(request: Request) -> Principal:
     """Node-wide provider configuration needs a signed-in human owner."""
     return require_session(_require_owner(request))
@@ -243,6 +256,32 @@ def patch_cli_env_vars(slug: str, payload: CliEnvPatch, request: Request):
             payload={"field": "env_vars", "changed_keys": changed, "removed_keys": removed},
         )
     return {"slug": slug, "env_vars": merged}
+
+
+@router.patch("/providers/{slug}/address", response_model=dict, dependencies=[Depends(requires("gateway_secrets.write"))])
+def set_provider_address(slug: str, payload: ProviderAddress, request: Request):
+    """Where the gateway sends this provider's API calls (sn_config.providers.api_base_url).
+    The gateway reads it within a minute; an update never overwrites it."""
+    owner = _require_session_owner(request)
+    url = payload.api_base_url.strip().rstrip("/")
+    if not valid_address(url):
+        raise HTTPException(status_code=400, detail="the address must be an http(s) URL with a host, without credentials")
+    with cursor(commit=True) as cur:
+        cur.execute("SELECT api_base_url FROM sn_config.providers WHERE slug = %s FOR UPDATE", (slug,))
+        row = cur.fetchone()
+        if row is None or not row["api_base_url"]:
+            raise HTTPException(status_code=404, detail=f"'{slug}' is not a provider the gateway calls by address")
+        cur.execute("UPDATE sn_config.providers SET api_base_url = %s WHERE slug = %s",
+                    (url, slug))
+        emit(
+            cur,
+            actor="user:" + owner.username,
+            event_type="config.changed",
+            entity_type="provider",
+            entity_id=slug,
+            payload={"field": "api_base_url", "from": row["api_base_url"], "to": url},
+        )
+    return {"slug": slug, "api_base_url": url}
 
 
 @router.post("/secrets", response_model=dict, dependencies=[Depends(requires("gateway_secrets.write"))])

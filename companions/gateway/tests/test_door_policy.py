@@ -44,7 +44,7 @@ def door(monkeypatch):
     monkeypatch.setattr(model_door, "_decide", decide)
     model_door.forget_policy()
     monkeypatch.setattr(anthropic_relay, "_load_route", lambda p: anthropic_relay.Route(
-        p, anthropic_relay.DEFAULT_UPSTREAM, {"CLAUDE_CODE_OAUTH_TOKEN": "node-oauth"}))
+        p, anthropic_relay.default_upstream(), {"CLAUDE_CODE_OAUTH_TOKEN": "node-oauth"}))
     anthropic_relay.forget_routes()
     monkeypatch.setattr(openai_relay, "_load_route", lambda p: openai_relay.Route(
         p, "https://openrouter.ai/api/v1", "provider-key"))

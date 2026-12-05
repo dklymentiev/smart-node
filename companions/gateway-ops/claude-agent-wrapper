@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
-"""claude-agent-wrapper -- read credential from env file, exec claude.
+"""claude-agent-wrapper -- exec claude for an agent with the gateway's token.
 
 Installed at /opt/smart-node/gateway/claude-agent-wrapper by gateway.sh.
 Called by sudo in place of the claude CLI for agent sessions.
 
-The gateway passes all claude CLI arguments to this wrapper.  The wrapper
-reads credentials from /etc/smart-node/agent-runtime.env, injects them into
-the environment, then execs the real claude binary. A system prompt is received
-as a length-framed stdin prefix and passed via an anonymous file descriptor:
-sudo must never see the prompt in arguments or environment variables.
+The gateway passes all claude CLI arguments to this wrapper. The process's
+model credential arrives in a length-framed stdin environment frame: a token
+of the gateway (ANTHROPIC_AUTH_TOKEN) and the gateway's address, so every
+model call of the agent passes the gateway's door. A system prompt is received
+the same way and passed via an anonymous file descriptor: sudo must never see
+the prompt or a token in arguments or environment variables.
+
+An agent never holds the node's own credential. It lives in
+/etc/smart-node/agent-runtime.env (root:smart-node 0640), which agent users
+cannot read; without a gateway token in the frame this wrapper refuses to start.
 
 CONSTRAINTS (all deliberate):
   os.execve -- not fork-and-wait, so no process is left holding the value
-  never log or print the credential value, only the file path on error
-  read the env file directly in Python -- never source it into a shell
-  fail loudly with the file path if the file is unreadable or the key absent
-
-The file /etc/smart-node/agent-runtime.env is root:smart-node-agents, mode
-0640.  Agent OS users are members of smart-node-agents, so the wrapper
-running as the target agent can read it.  The gateway (smart-node-gateway)
-cannot read it directly, which is intentional: nothing in the sudo-logged
-environment ever carries the token value.
+  never log or print a token value
+  fail loudly when the frame is missing or malformed
 """
 import os
 import json
@@ -28,8 +26,6 @@ import struct
 import sys
 from contextlib import nullcontext
 
-CRED_FILE = os.environ.get("SMART_NODE_AGENT_ENV",
-                           "/etc/smart-node/agent-runtime.env")
 CLAUDE_BIN = os.environ.get("CLI_PATH", "/usr/local/bin/claude")
 FLINT_BIN = os.environ.get("FLINT_PATH", "/usr/local/bin/flint")
 _CRED_KEYS = frozenset(("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"))
@@ -101,45 +97,11 @@ def _receive_flint_env() -> dict:
 def _fail(msg: str) -> None:
     """Print msg to stderr and exit non-zero.
 
-    Never include a credential value in msg -- only the file path and the
-    class of error.  A wrapper that fails silently (exits 0 with an empty
+    Never include a credential value in msg -- only the class of error.  A wrapper that fails silently (exits 0 with an empty
     credential) reproduces the outage this script is fixing.
     """
     print(f"claude-agent-wrapper: {msg}", file=sys.stderr)
     sys.exit(1)
-
-
-def _read_creds(path: str) -> dict:
-    """Read KEY=value lines from path and return only the credential keys.
-
-    Handles optional 'export ' prefix and single/double quoting.  Deliberate
-    narrow scope: only credential keys are extracted; every other variable in
-    that file belongs to the agent runtime and is not this script's business.
-    """
-    found: dict = {}
-    try:
-        with open(path) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("export "):
-                    line = line[7:].lstrip()
-                key, sep, value = line.partition("=")
-                if not sep or key not in _CRED_KEYS:
-                    continue
-                value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-                    value = value[1:-1]
-                if value:
-                    found[key] = value
-    except PermissionError:
-        _fail(f"cannot read {path}: permission denied")
-    except FileNotFoundError:
-        _fail(f"credential file not found: {path}")
-    except OSError as exc:
-        _fail(f"cannot read {path}: {exc}")
-    return found
 
 
 def main() -> None:
@@ -163,19 +125,15 @@ def main() -> None:
             _fail("FLINT_PATH must be absolute")
     else:
         frame = _receive_flint_env() if receives_env else {}
-        if frame.get("ANTHROPIC_AUTH_TOKEN"):
-            # The gateway relays this process's model calls. Its token is the
-            # only credential the process holds; the node's stays on disk.
-            for key in _CRED_KEYS:
-                env.pop(key, None)
-            env.update(frame)
-        else:
-            env.update(frame)
-            creds = _read_creds(CRED_FILE)
-            if not creds:
-                _fail(f"no credential key (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY) "
-                      f"found in {CRED_FILE}")
-            env.update(creds)
+        if not frame.get("ANTHROPIC_AUTH_TOKEN"):
+            # The gateway relays every model call of an agent; its token is the
+            # only credential the process may hold. The node's stays with the
+            # gateway (every agent could read it from disk).
+            _fail("no gateway token in the environment frame; an agent's model "
+                  "calls go through the gateway")
+        for key in _CRED_KEYS:
+            env.pop(key, None)
+        env.update(frame)
         binary = CLAUDE_BIN
 
     receives_prompt = _PROMPT_STDIN_FLAG in args

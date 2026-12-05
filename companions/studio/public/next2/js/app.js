@@ -2849,7 +2849,10 @@ function dropDetached(id) {
 function syncDetachedTurn() {
   for (const id of Object.keys(_detached)) {
     const w = _deskWork[id];
-    const mine = deskTurns(id).some((t) => !t.detached && (t.state === 'running' || t.state === 'queued'));
+    // this page's own message took over only once it RUNS: a message queued behind the
+    // work this page picked up must leave that work on screen (owner, 2026-12-01: he
+    // wrote again while the agent worked, and its bubble vanished while it went on)
+    const mine = deskTurns(id).some((t) => !t.detached && (t.state === 'running' || t.state === 'stopping'));
     if (id !== activeId || !w || !w.in_progress || mine) dropDetached(id);
   }
   const id = activeId;
@@ -3275,12 +3278,16 @@ async function refreshOpenChat() {
   const id = activeId;
   if (!id) return;
   const since = _histLast[id];
-  if (since == null || _threadFor !== id) {
+  if (_threadFor !== id || (since == null && !hasTurns(id))) {
     if (!hasTurns(id)) { loadHistory(id); }
     return;
   }
+  // No mark yet: the chat had no stored message when it was drawn (a new chat).
+  // Read it from the start, or a card written during its first turn (an agent's
+  // question) stays unseen until a reload (2026-12-01).
   try {
-    const r = await fetch('/api/desks/' + encodeURIComponent(id) + '/history?after=' + encodeURIComponent(since),
+    const r = await fetch('/api/desks/' + encodeURIComponent(id) + '/history'
+      + (since == null ? '' : '?after=' + encodeURIComponent(since)),
       { headers: { Accept: 'application/json' } });
     if (!r.ok) return;
     const fresh = ((await r.json()).messages) || [];

@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from typing import AsyncIterator, List
 import httpx
 from models import Message
+import provider_address
 
 
 class BaseProvider(ABC):
@@ -16,6 +17,17 @@ class BaseProvider(ABC):
     # door: it is kept live and recorded in sn_core.model_calls like an
     # agent's own call.
     door_name: str = None
+    _explicit_base_url: str = None
+
+    @property
+    def base_url(self) -> str:
+        # The node's configured address for this provider (provider_address);
+        # one set on the instance wins (tests point it at a local server).
+        return self._explicit_base_url or provider_address.base_url(self.door_name)
+
+    @base_url.setter
+    def base_url(self, url: str):
+        self._explicit_base_url = url
 
     def door_format(self):
         return None

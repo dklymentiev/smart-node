@@ -1,5 +1,5 @@
-"""The credential wrapper with a gateway token: the node credential never
-enters the agent's process, and without a frame the old path still works."""
+"""The credential wrapper: an agent's process holds only the gateway's token,
+never the node credential, and without that token it does not start."""
 import json
 import os
 from pathlib import Path
@@ -51,22 +51,20 @@ class RelayWrapperTest(unittest.TestCase):
             self.assertIsNone(seen["ANTHROPIC_API_KEY"])
             self.assertEqual(seen["args"], ["--print"])   # the frame flag is consumed
 
-    def test_without_a_frame_the_credential_file_is_read_as_before(self):
+    def test_without_a_frame_it_refuses_and_reads_no_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = self._run(tmp, ["--print"], b"", cred_file_text="CLAUDE_CODE_OAUTH_TOKEN=from-file\n")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            seen = json.loads(r.stdout)
-            self.assertEqual(seen["CLAUDE_CODE_OAUTH_TOKEN"], "from-file")
-            self.assertIsNone(seen["ANTHROPIC_AUTH_TOKEN"])
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(b"no gateway token", r.stderr)
+            self.assertEqual(r.stdout, b"")
 
-    def test_a_frame_without_a_token_falls_back_to_the_file(self):
+    def test_a_frame_without_a_token_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             frame = json.dumps({"SN_AGENT_SLUG": "agent-b"}).encode()
             r = self._run(tmp, ["--sn-env-stdin"], _frame(frame),
                           cred_file_text="ANTHROPIC_API_KEY=key-from-file\n")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            seen = json.loads(r.stdout)
-            self.assertEqual(seen["ANTHROPIC_API_KEY"], "key-from-file")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(b"no gateway token", r.stderr)
 
     def test_a_frame_with_a_foreign_variable_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

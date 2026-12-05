@@ -50,7 +50,7 @@ def door(monkeypatch):
     monkeypatch.setattr(model_door, "_get_client",
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(up.handler)))
     monkeypatch.setattr(model_door, "record_call", recorded.append)
-    routes = {"claude-cli": relay.Route("claude-cli", relay.DEFAULT_UPSTREAM,
+    routes = {"claude-cli": relay.Route("claude-cli", relay.default_upstream(),
                                         {"CLAUDE_CODE_OAUTH_TOKEN": "node-oauth-secret"})}
     monkeypatch.setattr(relay, "_load_route", lambda provider: routes[provider])
     relay.forget_routes()
@@ -60,7 +60,7 @@ def door(monkeypatch):
     model_door.forget_policy()
     monkeypatch.setattr(relay, "FALLBACK_PROVIDER", "openrouter")
     monkeypatch.setattr(relay, "FALLBACK_MODEL", "vendor/fallback-model")
-    monkeypatch.setattr(secrets_store, "get_provider_key", lambda provider: "or-key-secret")
+    monkeypatch.setattr(relay.secrets_store, "get_provider_key", lambda provider: "or-key-secret")
     app = FastAPI()
     app.include_router(relay.router)
     yield TestClient(app), up, recorded
@@ -124,7 +124,7 @@ def test_without_a_fallback_model_the_limit_is_relayed_as_it_is(door, monkeypatc
 
 def test_a_missing_openrouter_key_ends_the_call_as_a_named_502(door, monkeypatch):
     client, up, recorded = door
-    monkeypatch.setattr(secrets_store, "get_provider_key", lambda provider: None)
+    monkeypatch.setattr(relay.secrets_store, "get_provider_key", lambda provider: None)
     r = _call(client)
     assert r.status_code == 502
     assert up.openrouter == []
@@ -134,7 +134,7 @@ def test_a_missing_openrouter_key_ends_the_call_as_a_named_502(door, monkeypatch
 def test_an_open_breaker_with_no_key_is_a_503_not_a_call_to_anthropic(door, monkeypatch):
     client, up, recorded = door
     relay.open_fallback()
-    monkeypatch.setattr(secrets_store, "get_provider_key", lambda provider: None)
+    monkeypatch.setattr(relay.secrets_store, "get_provider_key", lambda provider: None)
     r = _call(client)
     assert r.status_code == 503
     assert up.anthropic == [] and up.openrouter == []

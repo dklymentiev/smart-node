@@ -95,6 +95,8 @@ class Message:
         self.role, self.content, self.tool_calls = role, content, tool_calls
         self.tool_call_id, self.name = tool_call_id, name
 class BaseProvider:
+    # The real one reads the address from sn_config.providers.
+    base_url = "https://generativelanguage.googleapis.com/v1beta"
     async def get_client(self): return self._client
     # The real one turns a caller's limit into an httpx timeout; the stub client
     # takes whatever it is given, so passing the number through is enough.

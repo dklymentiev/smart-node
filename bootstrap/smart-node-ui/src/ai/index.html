@@ -134,6 +134,16 @@
     </div>
   </section>
 
+  <section class="provider-grid-wrap">
+    <div class="section-label">provider addresses</div>
+    <div class="table-wrap">
+      <table class="events-table" id="aiAddrTable">
+        <thead><tr><th>Provider</th><th>Address</th><th></th></tr></thead>
+        <tbody id="aiAddrBody"></tbody>
+      </table>
+    </div>
+  </section>
+
 
   <section class="ai-budgets-wrap">
     <div class="section-label">budgets</div>
@@ -226,6 +236,13 @@
         <div class="form-row">
           <label for="gwKeyInput">API key <small>stored encrypted on this node, never shown again</small></label>
           <input type="password" id="gwKeyInput" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+
+      <div id="gwAddrWrap" hidden>
+        <div class="form-row">
+          <label for="gwAddrInput">Address <small>http(s), the gateway uses it within a minute</small></label>
+          <input type="url" id="gwAddrInput" autocomplete="off" spellcheck="false">
         </div>
       </div>
 

@@ -108,16 +108,14 @@ done
 # an LLM outage. These probes are as load-bearing as the negative ones.
 for u in $AGENTS; do
     slug="${u#agent-}"
-    # Absent is NOT a permission failure: a headless install defers the LLM
-    # login, so the file is legitimately missing on a fresh node (validate.sh
-    # raises its own advisory for that). Only an EXISTING credential the agent
-    # cannot read is the lock-out this check exists to catch.
+    # The node's model credential is the gateway's alone: an agent's
+    # process gets a token of the gateway, so reading the file is a leak.
     if [ ! -e /etc/smart-node/agent-runtime.env ]; then
-        skip "$u model credential (agent-runtime.env absent -- LLM login deferred)"
+        skip "$u node credential (agent-runtime.env absent -- LLM login deferred)"
     elif sudo -n -u "$u" test -r /etc/smart-node/agent-runtime.env 2>/dev/null; then
-        chk 1 "$u can read its model credential"
+        chk 0 "$u cannot read the node credential -- it CAN, agent-runtime.env must be root:smart-node 0640"
     else
-        chk 0 "$u can read its model credential -- LOCKED OUT, it will look like an LLM outage"
+        chk 1 "$u cannot read the node credential"
     fi
     for sub in logs state; do
         d="/srv/agents/$slug/$sub"

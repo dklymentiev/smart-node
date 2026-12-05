@@ -16,6 +16,7 @@ EXPECTED = {
     ("GET", "/api/gateway/cli/{slug}/env-vars"): ("gateway_secrets.read", False),
     ("PATCH", "/api/gateway/cli/{slug}/env-vars"): ("gateway_secrets.write", False),
     ("POST", "/api/gateway/secrets"): ("gateway_secrets.write", False),
+    ("PATCH", "/api/gateway/providers/{slug}/address"): ("gateway_secrets.write", False),
     ("POST", "/api/gateway/secrets/delete"): ("gateway_secrets.write", False),
     ("POST", "/api/gateway/cli/{slug}/credential"): ("gateway_secrets.write", False),
     ("POST", "/api/gateway/cli/{slug}/login/start"): ("gateway_secrets.write", False),

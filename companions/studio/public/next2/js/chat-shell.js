@@ -127,7 +127,7 @@
       });
     }
     if (box.parentElement !== tabsEl || tabsEl.lastElementChild !== box) tabsEl.appendChild(box);
-    const html = recentRows().map((r) => `<button type="button" class="cs-rec__row${r.d.id === activeId ? ' is-cur' : ''}" data-open="${esc(r.d.id)}">`
+    const html = recentRows().map((r) => `<button type="button" class="cs-rec__row${r.d.id === activeId ? ' is-cur' : ''}${r.unread ? ' is-unread' : ''}" data-open="${esc(r.d.id)}">`
       + `${deskIsSystem(r.d) ? sysAv('cs-rec__av') : avHtml(r.slug, 'cs-rec__av')}<span class="cs-rec__t"><b>${esc(r.d.title || 'Chat')}</b>`
       // the avatar says whose chat it is; a name here read as part of the message
       + `<small>${esc(r.last)}</small></span>`

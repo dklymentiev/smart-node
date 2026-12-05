@@ -372,9 +372,8 @@ The gateway puts itself on that path (`anthropic_relay.py`):
   stop reason, tool_use names, outcome, duration.
 
 The token is revoked when the process ends (reclaim or exit) and, all of
-them, when the runtime starts or stops. `MODEL_RELAY=false` in the runtime's
-environment turns the relay off; processes then carry the credential and
-call the provider directly, as before.
+them, when the runtime starts or stops. There is no switch to turn the relay
+off: an agent's process never holds the node credential.
 
 Both entrances are thin: `model_door.py` holds what every model call passes
 (the token looked up, the call forwarded, `model_calls` and `model_calls_live`

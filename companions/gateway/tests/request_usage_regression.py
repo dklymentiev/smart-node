@@ -64,7 +64,7 @@ stub("config", CLI_PATH="unused", FLINT_PATH="unused", FLINT_ENABLED=False,
      SKIP_PERMISSIONS=False, CLI_RUNAS_ENABLED=False, SUDO_PATH="unused",
      KILL_PATH="unused", STREAM_LIMIT=1024 * 1024, WRAPPER_PATH="unused",
      HOST="127.0.0.1", PORT=8000, DOOR_URL="http://127.0.0.1:8000",
-     RUNTIME_URL="http://127.0.0.1:8002", MODEL_RELAY=False,
+     RUNTIME_URL="http://127.0.0.1:8002",
      CONTEXT_HANDOFF_RETRY_COOLDOWN=60, CONTEXT_HANDOFF_RETRY_GROWTH=1.2)
 sys.path.insert(0, str(gateway))
 cli = importlib.import_module("backends.cli_claude")

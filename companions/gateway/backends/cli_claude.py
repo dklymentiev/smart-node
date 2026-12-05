@@ -54,7 +54,6 @@ from config import (
     WRAPPER_PATH,
 )
 from turn_limits import turn_limit_seconds
-from config import MODEL_RELAY
 
 # Names a runtime reads its instructions from (core-api agent_fs.INSTRUCTION_FILES).
 AGENT_INSTRUCTION_FILES = ("CLAUDE.md", "FLINT.md", "AGENTS.md")
@@ -1369,7 +1368,7 @@ async def _spawn(model_suffix: str,
     # Agent identity for tool attribution (planner CLI Remote-User etc.),
     # derived from the agent's own dir /srv/agents/<slug> -- runtime, not prompt.
     _inject_agent_slug(env, cwd)
-    if is_flint and MODEL_RELAY:
+    if is_flint:
         _relay_flint(env, session_id, os_user, model_suffix, provider or runtime)
 
     if os_user:
@@ -1403,21 +1402,20 @@ async def _spawn(model_suffix: str,
         else:
             for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
                 env.pop(k, None)
-            if MODEL_RELAY:
-                # The process gets a token of the gateway instead of the node
-                # credential, and the door as its API endpoint, so every
-                # model call of the agent passes the one door and is recorded.
-                # The token is stored as a digest (sn_core.model_tokens): the
-                # door that checks it is another process.
-                # Both travel over the private stdin frame, like Flint's key:
-                # sudo logs its environment, the pipe is not logged.
-                env.pop("ANTHROPIC_BASE_URL", None)
-                framed_env = {
-                    "ANTHROPIC_AUTH_TOKEN": model_tokens.issue(
-                        session_id, env.get("SN_AGENT_SLUG"), os_user, model_suffix,
-                        provider=provider or runtime),
-                    "ANTHROPIC_BASE_URL": anthropic_relay.relay_base_url(),
-                }
+            # The process gets a token of the gateway instead of the node
+            # credential, and the door as its API endpoint, so every
+            # model call of the agent passes the one door and is recorded.
+            # The token is stored as a digest (sn_core.model_tokens): the
+            # door that checks it is another process.
+            # Both travel over the private stdin frame, like Flint's key:
+            # sudo logs its environment, the pipe is not logged.
+            env.pop("ANTHROPIC_BASE_URL", None)
+            framed_env = {
+                "ANTHROPIC_AUTH_TOKEN": model_tokens.issue(
+                    session_id, env.get("SN_AGENT_SLUG"), os_user, model_suffix,
+                    provider=provider or runtime),
+                "ANTHROPIC_BASE_URL": anthropic_relay.relay_base_url(),
+            }
         preserve = sorted(k for k in env
                           if k not in ("HOME", "USER", "LOGNAME", "SHELL"))
         # Replace CLI_PATH with WRAPPER_PATH as the sudoed binary. The wrapper

@@ -209,14 +209,20 @@ UPDATE sn_config.cli_providers SET instructions_file = 'FLINT.md'
 -- so a newly plugged backend is visible on day one even before this seed is
 -- updated.
 -- ----------------------------------------------------------------------
-INSERT INTO sn_config.providers (slug, display_name) VALUES
-  ('claude-cli', 'Anthropic'),
-  ('flint-cli',  'Flint'),
-  ('gemini',     'Google'),
-  ('openai',     'OpenAI'),
-  ('openrouter', 'OpenRouter'),
-  ('replicate',  'Replicate')
-ON CONFLICT (slug) DO NOTHING;
+-- api_base_url is the vendor's address, written once: an existing row gets it
+-- only while it has none, so an address the owner set survives every update.
+-- anthropic is the gateway's own Anthropic API client (and the Claude CLI's
+-- default upstream); claude-cli is the CLI provider.
+INSERT INTO sn_config.providers (slug, display_name, api_base_url) VALUES
+  ('anthropic',  'Anthropic API', 'https://api.anthropic.com'),
+  ('claude-cli', 'Anthropic',     NULL),
+  ('flint-cli',  'Flint',         NULL),
+  ('gemini',     'Google',        'https://generativelanguage.googleapis.com/v1beta'),
+  ('openai',     'OpenAI',        'https://api.openai.com/v1'),
+  ('openrouter', 'OpenRouter',    'https://openrouter.ai/api/v1'),
+  ('replicate',  'Replicate',     NULL)
+ON CONFLICT (slug) DO UPDATE SET api_base_url = EXCLUDED.api_base_url
+  WHERE sn_config.providers.api_base_url IS NULL AND EXCLUDED.api_base_url IS NOT NULL;
 
 -- ----------------------------------------------------------------------
 -- Chat models offered in the panel. This table was NEVER seeded, so a fresh

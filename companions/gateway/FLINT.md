@@ -51,8 +51,8 @@ new to the node has to be added to the wrapper before it is set on the row.
 
 ## Model calls pass the gateway
 
-Flint calls the model through the door, as Claude Code does (`MODEL_RELAY`,
-on by default). At spawn the runtime takes the provider key out of Flint's
+Flint calls the model through the door, as Claude Code does (always; there
+is no switch). At spawn the runtime takes the provider key out of Flint's
 environment and puts a gateway token (`model_tokens.py`) under the name Flint
 reads its key from, with `FLINT_BASE_URL` set to the door:
 

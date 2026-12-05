@@ -52,6 +52,7 @@ from fastapi.responses import JSONResponse
 import db
 import model_door
 import model_tokens
+import provider_address
 import secrets_store
 from config import DOOR_URL
 from model_door import Refused
@@ -59,8 +60,9 @@ from model_door import Refused
 logger = logging.getLogger("gateway.anthropic_relay")
 router = APIRouter(prefix="/anthropic", tags=["anthropic-relay"])
 
-UPSTREAM_HOST = os.environ.get("ANTHROPIC_UPSTREAM_HOST", "api.anthropic.com")
-DEFAULT_UPSTREAM = "https://" + UPSTREAM_HOST
+# The providers row whose address is the upstream of a CLI provider that names
+# none, as the CLI itself would call Anthropic without ANTHROPIC_BASE_URL.
+VENDOR = "anthropic"
 CLI_PROVIDER = "claude-cli"
 CREDENTIAL_KEYS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 OAUTH_BETA = "oauth-2025-04-20"
@@ -105,6 +107,10 @@ def reset_fallback() -> None:
         _FALLBACK_UNTIL = 0.0
 
 
+def default_upstream() -> str:
+    return provider_address.base_url(VENDOR)
+
+
 def _fallback_target(url: str, headers: dict, body: bytes) -> tuple:
     """(url, headers, body) of the same call on the fallback: the model replaced, the OAuth
     credential and its beta flag left behind, the provider's key put in."""
@@ -116,7 +122,8 @@ def _fallback_target(url: str, headers: dict, body: bytes) -> tuple:
     payload = json.loads(body)
     payload["model"] = FALLBACK_MODEL
     out = dict(headers)
-    out["host"] = "openrouter.ai"
+    base = provider_address.base_url(FALLBACK_PROVIDER)
+    out["host"] = urlsplit(base).netloc
     out.pop("authorization", None)
     out["x-api-key"] = key
     betas = [b.strip() for b in (out.get("anthropic-beta") or "").split(",")
@@ -125,8 +132,10 @@ def _fallback_target(url: str, headers: dict, body: bytes) -> tuple:
         out["anthropic-beta"] = ",".join(betas)
     else:
         out.pop("anthropic-beta", None)
-    path = urlsplit(url).path
-    return ("https://openrouter.ai/api" + path, out,
+    # The fallback's address names its API version (.../v1); the call keeps
+    # only what follows the version in its own path (messages).
+    path = urlsplit(url).path.split("/v1/", 1)[-1]
+    return (base + "/" + path, out,
             json.dumps(payload, separators=(",", ":")).encode("utf-8"))
 
 
@@ -159,7 +168,7 @@ class Route:
 
     @property
     def is_default(self) -> bool:
-        return self.base_url == DEFAULT_UPSTREAM
+        return not self.base_url or self.base_url == default_upstream()
 
 
 _ROUTES: dict = {}                      # provider -> (Route, monotonic time)
@@ -172,13 +181,13 @@ def upstream_of(base_url: Optional[str]) -> str:
     otherwise send the door's calls back to the door."""
     base = (base_url or "").strip().rstrip("/")
     if not base:
-        return DEFAULT_UPSTREAM
+        return default_upstream()
     parts = urlsplit(base)
     if parts.scheme not in ("http", "https") or not parts.netloc:
-        logger.warning("ANTHROPIC_BASE_URL %r is not an http(s) URL; using %s", base, DEFAULT_UPSTREAM)
-        return DEFAULT_UPSTREAM
+        logger.warning("ANTHROPIC_BASE_URL %r is not an http(s) URL; using the anthropic address", base)
+        return default_upstream()
     if parts.netloc == urlsplit(DOOR_URL).netloc:
-        return DEFAULT_UPSTREAM
+        return default_upstream()
     return base
 
 
@@ -205,7 +214,7 @@ async def route_for(provider: Optional[str]) -> Route:
         if hit:
             _ROUTES[provider] = (hit[0], time.monotonic() - ROUTE_TTL + 10.0)
             return hit[0]
-        route = Route(provider, DEFAULT_UPSTREAM)      # refused below: no credential
+        route = Route(provider, "")      # refused below: no address, no credential
     return route
 
 

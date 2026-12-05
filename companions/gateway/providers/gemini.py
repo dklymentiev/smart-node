@@ -107,7 +107,6 @@ class GeminiProvider(BaseProvider):
     def __init__(self, api_key: str = None, model: str = None):
         self._explicit_key = api_key
         self.model = model or GEMINI_DEFAULT_MODEL
-        self.base_url = "https://generativelanguage.googleapis.com/v1beta"
 
     @property
     def api_key(self):

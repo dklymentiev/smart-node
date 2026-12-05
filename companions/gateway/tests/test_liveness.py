@@ -34,7 +34,7 @@ def door(monkeypatch):
     monkeypatch.setattr(model_door, "live_touch", lambda rid, n: log.append(("touch", rid, n)))
     monkeypatch.setattr(model_door, "live_end", lambda rid: log.append(("end", rid)))
     monkeypatch.setattr(model_door, "record_call", lambda rec: log.append(("record", rec["id"], rec["outcome"])))
-    routes_ = {"claude-cli": relay.Route("claude-cli", relay.DEFAULT_UPSTREAM,
+    routes_ = {"claude-cli": relay.Route("claude-cli", relay.default_upstream(),
                                          {"CLAUDE_CODE_OAUTH_TOKEN": "node-oauth-secret"})}
     monkeypatch.setattr(relay, "_load_route", lambda provider: routes_[provider])
     relay.forget_routes()

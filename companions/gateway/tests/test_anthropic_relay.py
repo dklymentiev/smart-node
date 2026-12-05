@@ -52,7 +52,7 @@ def door(monkeypatch):
     monkeypatch.setattr(model_door, "_get_client",
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(up.handler)))
     monkeypatch.setattr(model_door, "record_call", recorded.append)
-    routes = {"claude-cli": relay.Route("claude-cli", relay.DEFAULT_UPSTREAM,
+    routes = {"claude-cli": relay.Route("claude-cli", relay.default_upstream(),
                                         {"CLAUDE_CODE_OAUTH_TOKEN": "node-oauth-secret"})}
     monkeypatch.setattr(relay, "_load_route", lambda provider: routes[provider])
     relay.forget_routes()
@@ -82,7 +82,7 @@ def test_token_is_swapped_for_the_node_credential_and_the_call_recorded(door):
     assert sent.headers["authorization"] == "Bearer node-oauth-secret"
     assert "oauth-2025-04-20" in sent.headers["anthropic-beta"]
     assert "fine-grained-tool-streaming-2025-05-14" in sent.headers["anthropic-beta"]
-    assert sent.url.host == relay.UPSTREAM_HOST and sent.url.path == "/v1/messages"
+    assert sent.url.host == "api.anthropic.com" and sent.url.path == "/v1/messages"
     rec = recorded[0]
     assert rec["auth"] == "token" and rec["agent"] == "agent-b" and rec["outcome"] == "ok"
     assert rec["session_id"] == "11111111-1111-1111-1111-111111111111"
@@ -148,7 +148,7 @@ def test_a_token_store_that_is_down_answers_503_not_passthru(door):
 
 def test_without_a_node_credential_the_token_call_is_refused(door, monkeypatch):
     client, up, recorded, _ = door
-    monkeypatch.setattr(relay, "_load_route", lambda provider: relay.Route(provider, relay.DEFAULT_UPSTREAM))
+    monkeypatch.setattr(relay, "_load_route", lambda provider: relay.Route(provider, relay.default_upstream()))
     relay.forget_routes()
     token = model_tokens.issue("s2", "agent-b", "agent-b", "opus")
     r = _messages(client, token)
@@ -190,7 +190,7 @@ def test_model_family():
 # cli_providers row its process runs under; the row's env_vars decide.
 # ---------------------------------------------------------------------------
 def _routes(monkeypatch, **routes):
-    table = {"claude-cli": relay.Route("claude-cli", relay.DEFAULT_UPSTREAM,
+    table = {"claude-cli": relay.Route("claude-cli", relay.default_upstream(),
                                        {"CLAUDE_CODE_OAUTH_TOKEN": "node-oauth-secret"})}
     table.update(routes)
     monkeypatch.setattr(relay, "_load_route", lambda provider: table[provider])
@@ -215,14 +215,14 @@ def test_the_nodes_own_processes_still_go_to_anthropic_with_its_credential(door)
     client, up, recorded, _ = door
     token = model_tokens.issue("s7", "agent-b", "agent-b", "opus")      # no provider: claude-cli
     assert _messages(client, token).status_code == 200
-    assert up.requests[0].url.host == relay.UPSTREAM_HOST
+    assert up.requests[0].url.host == "api.anthropic.com"
     assert up.requests[0].headers["authorization"] == "Bearer node-oauth-secret"
     assert recorded[0]["provider"] == "claude-cli"
 
 
 def test_a_provider_on_the_default_upstream_without_a_credential_is_refused(door, monkeypatch):
     client, up, recorded, _ = door
-    _routes(monkeypatch, **{"second-cli": relay.Route("second-cli", relay.DEFAULT_UPSTREAM)})
+    _routes(monkeypatch, **{"second-cli": relay.Route("second-cli", relay.default_upstream())})
     token = model_tokens.issue("s8", "agent-b", "agent-b", "opus", provider="second-cli")
     r = _messages(client, token)
     assert r.status_code == 403 and not up.requests
@@ -232,7 +232,7 @@ def test_a_provider_on_the_default_upstream_without_a_credential_is_refused(door
 
 def test_a_provider_with_its_own_credential_uses_it(door, monkeypatch):
     client, up, recorded, _ = door
-    _routes(monkeypatch, **{"second-cli": relay.Route("second-cli", relay.DEFAULT_UPSTREAM,
+    _routes(monkeypatch, **{"second-cli": relay.Route("second-cli", relay.default_upstream(),
                                                       {"ANTHROPIC_API_KEY": "second-key"})})
     token = model_tokens.issue("s8", "agent-b", "agent-b", "opus", provider="second-cli")
     assert _messages(client, token).status_code == 200
@@ -241,13 +241,13 @@ def test_a_provider_with_its_own_credential_uses_it(door, monkeypatch):
 
 
 def test_upstream_of_a_providers_base_url():
-    assert relay.upstream_of(None) == relay.DEFAULT_UPSTREAM
-    assert relay.upstream_of("") == relay.DEFAULT_UPSTREAM
+    assert relay.upstream_of(None) == relay.default_upstream()
+    assert relay.upstream_of("") == relay.default_upstream()
     assert relay.upstream_of("http://127.0.0.1:11434/") == "http://127.0.0.1:11434"
     assert relay.upstream_of("https://models.example/prefix") == "https://models.example/prefix"
-    assert relay.upstream_of("not a url") == relay.DEFAULT_UPSTREAM
+    assert relay.upstream_of("not a url") == relay.default_upstream()
     # a node that pointed the CLI at the door by this variable before the relay did it itself
-    assert relay.upstream_of(relay.DOOR_URL + "/anthropic") == relay.DEFAULT_UPSTREAM
+    assert relay.upstream_of(relay.DOOR_URL + "/anthropic") == relay.default_upstream()
 
 
 def test_the_route_is_read_from_the_providers_row(monkeypatch):
@@ -272,7 +272,7 @@ def test_the_route_is_read_from_the_providers_row(monkeypatch):
 def test_flint_on_anthropic_sends_its_token_as_x_api_key(door, monkeypatch):
     client, up, recorded, _ = door
     monkeypatch.setattr(relay, "_load_route", lambda provider: relay.Route(
-        provider, relay.DEFAULT_UPSTREAM, {"ANTHROPIC_API_KEY": "node-api-key"}))
+        provider, relay.default_upstream(), {"ANTHROPIC_API_KEY": "node-api-key"}))
     relay.forget_routes()
     token = model_tokens.issue("s8", "agent-b", "agent-b", "claude-sonnet-4-6", provider="flint-cli")
     r = client.post("/anthropic/v1/messages", headers={"x-api-key": token},
