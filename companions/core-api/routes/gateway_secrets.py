@@ -405,13 +405,24 @@ def _unreachable(e: Exception) -> str:
 
 def _ask(req, model: str | None = None) -> dict:
     """Send one request to a provider; on failure raise 400 with the reason in plain words."""
+    # Name ourselves. urllib's default agent ("Python-urllib/3.x") is on Cloudflare's
+    # bot list: it answers 403, error 1010, before the request reaches the model. Every
+    # Runpod proxy address sits behind Cloudflare, so a right key was refused as a
+    # wrong one (reader run 2026-12-13); curl, httpx and the OpenAI SDK pass.
+    if not req.has_header("User-agent"):
+        req.add_header("User-Agent", "smart-node")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        detail = e.read()[:300].decode(errors="replace")
+        raw = e.read()[:2000].decode(errors="replace")
+        detail = raw[:300]
         if detail.lstrip().startswith("<"):   # a web page, not an API answer: its markup says nothing
             detail = ""
+        # A proxy in front of the address refused us, not the model: saying "key" here
+        # sends the owner to re-type a key that was right all along.
+        if e.code == 403 and ("cloudflare" in raw.lower() or "error-1010" in raw.lower()):
+            raise HTTPException(status_code=400, detail="a proxy in front of the address refused the request (HTTP 403); the key was not checked")
         if e.code in (401, 403):
             raise HTTPException(status_code=400, detail="the address did not accept the key")
         if e.code == 404:

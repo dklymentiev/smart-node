@@ -11,6 +11,12 @@ section below, and names the missing version when it stops.
 1.14.0 is the first public release. Earlier versions were developed privately
 and are not listed here.
 
+## [1.15.6] - 2026-12-13
+
+- Install: a new node whose domain is its own private VPN zone (the `--name mynode --node-domain mynode.sn.vpn` form from the setup guide) gets its Studio again. The route gate read "the node's name resolves, `studio.<name>` does not" as a definitive no and dropped the Studio route, so the install ended with exit 6, "the Studio does not answer on this node". The host's `/etc/hosts` carries only the bare name, and the host does not ask the node's own DNS, which answers every name in that zone but only on the VPN. A name inside a zone the node's DNS answers is now treated as reachable: every VPN client resolves it, and only they use it.
+
+- AI setup: a model address behind Cloudflare connects. The check that runs when you enter a custom address and key (first-run page and AI Gateway) sent Python's default user agent, which Cloudflare refuses with 403 before the request reaches the model; every Runpod proxy address is behind Cloudflare. The 403 was reported as "the address did not accept the key", so a right key looked wrong. The check now names itself, and a 403 from Cloudflare says a proxy refused the request and the key was not checked.
+
 ## [1.15.5] - 2026-12-03
 
 - Studio chat list: only a chat with unread messages has a bold title and its last line in full ink; a read one is plain with a muted line. Every title used to be bold, so every chat looked unread.

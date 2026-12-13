@@ -1008,6 +1008,21 @@ public_route_eligible() {
     fi
     [[ "${SMART_NODE_ROUTE_REQUIRE_DNS:-1}" == "1" ]] || return 0
     getent ahosts "$host" >/dev/null 2>&1 && return 0
+    # A name inside the zone this node's own dnsmasq answers (A6 writes
+    # address=/<node fqdn>/10.88.0.1 for every name under it) resolves for
+    # every VPN client, and VPN clients are the only ones who use it. The host
+    # itself does not ask that dnsmasq (it answers on wg-node only), and its
+    # /etc/hosts carries the bare FQDN, so the cross-check below would read
+    # "parent resolves, child does not" as a definitive no and drop the route.
+    # That left every fresh node on a private .sn.vpn domain without Studio
+    # (exit 6 at the end of install, found on a reader run 2026-12-13).
+    local zone
+    while IFS= read -r zone; do
+        [[ -n "$zone" ]] || continue
+        if [[ "$host" == "$zone" || "$host" == *".$zone" ]]; then
+            return 0
+        fi
+    done < <(sed -n 's|^address=/\([^/]*\)/.*|\1|p' "${SMART_NODE_DNSMASQ_CONF:-/etc/dnsmasq.d/smart-node.conf}" 2>/dev/null)
     local parent="${host#*.}"
     # A bare label, or a name whose parent is the apex we just failed on:
     # nothing left to cross-check against, so do not claim an answer.

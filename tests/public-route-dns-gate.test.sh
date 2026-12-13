@@ -27,6 +27,11 @@
 #      (a resolver that cannot answer must not retire a node's front door)
 #   4. no public domain at all                   -> SKIP
 #   5. SMART_NODE_ROUTE_REQUIRE_DNS=0            -> write regardless
+#   7. a name inside the zone the node's own dnsmasq answers -> write, even
+#      when the host sees the parent (its /etc/hosts FQDN line) and not the
+#      name: VPN clients resolve every name in that zone, and only they use it.
+#      Without this every fresh node on a private .sn.vpn domain lost Studio
+#      (reader run 2026-12-13).
 #   6. every route writer asks THIS function, and so does its verify check
 #
 # Property 6 is the one that rots first. A check that asks a slightly
@@ -95,6 +100,15 @@ check "no public domain -> SKIPPED" \
       "$(verdict '' example.com)" "SKIP"
 check "SMART_NODE_ROUTE_REQUIRE_DNS=0 writes regardless" \
       "$(SMART_NODE_ROUTE_REQUIRE_DNS=0 verdict dashboard.example.com example.com)" "WRITE"
+
+ZONE=$(mktemp); printf 'interface=wg-node\naddress=/mynode.sn.vpn/10.88.0.1\n' > "$ZONE"
+check "a name in the node's own VPN zone is written though only the parent resolves on the host" \
+      "$(SMART_NODE_DNSMASQ_CONF="$ZONE" verdict studio.mynode.sn.vpn mynode.sn.vpn)" "WRITE"
+check "the VPN zone does not cover a name outside it" \
+      "$(SMART_NODE_DNSMASQ_CONF="$ZONE" verdict dashboard.example.com example.com)" "SKIP"
+check "no node dnsmasq config -> the old rule holds" \
+      "$(SMART_NODE_DNSMASQ_CONF=/nonexistent verdict studio.mynode.sn.vpn mynode.sn.vpn)" "SKIP"
+rm -f "$ZONE"
 
 # The function must print NOTHING on the deciding paths: callers use its status,
 # and a function that both logs and returns a value is the earlier change shape.
