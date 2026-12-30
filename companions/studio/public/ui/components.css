@@ -190,7 +190,6 @@
     background:linear-gradient(90deg, var(--sn-ink-faint) 0%, var(--sn-ink-faint) 35%, var(--sn-ink) 50%, var(--sn-ink-faint) 65%, var(--sn-ink-faint) 100%);
     background-size:250% 100%; -webkit-background-clip:text; background-clip:text; color:transparent;
     animation:sn-think-sweep 1.8s linear infinite }
-  .sn-think__label.is-offline{ animation:none; background:none; color:var(--sn-danger) }
   .sn-think__time{ font-family:var(--sn-mono); font-size:11px; color:var(--sn-ink-faint) }
   @keyframes sn-think-sweep{ from{ background-position:100% 0 } to{ background-position:0% 0 } }
   @media (prefers-reduced-motion: reduce){ .sn-think__label{ animation:none; background:none; color:var(--sn-ink-mute) } }
@@ -346,6 +345,14 @@
   .sn-drawer__head h3{ flex:1; margin:0; font:600 16px/1.3 var(--sn-font); color:var(--sn-ink) }
   .sn-drawer__x{ font-size:20px; line-height:1 }   /* a .sn-btn--bare with the close glyph */
   .sn-drawer__body{ flex:1; min-height:0; overflow-y:auto; padding:12px 16px 24px }
+  /* a table of figures, inside a .sn-group: numbers to the right, in even columns;
+     a .sn-field--cell is a figure one may change in place */
+  .sn-table{ width:100%; border-collapse:collapse; font:400 14px/1.4 var(--sn-font); color:var(--sn-ink) }
+  .sn-table th{ font:400 13px/1.4 var(--sn-font); color:var(--sn-ink-mute); text-align:left; padding:10px 16px 6px; white-space:nowrap }
+  .sn-table td{ padding:8px 16px; border-top:1px solid var(--sn-rule-2) }
+  .sn-table .is-num{ text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap }
+  .sn-field--cell{ display:inline-flex; border-radius:var(--sn-r-sm); padding:0 8px }
+  .sn-field--cell input{ text-align:right; font-variant-numeric:tabular-nums; min-width:0 }
   /* a toast: the word after an action ("Saved"), floating, gone by itself */
   .sn-toast{ position:fixed; left:50%; bottom:24px; transform:translate(-50%, 8px); opacity:0; pointer-events:none; z-index:var(--sn-z-toast);
     background:var(--sn-send); color:var(--sn-on-send); font:500 13.5px var(--sn-font); padding:10px 16px; border-radius:var(--sn-r-pill);

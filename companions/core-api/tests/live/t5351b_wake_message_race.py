@@ -14,6 +14,7 @@ sys.path.insert(0, ".")
 
 from db import cursor  # noqa: E402
 from routes import notifications as N  # noqa: E402
+from lib import task_wake  # noqa: E402
 
 AGENT, TASK = sys.argv[1], 987654322
 body = N.NotifyRequest(assignee=AGENT, task_id=TASK, event="assigned", title="t", summary="s")
@@ -29,7 +30,7 @@ def other():
         with cursor(commit=False) as cur:
             cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
             cur.execute("SET LOCAL lock_timeout = '8s'")
-            N._task_wake_message(cur, AGENT, 1, body)
+            task_wake.task_wake_message(cur, AGENT, 1, task_id=body.task_id, reason=body.event, title=body.title, detail=body.summary)
             second["done_at"] = time.time()
             raise Rollback()
     except Rollback:
@@ -42,7 +43,7 @@ ok = True
 try:
     with cursor(commit=False) as cur:
         cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
-        N._task_wake_message(cur, AGENT, 1, body)
+        task_wake.task_wake_message(cur, AGENT, 1, task_id=body.task_id, reason=body.event, title=body.title, detail=body.summary)
         t = threading.Thread(target=other)
         t.start()
         time.sleep(2.0)

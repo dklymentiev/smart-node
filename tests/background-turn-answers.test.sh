@@ -9,6 +9,9 @@
 # read and hit the round cap. Every time the text went into a background thread
 # nobody reads, the messages stayed new, and the asker reported her silent.
 #
+# The loop now hands its last text over as the answer of the turn and sends nothing itself;
+# core-api delivers it (companions/core-api/tests/test_final_text_answer.py).
+#
 # This drives the real Executor._maybe_run_tool_loop with a scripted model and a
 # fake tool catalogue, so it checks what the loop DOES, not what the source says.
 #
@@ -98,33 +101,32 @@ async def run(conv, channel, rows, script):
             class M: enabled = False; mode = "off"
             return M()
     self.tools_config = TC()
-    async def _load(slug): return ct
+    async def _load(slug, **k): return ct
     ex.CatalogTools.load = staticmethod(_load)
     async def _ledger(*a, **k): return ""
     ex.build_ledger_sections = _ledger
     ex.CORE_API_URL = "http://127.0.0.1:9"  # event post fails fast; the loop must not care
-    ans = await self_loop(self, conv, channel)
+    ans = await self_loop(self, conv, channel, m)
     return ans, ct, m
 
-async def self_loop(self, conv, channel):
-    return await ex.Executor._maybe_run_tool_loop(self, "http-agent", "wake", conversation_id=conv, channel=channel)
+async def self_loop(self, conv, channel, m):
+    m.art = ex.TurnArtifacts()
+    return await ex.Executor._maybe_run_tool_loop(self, "http-agent", "wake", conversation_id=conv, channel=channel, artifacts=m.art)
 
 def replies(ct): return [p for n, p in ct.calls if n == "messages_reply"]
 
 async def main():
     N = ex.MAX_TOOL_ROUNDS
-    # 1. answers in text, twice. The asker must still get it.
+    # 1. an answer in text is the answer of the turn; the loop sends nothing itself.
     step_mid[0] = 7369
     ans, ct, m = await run("runner-http-agent-7369-51", "system", [row(7369)],
-                           ["Here is my opinion on the SERP plan.", "Here is my opinion on the SERP plan."])
-    r = replies(ct)
-    (ok if r and r[0]["to_message_id"] == 7369 else bad)("1. text answer on a runner turn reaches the asker (%d reply)" % len(r))
-    (ok if r and "SERP plan" in r[0]["body"] else bad)("1. the reply carries the model's own answer")
+                           ["Here is my opinion on the SERP plan."])
+    (ok if m.art.final_answer == "Here is my opinion on the SERP plan." else bad)("1. text on a runner turn is handed over as its answer")
+    (ok if not replies(ct) and len(m.seen) == 1 else bad)("1. the loop neither sends it nor asks the model again")
 
-    # 2. text answer, then the model replies itself after the check: no double reply.
-    ans, ct, m = await run("runner-http-agent-7369-52", "system", [row(7369)],
-                           ["Here is my opinion.", ["messages_reply"], "done"])
-    (ok if len(replies(ct)) == 1 else bad)("2. model replies after the check: exactly one reply (%d)" % len(replies(ct)))
+    # 2. the model replies itself: that is the only reply.
+    ans, ct, m = await run("runner-http-agent-7369-52", "system", [row(7369)], [["messages_reply"], "done"])
+    (ok if len(replies(ct)) == 1 else bad)("2. the model replies itself: exactly one reply (%d)" % len(replies(ct)))
 
     # 3. searches until the cap. Budget shown, last round answer-only, asker answered.
     step_mid[0] = 7561
@@ -135,8 +137,8 @@ async def main():
     last_specs = m.seen[-1][0] if m.seen else []
     (ok if last_specs and set(last_specs) <= set(ex.__dict__.get("_REPLY_TOOLS", ())) else bad)(
         "3. the last round offers only answering tools (%s)" % ",".join(last_specs))
-    r = replies(ct)
-    (ok if r and r[0]["to_message_id"] == 7561 else bad)("3. the original asker gets a reply (%d)" % len(r))
+    (ok if "without getting to an answer" in (m.art.final_answer or "") and not replies(ct) else bad)(
+        "3. running out of rounds is handed over as the answer too")
 
     # 4. last round the model does reply itself: that reply, no automatic note on top.
     ans, ct, m = await run("runner-http-agent-7561-120", "system", [row(7561, "integration-agent")],

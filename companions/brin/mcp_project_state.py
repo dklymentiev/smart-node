@@ -49,6 +49,15 @@ def _me() -> str:
     return slug
 
 
+def _turn() -> dict:
+    """Whose request this turn serves and in which conversation, set by the gateway
+    (as in mcp_messaging.py). Not told: the lowest trust."""
+    said = {"X-SN-Turn-Trust": os.environ.get("SN_MESSAGE_ORIGIN_TRUST") or "minimal",
+            "X-SN-Turn-Conversation": os.environ.get("SN_MESSAGE_TURN_CONVERSATION"),
+            "X-SN-Turn-Wake": os.environ.get("SN_MESSAGE_TURN_WAKE")}
+    return {k: v for k, v in said.items() if v}
+
+
 async def _get(path: str) -> str:
     if os.path.exists(CORE_API_SOCKET):
         transport, base = httpx.AsyncHTTPTransport(uds=CORE_API_SOCKET), "http://localhost"
@@ -62,7 +71,7 @@ async def _get(path: str) -> str:
             ensure_ascii=False,
         )
     async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
-        r = await client.get(f"{base}{path}", headers={"Remote-User": _me()})
+        r = await client.get(f"{base}{path}", headers={"Remote-User": _me(), **_turn()})
         if r.status_code >= 400:
             return json.dumps(
                 {"error": f"HTTP {r.status_code}", "detail": r.text[:400]},

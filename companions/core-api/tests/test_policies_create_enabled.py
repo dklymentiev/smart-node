@@ -54,3 +54,13 @@ def test_the_reason_is_required_and_an_edit_keeps_it(owner):
     assert r.status_code == 200, r.text
     assert sql("SELECT title || '|' || enabled || '|' || rationale FROM sn_config.policies WHERE slug = 'test-off'") \
         == "T2|false|" + RULE["rationale"]
+
+
+def test_a_global_rule_can_be_written(owner):
+    """The composer gives category "global" to every agent and the DB
+    allows it, but the route refused it, so the one instruction all agents
+    share could not be written through the API."""
+    client, sql = owner
+    r = client.post("/api/policies", json=dict(RULE, category="global", slug="about-the-business"))
+    assert r.status_code == 201, r.text
+    assert r.json()["category"] == "global"

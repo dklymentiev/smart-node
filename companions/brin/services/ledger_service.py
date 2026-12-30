@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from core.service_proof import service_headers as _service_headers
+from core.trust import sees_all
+from core.tls import TLS
 
 logger = logging.getLogger("brin.ledger")
 
@@ -137,7 +139,7 @@ async def emit_event(actor: str, event_type: str, entity_id: str, payload: dict)
     that the read side (fetch_tool_calls) later surfaces. Best-effort: never raises,
     so telemetry can never break the operation it is recording."""
     try:
-        async with httpx.AsyncClient(timeout=3.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=3.0) as c:
             await c.post(
                 f"{CORE_API_URL}/api/events",
                 headers=_service_headers(),
@@ -160,7 +162,7 @@ async def fetch_tool_calls(agent_slug: str) -> list[dict]:
     """
     since = (datetime.now(timezone.utc) - timedelta(minutes=_TOOL_WINDOW_MIN)).isoformat()
     try:
-        async with httpx.AsyncClient(timeout=4.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
             r = await c.get(
                 f"{CORE_API_URL}/api/events",
                 params={"actor": f"agent:{agent_slug}", "since": since, "limit": _TOOL_LIMIT},
@@ -244,7 +246,7 @@ async def fetch_recent_activity(agent_slug: str) -> list[dict]:
     """
     since = (datetime.now(timezone.utc) - timedelta(minutes=_ACTIVITY_WINDOW_MIN)).isoformat()
     try:
-        async with httpx.AsyncClient(timeout=4.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
             r = await c.get(
                 f"{CORE_API_URL}/api/events",
                 params={"actor": f"agent:{agent_slug}", "since": since,
@@ -289,7 +291,7 @@ def render_recent_activity(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-async def fetch_internal_mail(agent_slug: str) -> dict | None:
+async def fetch_internal_mail(agent_slug: str, trust: str = "minimal") -> dict | None:
     """This agent's bus inbox: recent conversation + new ids + relay
     duties. Identified by Remote-User.
 
@@ -299,11 +301,11 @@ async def fetch_internal_mail(agent_slug: str) -> dict | None:
     "no messages" when it actually could not read the mailbox at all.
     """
     try:
-        async with httpx.AsyncClient(timeout=4.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
             r = await c.get(
                 f"{CORE_API_URL}/api/messages/inbox",
                 params={"limit": _INBOX_LIMIT},
-                headers=_agent_headers(agent_slug),
+                headers={**_agent_headers(agent_slug), "X-SN-Turn-Trust": trust},
             )
         if r.status_code != 200:
             logger.warning("internal-mail fetch HTTP %s for %s", r.status_code, agent_slug)
@@ -316,19 +318,13 @@ async def fetch_internal_mail(agent_slug: str) -> dict | None:
 
 def render_internal_mail(inbox: dict) -> str:
     """Format the bus inbox as the [internal mail] section. '' when nothing the
-    agent must act on (no new inbound and nothing to relay) -- a quiet inbox adds
-    no noise to the prompt.
-
-    Surfaces only what needs action: new inbound messages, and explicit relay
-    duties the bus already computed (a colleague answered something this agent
-    asked on behalf of an outside caller -- the message ledger).
+    agent must act on: a quiet inbox adds no noise to the prompt.
     """
     if not inbox:
         return ""
     convo = inbox.get("conversation") or []
     new_ids = set(inbox.get("new_message_ids") or [])
-    to_relay = inbox.get("to_relay") or []
-    if not new_ids and not to_relay:
+    if not new_ids:
         return ""
 
     lines = ["[internal mail]"]
@@ -337,12 +333,6 @@ def render_internal_mail(inbox: dict) -> str:
             continue
         lines.append("- from %s (new, #%s): \"%s\""
                      % (m.get("sender") or "?", m.get("id"), _snippet(m.get("content"), 120)))
-    for r in to_relay:
-        # A colleague's answer waiting to be relayed back to the original asker.
-        lines.append("- RELAY: %s answered \"%s\" -> send to %s, then dismiss #%s"
-                     % (r.get("from") or "?", _snippet(r.get("answer"), 100),
-                        (r.get("origin") or {}).get("conversation") or "?",
-                        r.get("message_id")))
     lines.append("[end internal mail]")
     return "\n".join(lines)
 
@@ -352,7 +342,7 @@ async def fetch_last_activity(agent_slug: str) -> str | None:
     when it was last active. Source for the temporal-awareness hint. None on error
     or if the agent has no events yet."""
     try:
-        async with httpx.AsyncClient(timeout=4.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
             r = await c.get(
                 f"{CORE_API_URL}/api/events",
                 params={"actor": f"agent:{agent_slug}", "limit": 1},
@@ -391,7 +381,7 @@ async def fetch_person_history(identity: str, agent_slug: str,
     if not ident:
         return None
     try:
-        async with httpx.AsyncClient(timeout=4.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
             _params = {"identity": ident, "limit": _PERSON_LIMIT, "skip_notices": 1}
             if thread and thread_channel:
                 # Same channel, other conversation, must not arrive here.
@@ -423,6 +413,23 @@ async def fetch_person_history(identity: str, agent_slug: str,
         return None
 
 
+async def fetch_earlier_chats(agent_slug: str, conversation: str) -> dict | None:
+    """What a guest and this agent said in the guest's earlier chats. The node decides
+    from the chat itself whose they are; None on failure."""
+    try:
+        async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
+            r = await c.get(f"{CORE_API_URL}/api/messages/earlier-chats",
+                            params={"conversation": conversation, "limit": _PERSON_LIMIT},
+                            headers=_agent_headers(agent_slug))
+        if r.status_code != 200:
+            logger.warning("earlier chats fetch HTTP %s for %s", r.status_code, conversation)
+            return None
+        return r.json()
+    except Exception as e:
+        logger.warning("earlier chats fetch failed for %s: %s", conversation, e)
+        return None
+
+
 # The "your day" block: what this agent did, was handed and has not started over
 # the last day, read from the system's records and not from the agent's memory.
 # A session that starts cold answers "what did you do today" from whatever the
@@ -434,7 +441,7 @@ async def fetch_day_card(agent_slug: str) -> dict | None:
     """The agent's own day from core-api. None on any failure: the block is
     context, and a turn must never fail because it could not be built."""
     try:
-        async with httpx.AsyncClient(timeout=6.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=6.0) as c:
             r = await c.get(
                 f"{CORE_API_URL}/api/project-state/agent-day",
                 params={"hours": _DAY_WINDOW_HOURS},
@@ -558,10 +565,34 @@ def render_person_history(data: dict) -> str:
     return "\n".join(lines)
 
 
+async def fetch_announcements(agent_slug: str, trust: str) -> list:
+    """What is true now for this agent in every conversation; in a turn with a guest only what is public.
+    [] when there is none or the read failed."""
+    try:
+        async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
+            r = await c.get(f"{CORE_API_URL}/api/announcements", headers=_agent_headers(agent_slug),
+                            params={"public": trust not in ("standard", "trusted", "full")})
+        r.raise_for_status()
+        found = r.json()["announcements"]
+        if found:        # which ones the turn was shown, to tell "not told" from "told and not heeded"
+            logger.info("announcements shown to %s: %s", agent_slug, ", ".join(a["name"] for a in found))
+        return found
+    except Exception as e:
+        logger.warning("announcements fetch failed for %s: %s", agent_slug, e)
+        return []
+
+
+def render_announcements(announcements: list) -> str:
+    if not announcements:
+        return ""
+    return "\n".join(["[announcements]", "True right now, whatever was said earlier in this conversation. Act on it; "
+                      "nobody waits for an answer to it."] + [f"- {a['body']}" for a in announcements])
+
+
 async def build_ledger_sections(agent_slug: str, person_identity: str = None,
                                 thread: str = None,
                                 thread_channel: str = None,
-                                with_mail: bool = True) -> str:
+                                with_mail: bool = True, trust: str = "minimal") -> str:
     """Assembly snapshot for an agent, ready to prepend to the turn message: the
     [time] block (always), then [conversation with <person>] when the turn is with
     a known person (a desk turn passes their identity), then [internal mail]
@@ -571,19 +602,35 @@ async def build_ledger_sections(agent_slug: str, person_identity: str = None,
 
     with_mail=False leaves [internal mail] out: a wake for one chat must not
     list the other chats waiting, or the agent works them in the same context.
+
+    A turn for anybody but an administrator (trust, core/trust.py) gets [time] and
+    that person's own conversation, nothing the agent did or received elsewhere: on
+    the rehearsal one guest's order was in the next guest's prompt. At minimal
+    trust the name is not proved, so nothing is looked up by it; a guest in a chat of
+    their own gets their earlier chats with this agent, found by the chat.
     """
     if not agent_slug:
         return ""
+    if not sees_all(trust):
+        person = (await fetch_person_history(person_identity, agent_slug, thread=thread,
+                                             thread_channel=thread_channel)
+                  if person_identity and trust == "standard" else
+                  await fetch_earlier_chats(agent_slug, thread)
+                  if trust == "minimal" and (thread or "").startswith("desk:") else None)
+        blocks = [render_time(None, (person or {}).get("timezone")), render_person_history(person),
+                  render_announcements(await fetch_announcements(agent_slug, trust))]
+        return "\n\n".join(b for b in blocks if b) + "\n\n"
     try:
         last_ts = await fetch_last_activity(agent_slug)
         calls = await fetch_tool_calls(agent_slug)
-        inbox = await fetch_internal_mail(agent_slug) if with_mail else None
+        inbox = await fetch_internal_mail(agent_slug, trust) if with_mail else None
         activity = await fetch_recent_activity(agent_slug)
         day = await fetch_day_card(agent_slug)
         person = (await fetch_person_history(person_identity, agent_slug,
                                              thread=thread,
                                              thread_channel=thread_channel)
                   if person_identity else None)
+        announcements = await fetch_announcements(agent_slug, trust)
     except Exception as e:
         logger.warning("ledger assembly failed for %s: %s", agent_slug, e)
         return ""
@@ -597,5 +644,6 @@ async def build_ledger_sections(agent_slug: str, person_identity: str = None,
                            # what it called, and the last block is the one a
                            # model reads closest.
                            render_recent_activity(activity),
-                           render_tool_calls(calls)) if b]
+                           render_tool_calls(calls),
+                           render_announcements(announcements)) if b]
     return "\n\n".join(blocks) + "\n\n"

@@ -48,10 +48,11 @@ def test_latest_request_formula_excludes_output_and_cumulative_usage():
         ({"ledger_type": "array", "latest_request": None}, (None, None, True)),
         ({"threshold_tokens": 0}, (65000, None, False)),
         ({"threshold_tokens": None, "policy_enabled": None}, (65000, None, False)),
-        ({"policy_enabled": False}, (65000, None, False)),
+        # how full the context is does not depend on whether handoff is on
+        ({"policy_enabled": False}, (65000, 54, False)),
     ],
 )
-def test_empty_and_disabled_states_do_not_fabricate_percent(changes, expected):
+def test_percent_needs_a_request_and_a_threshold(changes, expected):
     got = context_status._serialize(row(**changes))
     assert (got["context_tokens"], got["percent"], got["enabled"]) == expected
 
@@ -87,11 +88,11 @@ def test_active_scope_is_node_admin_only():
     assert caught.value.detail["error"] == "context_status_forbidden"
 
 
-def test_transparent_active_session_disables_handoff_gauge():
+def test_transparent_active_session_has_no_handoff_but_keeps_its_percent():
     got = context_status._serialize(row(is_opaque=False))
     assert got["context_tokens"] == 65000
     assert got["enabled"] is False
-    assert got["percent"] is None
+    assert got["percent"] == 54
 
 
 def test_active_query_excludes_every_terminal_state():

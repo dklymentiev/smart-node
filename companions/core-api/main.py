@@ -15,7 +15,9 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from starlette.requests import Request
 
-from db import init_pool, close_pool
+from psycopg2.errors import InsufficientPrivilege
+
+from db import TurnOfRequest, init_pool, close_pool, outside_the_turn
 import delivery_guard
 import event_stream
 from events_emit import emit
@@ -24,6 +26,8 @@ from lib import secret_store_import, system_chat
 from routes import contacts, tools, agents, specialists, integrations, runtimes, secrets, events, mcp, crons, system, policies, ai, messages, references, departments, database, sessions, gateway_secrets, gateway_chatgpt, models, settings, knowledge, desks, workflows, users, notifications, google, provision, planner, projects, setup, budgets, test_nodes, attachments, session_context, context_status, work, limits, actor_credentials, hitl, approvals, memory, node_settings, project_state
 from routes import task_attachments
 from routes import reminders
+from routes import guest_links
+from routes import announcements
 from version import __version__
 from permissions import undeclared_route, validate_routes
 
@@ -109,6 +113,8 @@ class DenyUndeclaredRoutes:
 
 
 app.add_middleware(DenyUndeclaredRoutes)
+app.add_middleware(TurnOfRequest)
+app.add_exception_handler(InsufficientPrivilege, outside_the_turn)
 
 app.include_router(tools.router, prefix="/api/tools", tags=["tools"])
 app.include_router(workflows.router, prefix="/api/workflows", tags=["workflows"])
@@ -159,6 +165,8 @@ app.include_router(provision.router, prefix="/api/provision", tags=["provision"]
 app.include_router(test_nodes.router)
 app.include_router(setup.router)
 app.include_router(actor_credentials.router)
+app.include_router(guest_links.router)
+app.include_router(announcements.router)
 app.include_router(work.router, prefix="/api/work", tags=["work"])
 app.include_router(project_state.router)
 

@@ -5,11 +5,12 @@ from the database on request, scoped to the caller's tenant:
 
   * sessions / messages  -> sn_core.ai_sessions + sn_core.ai_session_messages
   * budgets              -> sn_config.budgets (pct/over computed)
-  * providers            -> sn_config.model_pricing + sn_config.cli_providers
+  * providers            -> sn_config.cli_providers (every one that is set up, a person's own
+                            model server too) + sn_config.model_pricing
 
 The gateway EGRESS itself is a separate service. Its health comes from the
 gateway's own GET /api/v1/health, asked on every request with a short timeout:
-summary.status is 'healthy', 'degraded' (a configured provider is not ok) or
+summary.status is 'healthy', 'degraded' (a connected provider fails, or none is connected) or
 'unreachable' (the gateway did not answer), and each provider's runtime_status is
 what the gateway reports for it. The prompt-cache figures are the last 24 hours of
 cache_read / cache_write / input tokens recorded in ai_sessions.usage.
@@ -48,6 +49,45 @@ SESSION_LIST_LIMIT = 100
 # The panel polls every 30 s; a stuck gateway must not stall that poll, so the
 # health probe gets two seconds and a miss reads as 'unreachable', not an error.
 GATEWAY_HEALTH_TIMEOUT = 2.0
+
+
+# An agent runtime is judged by its own calls: did any of the last minutes' calls come back.
+CALLS_WINDOW_MIN = 15
+_OWN_ADDRESS = ("FLINT_BASE_URL", "ANTHROPIC_BASE_URL")
+
+
+def _credentials_present(row: dict, have_secrets: set) -> bool:
+    """Every secret: ref of the row is in the store (presence only, nothing is decrypted)."""
+    refs = [v[len("secret:"):] for v in (row.get("env_vars") or {}).values()
+            if isinstance(v, str) and v.startswith("secret:")]
+    return bool(refs) and all(r in have_secrets for r in refs)
+
+
+def _connected_runtimes(cli: dict, priced: set, have_secrets: set, models: dict, calls: dict,
+                        display_name: dict, active: dict) -> list[dict]:
+    """A card for every connected runtime the price table does not know: a person's own model
+    server above all. It has no price, so it used to be missing while it did all the work."""
+    out = []
+    for slug, row in sorted(cli.items()):
+        env = row.get("env_vars") or {}
+        own = any(env.get(k) for k in _OWN_ADDRESS)
+        if slug in priced or not row.get("enabled") or not (
+                own or env.get("SN_FLINT_UPSTREAM") or _credentials_present(row, have_secrets)):
+            continue
+        n, good = calls.get(slug, (0, 0))
+        out.append({
+            "id": slug,
+            "name": "Own model server" if own else display_name.get(slug, slug),
+            "type": "own" if own else "runtime",
+            # no call yet is not a fault: nobody has asked it anything
+            "runtime_status": "ok" if good else "unavailable" if n else "configured",
+            "models": models.get(slug, []),
+            "active_sessions": active.get(slug, 0),
+            "calls": n,
+            "calls_window_min": CALLS_WINDOW_MIN,
+            "error": "no call came back" if n and not good else None,
+        })
+    return out
 
 
 def _gateway_health() -> dict | None:
@@ -293,6 +333,14 @@ def ai_status(principal: Principal = Depends(get_principal)):
         cli = {c["slug"]: c for c in cur.fetchall()}
         cur.execute("SELECT ref FROM sn_config.secrets")
         have_secrets = {r["ref"] for r in cur.fetchall()}
+        cur.execute("SELECT provider, model FROM sn_config.models WHERE enabled ORDER BY is_default DESC, model")
+        runtime_models: dict[str, list] = {}
+        for r in cur.fetchall():
+            runtime_models.setdefault(r["provider"], []).append(r["model"])
+        cur.execute("SELECT provider, count(*) AS n, count(*) FILTER (WHERE outcome = 'ok') AS good "
+                    "FROM sn_core.model_calls WHERE ts > now() - make_interval(mins => %s) GROUP BY provider",
+                    (CALLS_WINDOW_MIN,))
+        calls = {r["provider"]: (r["n"], r["good"]) for r in cur.fetchall()}
         # Human-readable name per provider slug. The slug stays the routing key
         # everywhere; the panel's card shows this on top with the slug as a
         # subtitle. A missing row keeps the slug as the name, so a newly plugged
@@ -317,9 +365,7 @@ def ai_status(principal: Principal = Depends(get_principal)):
         # live 'ok' since there is no runtime health signal yet).
         runtime_status = "not_configured"
         if is_cli:
-            refs = [v[len("secret:"):] for v in (cli[pid].get("env_vars") or {}).values()
-                    if isinstance(v, str) and v.startswith("secret:")]
-            if refs and all(r in have_secrets for r in refs):
+            if _credentials_present(cli[pid], have_secrets):
                 runtime_status = "configured"
         elif f"gateway/{pid}-key" in have_secrets:
             # API-key provider: a stored key (gateway/<id>-key) means configured.
@@ -327,7 +373,8 @@ def ai_status(principal: Principal = Depends(get_principal)):
         # The gateway's own word wins where it has one. It names every CLI
         # provider 'cli'; API providers by the same id as here.
         live = (gw_providers.get("cli" if is_cli else pid) or {}).get("status")
-        if live:
+        # A CLI nobody has connected is "unavailable" to the gateway: a choice, not a fault.
+        if live and not (is_cli and live != "ok" and runtime_status == "not_configured"):
             runtime_status = live
         providers.append({
             "id": pid,
@@ -339,13 +386,16 @@ def ai_status(principal: Principal = Depends(get_principal)):
             "error": None,
         })
 
+    providers = _connected_runtimes(cli, {p["provider"] for p in price_rows}, have_secrets, runtime_models,
+                                    calls, display_name, per_provider_active) + providers
+
     # Only providers that are set up count: an unconfigured one is a choice, not
     # a fault, and "2 of 5" would read as three broken providers.
     configured = [p for p in providers if p["runtime_status"] != "not_configured"]
-    providers_ok = sum(1 for p in configured if p["runtime_status"] == "ok")
+    providers_ok = sum(1 for p in configured if p["runtime_status"] in ("ok", "configured"))
     if health is None:
         status = "unreachable"
-    elif health.get("status") == "healthy" and providers_ok == len(configured):
+    elif configured and providers_ok == len(configured):
         status = "healthy"
     else:
         status = "degraded"

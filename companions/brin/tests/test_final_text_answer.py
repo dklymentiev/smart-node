@@ -3,8 +3,8 @@
 On a chat or email turn the final text has always been the answer; on a wake it
 was thrown away. An agent asked to report back that wrote its report in plain
 text left the person with nothing, also when it closed the message itself and
-wrote "Delivered" (2026-10-31). Whether a reply exists is core-api's to say
-(core-api tests/test_reminder_recipient.py); here, what the Runner sends it.
+wrote "Delivered" (2026-10-31). What the text is and whose is core-api's to say
+(core-api tests/test_waits_for.py); here, what the Runner sends it.
 """
 
 import asyncio
@@ -31,7 +31,7 @@ class Client:
         self.rows, self.posts = list(rows), []
 
     async def get(self, url, **kw):
-        return Resp(200, {"conversation": self.rows})
+        return Resp(200, {"conversation": self.rows, "new_message_ids": [r["id"] for r in self.rows]})
 
     async def post(self, url, **kw):
         self.posts.append((url.rsplit("/", 1)[-1], kw["json"]))
@@ -40,10 +40,6 @@ class Client:
 
 def row(mid, status="new", **meta):
     return {"id": mid, "direction": "inbound", "status": status, "metadata": meta}
-
-
-def owed(rows):
-    return asyncio.run(runner._owed_answers(Client(rows), "bo"))
 
 
 def run(before, answer):
@@ -70,44 +66,38 @@ class Seen(Client):
 
 def test_every_call_as_the_agent_carries_the_proof():
     c = Seen([row(7, needs_reply=True)])
-    asyncio.run(runner._owed_answers(c, "bo"))
     asyncio.run(runner._inbox_state(c, "bo"))
     asyncio.run(runner._waking_sender(c, "bo"))
     asyncio.run(runner._dismiss(c, "bo", 7))
     asyncio.run(runner._answer_with_final_text(c, "bo", {7}, "Done."))
-    assert len(c.headers) == 5
+    assert len(c.headers) == 4
     assert all(h["X-SN-Service-Auth"] and h["X-SN-On-Behalf-Of"] == "bo" for h in c.headers)
 
 
-def test_owed_is_what_asked_for_a_reply_or_a_chat_mention():
-    assert owed([row(1, needs_reply=True), row(2, kind="chat"), row(3)]) == {1, 2}
-
-
-def test_a_request_held_open_is_still_owed():
-    assert owed([row(7, status="awaiting_reply", needs_reply=True)]) == {7}
-
-
-def test_the_text_goes_to_core_api_with_everything_owed():
+def test_the_text_goes_to_core_api_with_everything_the_wake_was_given():
     assert run({7, 9}, " Done. ") == [("final-text", {"message_ids": [7, 9], "body": "Done."})]
 
 
-def test_nothing_owed_sends_nothing():
+def test_a_wake_given_nothing_sends_nothing():
     assert run(set(), "Noted.") == []
 
 
-def test_no_reply_is_chosen_silence_and_closes_the_requests():
-    assert run({7}, "[no_reply].") == [("dismiss", {"message_id": 7, "auto": False})]
+def test_silence_is_told_to_core_api_which_closes_the_requests():
+    assert run({7}, "[no_reply].") == [("final-text", {"message_ids": [7], "body": "[no_reply]."})]
 
 
-def test_an_empty_turn_says_nothing_and_leaves_the_request_open():
-    assert run({7}, "  ") == []
+def test_an_empty_turn_is_told_too():
+    """What waits for a colleague goes on waiting."""
+    assert run({7}, "  ") == [("final-text", {"message_ids": [7], "body": ""})]
 
 
-def test_a_failed_send_does_not_break_the_wake():
+def test_a_failed_send_does_not_break_the_wake(monkeypatch):
+    monkeypatch.setattr(runner, "FINAL_TEXT_PAUSE", 0)
+
     class Broken(Client):
         async def post(self, url, **kw):
             raise OSError("down")
-    asyncio.run(runner._answer_with_final_text(Broken(), "bo", {7}, "Done."))
+    assert asyncio.run(runner._answer_with_final_text(Broken(), "bo", {7}, "Done.")) is False
 
 
 def test_a_budget_warning_is_an_event_too(monkeypatch):
@@ -125,34 +115,76 @@ def test_a_budget_warning_is_an_event_too(monkeypatch):
     assert posted["payload"]["period"] == "monthly"
 
 
-def _row(mid, metadata):
-    return {"id": mid, "direction": "inbound", "status": "new", "metadata": metadata}
+class Flaky(Client):
+    """core-api fails to take the last text the first `times` times."""
+    def __init__(self, times, rows=()):
+        super().__init__(rows)
+        self.times = times
+
+    async def post(self, url, **kw):
+        got = await super().post(url, **kw)
+        if url.endswith("/final-text") and self.times:
+            self.times -= 1
+            return Resp(500, {})
+        if url.endswith("/api/message"):
+            return Resp(200, {"content": "You get 10%.", "final_answer": "You get 10%."})
+        return got
 
 
-def test_a_colleague_passing_on_work_from_a_persons_chat_is_owed_an_answer():
-    # The configurator sent a first task from the owner's chat without needs_reply;
-    # the new agent wrote seven good questions as its final text, and they were
-    # thrown away (2026-10-31).
-    origin = {"origin": {"channel": "internal", "conversation": "desk:d1"}, "source": "comm-send"}
-    assert asyncio.run(runner._owed_answers(Client([_row(7, origin)]), "bo")) == {7}
+def _wake(monkeypatch, client):
+    async def nothing(*a, **kw):
+        return None
+
+    monkeypatch.setattr(runner, "_http", lambda: client)
+    monkeypatch.setattr(runner, "refresh_turn_ceiling", nothing)
+    monkeypatch.setattr(runner, "_check_budget_warnings", nothing)
+    monkeypatch.setattr(runner, "FINAL_TEXT_PAUSE", 0)
+    monkeypatch.setattr("core.turn_budget._last_ceiling", 1800.0)
+
+    async def claimed(*a, **kw):
+        return True
+
+    monkeypatch.setattr(runner, "_claim", claimed)
+    asyncio.run(runner._launch("bo", "runner-bo-1", "wake", None, handed=[7]))
+    return [name for name, _ in client.posts], client
 
 
-def test_a_colleague_saying_thanks_is_not():
-    thanks = {"source": "comm-send", "reply_to_message_id": 3}
-    assert asyncio.run(runner._owed_answers(Client([_row(7, thanks)]), "bo")) == set()
+def test_an_answer_core_api_did_not_take_is_sent_again(monkeypatch):
+    names, _ = _wake(monkeypatch, Flaky(1, [row(7)]))
+    assert names.count("final-text") == 2 and "dismiss" in names
 
 
-def test_a_reply_inside_such_work_is_not_owed():
-    origin = {"channel": "internal", "conversation": "desk:d1"}
-    thanks = {"origin": origin, "reply_to_message_id": 4}
-    assert asyncio.run(runner._owed_answers(Client([_row(8, thanks)]), "bo")) == set()
+def test_a_message_is_not_closed_when_its_answer_was_not_taken(monkeypatch):
+    """One 500 lost the answer to a person's letter and closed the letter."""
+    names, _ = _wake(monkeypatch, Flaky(99, [row(7)]))
+    assert "dismiss" not in names
 
 
-def test_the_answer_to_its_own_question_in_a_chat_is_owed_its_going_on():
-    # Milo asked @theo in the owner's chat, Theo answered there, Milo was woken
-    # to go on and wrote "Oat Whiskey. 974 bottles..." as plain text; it was
-    # thrown away as a reply to a reply, and the owner got nothing (2026-11-26).
-    origin = {"channel": "internal", "conversation": "desk:d1"}
-    answer = {"origin": origin, "reply_to_message_id": 4, "relayed_by_system": True,
-              "answers_your_chat_question": True}
-    assert asyncio.run(runner._owed_answers(Client([_row(9, answer)]), "bo")) == {9}
+def test_a_wake_is_waited_for_to_its_end(monkeypatch):
+    """The gateway says "still working" after 285 seconds unless it is asked to wait, and nobody came back for the
+    text: the answer of a longer wake was lost and its question worked again."""
+    _, client = _wake(monkeypatch, Flaky(0, [row(7)]))
+    sent = next(body for name, body in client.posts if name == "message")
+    assert sent["wait_seconds"] == 1800.0
+
+
+def test_the_question_of_another_colleague_is_not_closed_unread(monkeypatch):
+    """Two colleagues ask, the wake is given one question; the other was closed with it, unseen,
+    and its sender told that there is no answer."""
+    _, client = _wake(monkeypatch, Flaky(0, [row(7), row(8)]))
+    assert [body["message_id"] for name, body in client.posts if name == "dismiss"] == [7]
+
+
+def test_a_refused_claim_is_not_tried_again_at_once(monkeypatch):
+    """It set the loop going again: 558 tries in 3 seconds."""
+    async def refused(*a, **kw):
+        return False
+
+    async def go():
+        monkeypatch.setattr(runner, "_http", lambda: None)
+        monkeypatch.setattr(runner, "_claim", refused)
+        monkeypatch.setattr(runner, "_work", asyncio.Event())
+        runner._inflight.add(("bo", "*"))
+        await runner._launch("bo", "runner-bo-1", talk="*")
+        return runner._work.is_set(), ("bo", "*") in runner._inflight
+    assert asyncio.run(go()) == (False, False)

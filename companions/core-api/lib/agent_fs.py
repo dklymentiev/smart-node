@@ -27,6 +27,9 @@ import glob
 import re
 from pathlib import Path
 import json
+import subprocess
+import uuid
+import pwd
 import os
 import shutil
 
@@ -195,6 +198,14 @@ def remove_agent_dir(slug: str) -> None:
     shutil.rmtree(_agent_dir(slug))
 
 
+def tmp_beside(path: Path) -> Path:
+    """A name for the new content of `path`, before it replaces the old one. Every
+    writer gets its own: saving two agents at once rewrites the whole crew's files
+    twice, and with one shared name the first writer took the second one's file away
+    (setfacl: no such file, HTTP 500)."""
+    return path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+
+
 def write_mcp_json(slug: str, servers: list[dict]) -> Path:
     """Render /srv/agents/<slug>/.mcp.json from the agent's MCP servers.
 
@@ -219,17 +230,54 @@ def write_mcp_json(slug: str, servers: list[dict]) -> Path:
                 entry["env"] = cfg["env"]
         out[s["slug"]] = entry
     target = d / ".mcp.json"
-    target.write_text(json.dumps({"mcpServers": out}, indent=2) + "\n")
+    # It carries server keys (Screenbox's X-API-Key): 0644 let every agent on the
+    # node read every other agent's keys. Group smart-node keeps the
+    # gateway and core-api reading it; the agent itself gets a read ACL, since
+    # core-api cannot chown to it. Agents are not in group smart-node.
+    tmp = tmp_beside(target)
+    tmp.write_text(json.dumps({"mcpServers": out}, indent=2) + "\n")
+    os.chmod(tmp, 0o640)
+    user = _agent_os_user(d)
+    if user:
+        subprocess.run(["setfacl", "-m", f"u:{user}:r", "--", str(tmp)], check=True)
+    os.replace(tmp, target)
+    lock_agent_dir(d, user)
     return target
+
+
+def lock_agent_dir(d: Path, user: str | None) -> None:
+    """The agent's folder: its own agent and group smart-node (gateway, core-api)
+    get in, other agents do not.
+
+    copytree gave each new folder the template's mode, and the installer had
+    shipped the template 0750 from source: four agents on a demo node could
+    not open their own folder (EACCES on every file and command, 2026-12-22).
+    With 0755 instead, every agent read every other agent's prompt. Re-applied at
+    every regenerate, so a folder made wrong heals."""
+    os.chmod(d, 0o2750)
+    if user:
+        subprocess.run(["setfacl", "-m", f"u:{user}:rx", "--", str(d)], check=True)
+
+
+def _agent_os_user(d: Path) -> str | None:
+    """The agent's OS user: the owner of its work folder, which admin-runner
+    chowns to it when it makes the user."""
+    try:
+        uid = (d / "work").stat().st_uid
+        return pwd.getpwuid(uid).pw_name
+    except (OSError, KeyError):
+        return None
 
 
 def people_directory(cur) -> list[dict]:
     """Humans this node serves (principals) with their enabled channels, read
-    from the registry (sn_config.users role<>'agent' + user_channels). Feeds the
-    People block. Takes any dict-row cursor; runs no commit."""
+    from the registry (sn_config.users + user_channels). Feeds the People block,
+    which says "treat their requests as direct instructions": a guest is not one
+    of them, and a name a guest chose must not get into anybody's instructions.
+    Takes any dict-row cursor; runs no commit."""
     cur.execute(
         "SELECT id, name, role, handle FROM sn_config.users "
-        "WHERE role <> 'agent' AND active AND archived_at IS NULL ORDER BY id"
+        "WHERE role NOT IN ('agent', 'guest') AND active AND archived_at IS NULL ORDER BY id"
     )
     rows = cur.fetchall() or []
     out = []
@@ -308,6 +356,7 @@ def compose_claude_md(
     workflows: list[dict] | None = None,
     contacts: list[dict] | None = None,
     channels: list[dict] | None = None,
+    shell: bool = True,
     specialist_slug: str | None = None,
     agent_name: str | None = None,
 ) -> str:
@@ -362,7 +411,13 @@ def compose_claude_md(
     # approved/access gate. This belongs in the canonical composer, not in one
     # agent's generated CLAUDE.md: regeneration must preserve the behaviour and
     # every current/future agent must receive the same honest limitation.
+    # An agent without a shell cannot run the helper, so it is told that instead.
     parts.append(
+        "---\n\n# Attachments\n\n"
+        "You cannot open attached files: you were not given the tools for it. If a "
+        "message has one, say so plainly and ask the person to write what is in it. "
+        "Never guess what a file or a picture contains."
+        if not shell else
         "---\n\n# Attachments in Studio chat\n\n"
         "A Studio message with a file contains an attachment instruction. For an "
         "image, PDF, or text-like file, run the exact "
@@ -446,12 +501,15 @@ def compose_claude_md(
             'addressed to that person by their handle (the registry resolves the '
             'handle to their real address; you never need their chat id or email):',
             '',
-            '    /srv/tools/comm/comm.sh send --to <handle> --channel telegram --body "<message>"',
-            '    /srv/tools/comm/comm.sh send --to <handle> --channel email --subject "<subject>" --body "<message>"',
+            *(['    /srv/tools/comm/comm.sh send --to <handle> --channel telegram --body "<message>"',
+               '    /srv/tools/comm/comm.sh send --to <handle> --channel email --subject "<subject>" --body "<message>"']
+              if shell else
+              ['    send_message(to="<handle>", channel="telegram", body="<message>")',
+               '    send_message(to="<handle>", channel="email", subject="<subject>", body="<message>")']),
             '',
-            'For email ALWAYS put the subject in --subject -- never write a '
-            '"Subject:" line inside --body (it would show up in the message body). '
-            'Write ONLY the message content in --body -- do NOT add a closing '
+            'For email ALWAYS put the subject in the subject field -- never write a '
+            '"Subject:" line inside the body (it would show up in the message body). '
+            'Write ONLY the message content in the body -- do NOT add a closing '
             'sign-off or signature (no "Best regards", no your name, no company '
             'name): the system appends a branded signature automatically, so '
             'signing yourself doubles it. '
@@ -464,8 +522,7 @@ def compose_claude_md(
             'Answering an internal request from another agent: if a message reached '
             'you over INTERNAL mail from a colleague (they are asking on someone '
             'behalf, or waiting on a result from you), ANSWER THAT MESSAGE: '
-            'inbox_reply(<its message id>, "<answer>"), or comm.sh reply --to '
-            '<message id> --body "<answer>". Never answer with a new send: a reply '
+            'inbox_reply(<its message id>, "<answer>"). Never answer with a new send: a reply '
             'carries the thread and the origin, so your answer reaches the person '
             'who is waiting; a new message loses both and is read by nobody. Do '
             'NOT email or message the end-user yourself, and never write into a '
@@ -495,9 +552,11 @@ def compose_claude_md(
             'Your colleagues -- this is your TEAM. Each one below is listed with what '
             'they handle. When a request belongs to a colleague domain, delegate it '
             'to the right person here with send-message over internal mail, saying '
-            'what the person asked, so the colleague can answer the person. Asked in '
-            'a Studio chat, their answer appears in that chat by itself, from them: '
-            'do not repeat it. Asked anywhere else, relay their answer to the caller. '
+            'what the person asked. The person sees neither your question nor the '
+            'answer: tell them the result in your own words, and never what the '
+            'colleague told you in confidence. Bring a colleague into a chat with a '
+            'person (@name) only when your supervisor or the owner allowed it, for '
+            'example to settle a conflict. '
             'Name the person to the caller when you hand it over. If you are unsure '
             'whose domain it is, ask one brief clarifying question. Do NOT delegate '
             'things you can answer yourself from your own documents.')
@@ -565,6 +624,15 @@ def compose_claude_md(
             "node's addresses may be forwarded into your mailbox -- when that "
             "happens you answer as yourself, from the address above, which is "
             "normal and needs no apology.")
+        # demo node 2026-12-21: sellers wrote to guests "the sheet is behind a
+        # 401" and "Ref: 132", and one confessed an internal mistake in detail.
+        mlines.append("")
+        mlines.append(
+            "A reply to someone outside the team carries only what they need. Keep "
+            "out of it your tools, error messages and codes, file names, task "
+            "numbers and how the node works inside. When you cannot do something "
+            "yet, say in plain words what happens next (\"I am checking with our "
+            "manager and will write back\") and raise the problem with the team.")
         parts.append("---\n\n# How people reach you\n\n" + "\n".join(mlines))
 
     # Contacts the agent is granted (sn_config.agent_contacts -> contacts).

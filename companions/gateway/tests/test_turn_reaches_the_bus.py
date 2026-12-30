@@ -22,14 +22,14 @@ RECORD = {"answering": 55, "desk": "d-590", "agent": "milo"}
 _TAKEN = []   # the last run: the steps already done when the message was marked read
 
 
-def _run(turn, record=RECORD, retire=False):
+def _run(turn, record=RECORD, retire=False, taken_as=None):
     """Run one turn; return (what the caller got, the writes to the bus, the order of steps)."""
     writes, steps = [], []
 
     async def post(body):
         steps.append("recorded")
         writes.append(body)
-        return True
+        return taken_as or {"ok": True}
 
     async def handoff(*a, **k):
         steps.append("handoff")
@@ -102,20 +102,31 @@ def test_the_answer_is_on_the_bus_before_the_maintenance_after_it():
     assert steps == ["recorded", "handoff"]
 
 
+def test_who_asked_over_the_api_does_not_get_the_agent_s_report():
+    """core-api says whether the last text is the answer. The chat did not show
+    "Waiting for Alex's reply", and a page that reads the turn's response did."""
+    got, writes, _ = _run(_answer("Waiting for Alex's reply."), taken_as={"ok": True, "report": True})
+    assert writes[0]["turns"][0]["text"] == "Waiting for Alex's reply.", "it stays on record"
+    assert (got["response"]["content"], got["response"]["final_answer"]) == ("", "")
+    got, _, _ = _run(_answer("Ten percent."), taken_as={"ok": True, "report": False})
+    assert got["response"]["content"] == "Ten percent."
+
+
 def test_a_stopped_turn_says_so_with_what_there_was():
     _, writes, _ = _run(_answer("half of it", outcome="stopped"))
     assert writes[0]["turn_state"] == "stopped"
     assert writes[0]["turns"][0]["text"] == "half of it"
 
 
-def test_a_turn_that_died_leaves_a_plain_line_not_the_error():
+def test_a_turn_that_died_is_a_failure_with_its_reason_and_no_words():
+    """What the person reads is core-api's, by the code (lib/turn_failures.py)."""
     async def dying(*a, **k):
         raise RuntimeError("provider silent at /opt/secret/path")
     got, writes, _ = _run(dying)
     assert isinstance(got, RuntimeError)
     assert writes[0]["turn_state"] == "errored"
-    text = writes[0]["turns"][0]["text"]
-    assert text and "/opt" not in text and "provider" not in text
+    assert writes[0]["turns"][0]["text"] == ""
+    assert writes[0]["failure"]["code"] == "failed" and "provider silent" in writes[0]["failure"]["reason"]
 
 
 def test_a_turn_with_no_message_on_the_bus_writes_nothing():
@@ -170,7 +181,7 @@ def test_the_end_is_written_as_the_gateway_itself():
     os.environ["SN_SERVICE_AUTH_SECRET"] = "service-cred"
     routes._CORE_API_URL = "http://core-api.test"
     try:
-        assert asyncio.run(routes._post_record_webchat({"x": 1})) is True
+        assert asyncio.run(routes._post_record_webchat({"x": 1})) == {"ok": True}
     finally:
         httpx.AsyncClient = saved[0]
         routes._CORE_API_URL = saved[2]
@@ -216,7 +227,7 @@ def test_a_queued_turn_taken_back_says_so_on_the_bus_by_the_gateway():
 
     async def post(body):
         writes.append(body)
-        return True
+        return {"ok": True}
 
     desk = str(_uuid.uuid4())
     key = (desk, str(_uuid.uuid4()))
@@ -253,7 +264,7 @@ def test_with_no_core_api_address_the_end_is_not_tried_and_says_so():
     saved = routes._CORE_API_URL
     routes._CORE_API_URL = ""
     try:
-        assert asyncio.run(routes._post_record_webchat({"turns": []})) is False
+        assert asyncio.run(routes._post_record_webchat({"turns": []})) is None
     finally:
         routes._CORE_API_URL = saved
 
@@ -284,7 +295,7 @@ def test_a_turn_that_died_is_on_the_bus_before_the_caller_hears_of_it():
 
     async def post(body):
         seen.append(fut.done())
-        return True
+        return {"ok": True}
 
     async def turn(*a, **k):
         raise RuntimeError("the model process died")
@@ -359,7 +370,7 @@ def test_a_message_waiting_behind_a_running_turn_is_not_read_until_its_turn():
 
     async def post(body):
         order.append(("answered", body["answering"]))
-        return True
+        return {"ok": True}
 
     async def handoff(*a, **k):
         return None

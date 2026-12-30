@@ -201,7 +201,7 @@ for key in \
     "EMAIL_ALLOWED_ADDRESSES=owner@example-co.com" \
     "AGENT_ACCOUNTS_FILE=/opt/smart-node/mail/agent-accounts.env" \
     "CONTACT_GATE=on" \
-    "CONTACT_GATE_INBOUND=on" \
+    "CONTACT_GATE_INBOUND=per-agent" \
     "DISPATCH_INTERVAL=7" \
     "SN_BUSINESS_NAME=Test Distillery"
 do

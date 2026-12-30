@@ -12,6 +12,7 @@ import os
 import httpx
 
 from models.intent import Intent, ClassifyResult, SearchParseResult, ModelParseResult, SessionParseResult
+from core.tls import TLS
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +207,7 @@ Return ONLY valid JSON, no explanation."""
                 "max_tokens": max_tokens,
                 "temperature": 0,
             }
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=timeout) as client:
                 r = await client.post(self.OPENROUTER_URL, headers=headers, json=payload)
                 r.raise_for_status()
                 return r.json()["choices"][0]["message"]["content"].strip()
@@ -221,7 +222,7 @@ Return ONLY valid JSON, no explanation."""
             "temperature": 0,
         }
         url = f"{self.gateway_url}{self.GATEWAY_CHAT_PATH}"
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=timeout) as client:
             r = await client.post(url, json=payload)
             r.raise_for_status()
             return r.json()["content"].strip()

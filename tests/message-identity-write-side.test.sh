@@ -122,7 +122,7 @@ else
 fi
 # The email path is a DIFFERENT recorder, and it is the one that matters most.
 if awk '/^def record_inbound_with_attachments/,/^def record_outbound/' "$D/db.py" \
-   | grep -q 'stamp_identity(channel_type, msg_id, sender)'; then
+   | grep -q 'stamp_identity(channel_type, msg_id, sender, proof=proof)'; then
     ok "record_inbound_with_attachments stamps -- the email path"
 else
     bad "record_inbound_with_attachments stamps -- the email path is unstamped"

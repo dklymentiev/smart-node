@@ -16,6 +16,7 @@ from typing import Optional
 import httpx
 
 from models.notification import NotificationChannel, NotificationRequest, NotificationResult
+from core.tls import TLS
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ class NotificationService:
         if parse_mode:
             payload["parse_mode"] = parse_mode
 
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=10) as client:
             r = await client.post(f"{self.tg_base_url}/sendMessage", json=payload)
 
             if r.status_code == 400 and parse_mode:

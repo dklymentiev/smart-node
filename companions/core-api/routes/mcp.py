@@ -35,7 +35,7 @@ router = APIRouter(prefix="/api/mcp", tags=["mcp"])
 
 SELECT_COLS = (
     "id, application_id, slug, name, transport, "
-    "config_jsonb AS config, autoinstall, enabled, "
+    "config_jsonb AS config, autoinstall, default_on, enabled, "
     "last_discovered_at, auth_secret_ref, status, created_at"
 )
 
@@ -252,6 +252,10 @@ def update_server(slug: str, payload: MCPServerUpdate, request: Request):
         sets.append("auth_secret_ref=%s"); params.append(payload.auth_secret_ref)
     if payload.enabled is not None:
         sets.append("enabled=%s"); params.append(payload.enabled)
+    if payload.autoinstall is not None:
+        sets.append("autoinstall=%s"); params.append(payload.autoinstall)
+    if payload.default_on is not None:
+        sets.append("default_on=%s"); params.append(payload.default_on)
     if not sets:
         raise HTTPException(400, "no fields to update")
     params.append(slug)

@@ -200,6 +200,7 @@ def run_once():
             history=is_history,
             metadata=meta,
             attachments=db_attachments,
+            proof=msg.get("proof"),
         )
 
         # Flag Seen whether the row was new or a dedup hit -- either way

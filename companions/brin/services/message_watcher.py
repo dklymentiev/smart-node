@@ -31,6 +31,7 @@ from core.service_proof import service_headers as _service_headers
 
 from core.owner_proof import owner_headers as _owner_headers
 from core.owner_proof import owner_read_headers as _owner_read_headers
+from core.tls import TLS
 
 logger = logging.getLogger("brin.message_watcher")
 
@@ -246,7 +247,7 @@ class MessageWatcher:
         """Ask core which agent is permitted to read this (channel, recipient).
         Returns (agent_slug | None, reason)."""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
                 r = await client.get(
                     "%s/api/messages/resolve-recipient" % _CORE_API_URL,
                     headers=_service_headers(),
@@ -264,7 +265,7 @@ class MessageWatcher:
     async def _emit_denied(self, msg_id, recipient, channel_type, reason):
         """Record a routing denial in the event log (audit of refused wakes)."""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
                 await client.post(
                     "%s/api/events" % _CORE_API_URL,
                     headers=_service_headers(),
@@ -279,7 +280,7 @@ class MessageWatcher:
 
     async def _new_inbound(self):
         url = "%s/api/messages?direction=inbound&status=new&limit=100" % _CORE_API_URL
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
             actor = await _actor(client)
             if not actor:
                 # Nobody to wake yet. Not an identity problem any more (we call as
@@ -302,7 +303,7 @@ class MessageWatcher:
 
     async def _deliver_desk(self, mid):
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 r = await client.post(
                     "%s/api/messages/%s/deliver-desk" % (_CORE_API_URL, mid),
                     headers=_owner_headers())
@@ -320,7 +321,7 @@ class MessageWatcher:
     async def _held_notice(self, mid):
         """Tell core-api this message waits for a stopped agent (idempotent there)."""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
                 r = await client.post("%s/api/messages/%s/held" % (_CORE_API_URL, mid),
                                       headers=_service_headers())
             if r.status_code == 200:
@@ -334,7 +335,7 @@ class MessageWatcher:
     async def _mark_processed(self, mid):
         """Consume a system doorbell -- no agent closes a system message."""
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 actor = await _actor(client)
                 if not actor:
                     return

@@ -6,8 +6,9 @@ is the clock for that case, and a clock that wakes agents is only safe while it
 is bounded. So these assert the bounds as hard as the reminder: what it must
 leave alone, that it stops, and that it counts only reminders somebody received.
 
-core-api is a stub here. It answers ``woke`` the way the real one does: the slug
-for an agent, null for anybody else.
+core-api is a stub here, with both calls the planner makes: the wake route
+answers 200 for an agent and 404 for anybody else, the notify route delivers to
+a person. Each call is recorded as {kind, assignee, event, task_id}.
 """
 
 from __future__ import annotations
@@ -34,10 +35,18 @@ def core_api(monkeypatch):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            calls.append(body)
-            woke = body["assignee"] if body["assignee"] in AGENTS else None
-            out = json.dumps({"sent": [], "woke": woke}).encode()
-            self.send_response(200)
+            if self.path.startswith("/api/agents/"):
+                slug = self.path.split("/")[3]
+                calls.append({"kind": "wake", "assignee": slug, "event": body["reason"],
+                              "task_id": body["task_id"]})
+                code = 200 if slug in AGENTS else 404
+                out = json.dumps({"woke": slug} if code == 200 else {"detail": "no"}).encode()
+            else:
+                calls.append({"kind": "notice", "assignee": body["assignee"], "event": None,
+                              "task_id": (body.get("link") or {}).get("id"),
+                              "subject": body["subject"]})
+                code, out = 200, json.dumps({"sent": ["email"], "woke": None}).encode()
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
@@ -97,8 +106,8 @@ async def test_idle_agent_task_is_reminded_and_its_agent_woken(pool, core_api, m
 
     assert done["reminded"] == [tid]
     assert await _written(pool, R) == [tid]
-    assert [(c["task_id"], c["assignee"], c["event"]) for c in core_api] == [
-        (tid, "agent-a", "stale_in_progress")]
+    assert [(c["kind"], c["task_id"], c["assignee"], c["event"]) for c in core_api] == [
+        ("wake", tid, "agent-a", "stale_in_progress")]
     text = await pool.fetchval(
         "SELECT content FROM task_comments WHERE task_id = $1 AND comment_type = $2", tid, R)
     assert text.startswith("Reminder 1 of 3") and "agent-a" in text
@@ -132,7 +141,7 @@ async def test_a_person_by_name_is_asked_about_but_never_counted(pool, core_api,
 
     # core-api said nobody was woken, so the reminder was rolled back.
     assert done["reminded"] == []
-    assert [c["assignee"] for c in core_api] == ["admin"]
+    assert [(c["kind"], c["assignee"]) for c in core_api] == [("wake", "admin")]
     assert await _written(pool, R) == []
     assert tid not in done["escalated"]
 
@@ -148,9 +157,11 @@ async def test_a_reminder_only_ever_asks_core_api_to_wake(pool, core_api, make_t
 
     await notify.stale_in_progress_pass(pool)
 
-    assert sorted((c["event"], c.get("wake_only")) for c in core_api) == [
-        ("stale_in_progress", True), ("stale_in_progress", True),
-        ("stale_in_progress_escalated", None)]
+    assert sorted((c["kind"], c["assignee"], c["event"] or "") for c in core_api) == [
+        ("notice", "admin", ""),
+        ("wake", "admin", "stale_in_progress"),
+        ("wake", "admin", "stale_in_progress_escalated"),
+        ("wake", "agent-a", "stale_in_progress")]
 
 
 async def test_a_person_by_email_is_not_sent_at_all(pool, core_api, make_task):
@@ -171,8 +182,8 @@ async def test_after_the_last_reminder_it_escalates_once_and_stops(pool, core_ap
     assert first["escalated"] == [tid] and first["reminded"] == []
     assert second["escalated"] == [] and second["reminded"] == []
     assert await _written(pool, E) == [tid]
-    assert [(c["assignee"], c["event"]) for c in core_api] == [
-        ("agent-b", "stale_in_progress_escalated")]
+    assert [(c["kind"], c["assignee"], c["event"]) for c in core_api] == [
+        ("wake", "agent-b", "stale_in_progress_escalated")]
 
 
 async def test_escalation_to_a_person_is_a_comment_and_no_wake(pool, core_api, make_task):
@@ -183,7 +194,8 @@ async def test_escalation_to_a_person_is_a_comment_and_no_wake(pool, core_api, m
 
     assert done["escalated"] == [tid]
     assert await _written(pool, E) == [tid]
-    assert [c["assignee"] for c in core_api] == ["admin"]
+    # admin is no agent (the wake call says 404); the person gets the notice.
+    assert [(c["kind"], c["assignee"]) for c in core_api] == [("wake", "admin"), ("notice", "admin")]
 
 
 async def test_activity_starts_the_count_over(pool, core_api, make_task):

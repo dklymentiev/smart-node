@@ -165,6 +165,8 @@ def main():
                 )
                 inserted += cur.rowcount
             log.info("seed: system integration ok, %d tool rows touched", inserted)
+            log.info("seed: runtime tools written down as grants: %d",
+                     default_grants.keep_runtime_tools(cur))
 
             # The agent runtime's own tools (Flint's), so a chat can say what an
             # agent does in words. Nobody is granted them: the runtime has them
@@ -379,12 +381,14 @@ def main():
                  "to your requester. Email is queued for delivery; every To and Cc "
                  "address needs a contact grant or the outbound gate blocks it.",
                  {"type": "object", "required": ["to", "body"], "properties": {
-                     "to": {"type": "string", "description": "A colleague's agent slug or an email address containing @. For a to_relay item, use its origin conversation (your own chat), never another agent's chat. To answer an existing thread use messages_reply."},
+                     "to": {"type": "string", "description": "A colleague's agent slug or an email address containing @. A chat only when it is your own. To answer an existing thread use messages_reply."},
                      "body": {"type": "string"},
                      "channel": {"type": "string", "description": "For a relay only: the origin channel. Email is inferred from an @ address."},
                      "subject": {"type": "string", "description": "Subject for a new email thread."},
                      "cc": {"type": "array", "items": {"type": "string"},
-                            "description": "Email copy addresses; each needs a contact grant."}}}),
+                            "description": "Email copy addresses; each needs a contact grant."},
+                     "needs_reply": {"type": "boolean", "description": "Colleague messages only: the colleague has to answer, and the answer wakes you."},
+                     "urgent": {"type": "boolean", "description": "Colleague messages only: read before their other mail. For what cannot wait minutes."}}}),
                 ("messages_dismiss", "Close a message without replying", "POST", "/api/messages/dismiss",
                  "Close a message that needs no answer (a thanks or an acknowledgment).",
                  {"type": "object", "required": ["message_id"], "properties": {

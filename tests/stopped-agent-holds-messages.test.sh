@@ -81,13 +81,7 @@ check "the notice does not take the real answer's id (held:, not reply:)" "$D/di
 sys.exit(0 if '("held:%s" if notice else "reply:%s")' in s else 1)
 PY2
 
-check "the gate admits a held notice only to the writer, on the stopped agent's grant" "$D/contacts.py" <<'PY2'
-i = s.find("def decide_held_notice")
-body = s[i:s.find(chr(10) + "def ", i + 10)]
-sys.exit(0 if i > 0 and "is not the writer of held message" in body
-          and "_HELD_NOTICE_SQL" in body and "NOT a.enabled AND a.archived_at IS NULL" in s else 1)
-PY2
-
+# Who a notice may reach: companions/core-api/tests/test_contact_gate.py, on a real database.
 check "send-outbound asks the held-notice rule before the ordinary one" "$D/send_outbound.py" <<'PY2'
 a, b = s.find("contacts.decide_held_notice("), s.find("contacts.decide(channel_type, sender")
 sys.exit(0 if -1 not in (a, b) and a < b else 1)

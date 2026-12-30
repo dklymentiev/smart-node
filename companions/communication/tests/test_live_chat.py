@@ -67,10 +67,11 @@ class Node:
         mp.setattr(dispatch.db, "query", self._query)
         mp.setattr(dispatch, "_set_state", lambda mid, st, err=None: self.state.__setitem__(mid, st))
         mp.setattr(dispatch, "_resolve_mailbox", lambda rcpt, cid, ch: (rcpt, rcpt.split("@")[0]))
-        mp.setattr(dispatch.contacts, "may_wake", lambda *a: (True, ""))
+        mp.setattr(dispatch.contacts, "admit", lambda *a: (True, ""))
+        mp.setattr(dispatch.db, "message_trust", lambda mid: "standard")
         mp.setattr(dispatch, "_claim_agent", self._claim)
-        mp.setattr(dispatch, "_release_agent", lambda agent: self.locks.discard(agent))
-        mp.setattr(dispatch, "_outbound_cursor", lambda: None)
+        mp.setattr(dispatch, "_release_agent", lambda agent, ref: self.locks.discard(agent))
+        mp.setattr(dispatch, "_now", lambda: None)
         mp.setattr(dispatch, "_activity", lambda ch, chat: _nothing())
         mp.setattr(dispatch.db, "emit_turn", lambda agent, kind, mid, turn: self.events.append((kind, mid)))
         mp.setattr(dispatch.db, "emit_failed", lambda ch, mid, stage, exc, actor: self.events.append(("failed", mid)))
@@ -84,13 +85,13 @@ class Node:
             return [r for r in self.rows if self.state.get(r[0], "new") == "new"]
         return []
 
-    def _claim(self, agent, ref):
+    def _claim(self, agent, ref, message_id):
         if agent in self.locks:
             return False
         self.locks.add(agent)
         return True
 
-    def _ask(self, channel, agent, conversation_id, content, principal=None):
+    def _ask(self, channel, agent, conversation_id, content, principal=None, trust=None):
         self.asked.append((agent, content, time.monotonic()))
         return {"final_answer": self.think(agent, content), "actions": []}
 

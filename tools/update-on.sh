@@ -138,6 +138,7 @@ GRANTS_AFTER_FILE="/tmp/${SESSION_NAME}-grants-after.json"
 GRANTS_DIFF_FILE="/tmp/${SESSION_NAME}-grants-diff.txt"
 REMOTE_GRANTS_SNAPSHOT="/tmp/${SESSION_NAME}-grants-snapshot.py"
 GRANTS_GUARD_READY=0
+BACKUP_FAILED=0
 
 # ----------------------------------------------------------- SSH/SCP helpers
 SSH_OPTS=(-o StrictHostKeyChecking=no -o ConnectTimeout=10 -p "$SSH_PORT" -i "$SSH_KEY")
@@ -243,6 +244,7 @@ else
             echo "  backup: FAIL -- backup script returned exit code ${backup_rc}"
             printf '%s\n' "$backup_out" | head -5 | sed 's/^/           /'
             record_fail "backup" "backup script exited ${backup_rc}"
+            BACKUP_FAILED=1
         fi
     else
         # No backup script: warn explicitly, do NOT gate on its absence.
@@ -282,6 +284,10 @@ echo
 if (( VERIFY_ONLY )); then
     echo "[update] Phase 2: install -- SKIPPED (--verify-only)"
     record_skip "install" "--verify-only"
+elif (( BACKUP_FAILED )); then
+    echo "[update] Phase 2: install -- SKIPPED (the backup failed, the node is unchanged)"
+    echo "  note: repair the backup, or pass --no-backup to update without one"
+    record_skip "install" "the backup failed; mutation blocked"
 elif (( ! GRANTS_GUARD_READY )); then
     echo "[update] Phase 2: install -- SKIPPED (no pre-update grants snapshot)"
     record_skip "install" "no pre-update grants snapshot; mutation blocked"

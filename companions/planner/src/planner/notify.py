@@ -40,9 +40,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from typing import TYPE_CHECKING
 
 import httpx
+
+from planner import notices
 
 if TYPE_CHECKING:
     import asyncpg
@@ -162,60 +165,108 @@ def _owner_wake_suppressed_by_flow(
     return assignee in owners
 
 
-async def _post_notify(payload: dict) -> int | None:
-    """POST one notify event. Returns HTTP status code, or None on error.
+#: An agent slug as core-api's wake route takes it. A person (an email, a
+#: display name) never matches and is never sent to the wake call.
+_AGENT_SLUG = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
+
+
+def _headers() -> dict:
+    return {"Remote-User": NOTIFY_REMOTE_USER,
+            "X-SN-Service": "planner",
+            "X-SN-Service-Auth": NOTIFY_SERVICE_SECRET,
+            "X-SN-On-Behalf-Of": NOTIFY_REMOTE_USER}
+
+
+def _wake_url(slug: str) -> str:
+    base = NOTIFY_URL.rsplit("/api/notify", 1)[0]
+    return f"{base}/api/agents/{slug}/wake"
+
+
+async def _tell(payload: dict) -> tuple[int | None, str | None]:
+    """Tell ``payload["assignee"]`` about one event on one task.
+
+    Two calls, each with one job:
+
+    1. ``POST /api/agents/{slug}/wake`` wakes an agent for the task: one open
+       message per agent and task. 404 means the name is not an agent.
+    2. ``POST /api/notify`` delivers the planner's own words to a person
+       (planner.notices). Skipped when the name turned out to be an agent
+       (it was woken), for ``wake_only``, and when the person is the one who
+       acted: nobody is told about their own action.
+
+    Returns (the best HTTP status of the two, the agent woken or None).
     Never raises -- logs and swallows all errors.
     """
+    target = payload.get("assignee") or ""
     missing = ([] if NOTIFY_URL else ["PLANNER_NOTIFY_URL"]) + _missing_proof_settings()
     if missing:
         # Unconfigured, not a delivery failure. The module-level error already
         # said what to do; one line per call names the gap and the lost wake.
         logger.error(
             "notify NOT sent: %s not set (assignee=%s task_id=%s event=%s)",
-            " and ".join(missing),
-            payload.get("assignee"),
-            payload.get("task_id"),
-            payload.get("event"),
+            " and ".join(missing), target, payload.get("task_id"), payload.get("event"),
         )
-        return None
+        return None, None
+    codes: list[int] = []
+    woke = None
     try:
         async with httpx.AsyncClient(timeout=NOTIFY_TIMEOUT_S) as client:
-            resp = await client.post(
-                NOTIFY_URL,
-                json=payload,
-                headers={"Remote-User": NOTIFY_REMOTE_USER,
-                         "X-SN-Service": "planner",
-                         "X-SN-Service-Auth": NOTIFY_SERVICE_SECRET,
-                         "X-SN-On-Behalf-Of": NOTIFY_REMOTE_USER},
-            )
-        if resp.status_code == 200:
-            logger.info(
-                "notify: assignee=%s task_id=%s event=%s -> %s",
-                payload.get("assignee"),
-                payload.get("task_id"),
-                payload.get("event"),
-                resp.status_code,
-            )
-        else:
-            # A refused notify is a wake that did not happen; core-api's answer
-            # says which proof or setting it found wanting.
-            logger.error(
-                "notify REFUSED: assignee=%s task_id=%s event=%s -> %s %s",
-                payload.get("assignee"),
-                payload.get("task_id"),
-                payload.get("event"),
-                resp.status_code,
-                resp.text[:200],
-            )
-        return resp.status_code
+            if _AGENT_SLUG.match(target):
+                resp = await client.post(_wake_url(target), headers=_headers(), json={
+                    "source": "planner",
+                    "reason": payload.get("event"),
+                    "task_id": payload.get("task_id") or None,     # a report is about no one task
+                    "title": payload.get("title") or "",
+                    "detail": payload.get("summary") or "",
+                })
+                if resp.status_code == 200:
+                    woke = target
+                    codes.append(200)
+                elif resp.status_code != 404:
+                    # A refused wake is a wake that did not happen; core-api's
+                    # answer says which proof or setting it found wanting.
+                    logger.error("wake REFUSED: agent=%s task_id=%s event=%s -> %s %s",
+                                 target, payload.get("task_id"), payload.get("event"),
+                                 resp.status_code, resp.text[:200])
+                    return resp.status_code, None      # an agent: nobody to write to instead
+            actor = payload.get("actor")
+            # An agent is woken, not mailed; a person is told, unless it was
+            # their own action.
+            if woke is None and not payload.get("wake_only") and not (actor and actor == target):
+                words = notices.word(
+                    payload.get("event") or "",
+                    task_id=int(payload.get("task_id") or 0),
+                    title=payload.get("title") or "",
+                    to_status=payload.get("to_status"),
+                    wait_reason=payload.get("wait_reason"),
+                    close_outcome=payload.get("close_outcome"),
+                    detail=payload.get("summary") or "",
+                )
+                resp = await client.post(NOTIFY_URL, headers=_headers(), json={
+                    "assignee": target, "source": "planner", **words})
+                codes.append(resp.status_code)
+                if resp.status_code != 200:
+                    logger.error("notify REFUSED: assignee=%s task_id=%s event=%s -> %s %s",
+                                 target, payload.get("task_id"), payload.get("event"),
+                                 resp.status_code, resp.text[:200])
+        logger.info("notify: assignee=%s task_id=%s event=%s -> %s woke=%s",
+                    target, payload.get("task_id"), payload.get("event"), codes, woke)
     except Exception as exc:  # noqa: BLE001 -- best-effort, must not propagate
         logger.warning(
             "notify failed (best-effort, ignored): assignee=%s task_id=%s: %s",
-            payload.get("assignee"),
-            payload.get("task_id"),
-            exc,
+            target, payload.get("task_id"), exc,
         )
-        return None
+        return None, woke
+    if not codes:
+        # Nobody to wake and nobody to tell (a name that is neither): answered.
+        return 200, None
+    return (200 if 200 in codes else codes[-1]), woke
+
+
+async def _post_notify(payload: dict) -> int | None:
+    """Tell one event; the HTTP status, or None on error (see :func:`_tell`)."""
+    code, _woke = await _tell(payload)
+    return code
 
 
 def _fire_targeted_notify(payload: dict) -> None:
@@ -246,6 +297,7 @@ def fire_assignee_notify(
     summary: str | None,
     workflow_id: int | None = None,
     task_status: str | None = None,
+    actor: str | None = None,
 ) -> None:
     """Schedule a best-effort assignee-assigned notification.
 
@@ -288,6 +340,7 @@ def fire_assignee_notify(
         "event": "assigned",
         "title": title or "",
         "summary": summary or "",
+        "actor": actor,
     }
     _fire_targeted_notify(payload)
 
@@ -357,6 +410,9 @@ async def _do_status_notify(
     task_id: int,
     to_status: str,
     task_title: str,
+    wait_reason: str | None = None,
+    close_outcome: str | None = None,
+    actor: str | None = None,
 ) -> None:
     """Fire a wake to notify_target and mark the latest unfired notification row.
 
@@ -379,6 +435,10 @@ async def _do_status_notify(
         "event": "status_changed",
         "title": task_title,
         "summary": f"moved to {to_status}",
+        "to_status": to_status,
+        "wait_reason": wait_reason,
+        "close_outcome": close_outcome,
+        "actor": actor,
     }
     status_code = await _post_notify(payload)
 
@@ -417,6 +477,9 @@ def fire_status_notify(
     task_id: int,
     to_status: str,
     task_title: str,
+    wait_reason: str | None = None,
+    close_outcome: str | None = None,
+    actor: str | None = None,
 ) -> None:
     """Schedule a best-effort status-change notification.
 
@@ -440,6 +503,9 @@ def fire_status_notify(
         task_id=task_id,
         to_status=to_status,
         task_title=task_title,
+        wait_reason=wait_reason,
+        close_outcome=close_outcome,
+        actor=actor,
     )
 
     if loop is not None:
@@ -619,38 +685,14 @@ class _NobodyWoken(Exception):
 
 
 async def _notify_woke(payload: dict) -> str | None:
-    """POST one notify and return the agent core-api woke, or None.
+    """Tell one event and return the agent core-api woke, or None.
 
-    core-api is the authority on who is an agent: it answers ``woke`` with the
-    slug when the assignee is one, and null for a person or an unknown name.
-    Any failure is None too; the caller then records nothing and the next pass
-    tries again.
+    core-api is the authority on who is an agent: its wake call answers 404
+    for a person or an unknown name. Any failure is None too; the caller then
+    records nothing and the next pass tries again.
     """
-    missing = ([] if NOTIFY_URL else ["PLANNER_NOTIFY_URL"]) + _missing_proof_settings()
-    if missing:
-        logger.error("stale-in-progress: notify NOT sent: %s not set (task_id=%s)",
-                     " and ".join(missing), payload.get("task_id"))
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=NOTIFY_TIMEOUT_S) as client:
-            resp = await client.post(
-                NOTIFY_URL,
-                json=payload,
-                headers={"Remote-User": NOTIFY_REMOTE_USER,
-                         "X-SN-Service": "planner",
-                         "X-SN-Service-Auth": NOTIFY_SERVICE_SECRET,
-                         "X-SN-On-Behalf-Of": NOTIFY_REMOTE_USER},
-            )
-        if resp.status_code != 200:
-            logger.error("stale-in-progress: notify REFUSED: assignee=%s task_id=%s -> %s %s",
-                         payload.get("assignee"), payload.get("task_id"),
-                         resp.status_code, resp.text[:200])
-            return None
-        return resp.json().get("woke")
-    except Exception as exc:  # noqa: BLE001 -- a pass must outlive one bad call
-        logger.warning("stale-in-progress: notify failed: assignee=%s task_id=%s: %s",
-                       payload.get("assignee"), payload.get("task_id"), exc)
-        return None
+    _code, woke = await _tell(payload)
+    return woke
 
 
 async def _stale_remind(pool: asyncpg.Pool, row) -> bool:

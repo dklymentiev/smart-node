@@ -13,6 +13,7 @@ import importlib.util
 import json
 import logging
 import pathlib
+import re
 import subprocess
 import sys
 import types
@@ -44,7 +45,7 @@ def source(relative):
 
 def compile_function(relative, name, namespace):
     node = next(n for n in ast.parse(source(relative)).body
-                if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+                if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef)) and n.name == name)
     node.decorator_list = []
     future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
     tree = ast.fix_missing_locations(ast.Module(body=[future, node], type_ignores=[]))
@@ -98,6 +99,14 @@ async def complete(response):
                  '_door_caller': lambda _sess, _session_id: contextlib.nullcontext(),
                  'TurnLimitExceeded': type('TurnLimitExceeded', (RuntimeError,), {}),
                  'turn_limit_phrase': lambda seconds: str(seconds)}
+    # how a failure is named, and the one quiet second try: the real functions, with the errors
+    # they tell apart as plain classes (none is raised here)
+    namespace.update(re=re, RETRY_AFTER_S=0, _TOO_LONG=re.compile('prompt is too long'),
+                     model_door=types.SimpleNamespace(Refused=type('Refused', (Exception,), {})),
+                     SpawnCapReached=type('SpawnCapReached', (Exception,), {}),
+                     ProcessDied=type('ProcessDied', (Exception,), {}))
+    for name in ('_failure', '_ask_backend'):
+        compile_function('companions/gateway/sessions_v2_routes.py', name, namespace)
     function = compile_function('companions/gateway/sessions_v2_routes.py', '_complete_turn_async', namespace)
     payload = await function('fixture-session', {'tenant_id': 1},
                              types.SimpleNamespace(send=send), [], 'customer request', 100)
@@ -131,8 +140,11 @@ async def desk_answer(payload):
 
 def outbound(answer, channel='email'):
     rows, states, events = [], [], []
-    brin.stub('common', contacts=types.SimpleNamespace(may_wake=lambda *a: (True, 'allowed')),
-              db=types.SimpleNamespace(record_outbound=lambda **kw: rows.append(kw),
+    brin.stub('common', attachments=types.SimpleNamespace(),
+              contacts=types.SimpleNamespace(FAILED_TOLD_TAG='failed-told', admit=lambda *a: (True, 'allowed')),
+              db=types.SimpleNamespace(TRUST=('minimal', 'standard', 'full'),
+                                       message_trust=lambda _id: 'standard',
+                                       record_outbound=lambda **kw: rows.append(kw),
                                        emit_turn=lambda *a: events.append(a)),
               mailrules=types.SimpleNamespace(is_auto_generated=lambda *a: False))
     brin.stub('common.config', LOG=lambda *a: None,
@@ -148,7 +160,7 @@ def outbound(answer, channel='email'):
     module._release_agent = lambda *a: None
     module._set_state = lambda _id, state, *a: states.append(state)
     module._activity = lambda *a: contextlib.nullcontext()
-    module._outbound_cursor = lambda: None
+    module._now = lambda: None
     error = None
     try:
         module._handle(1, channel, 'customer@example.test', 'agent@example.test',
@@ -232,7 +244,8 @@ class FinalAnswerTests(unittest.TestCase):
                 rows, _, _, error = outbound(answer)
                 self.assertEqual(rows, [])
                 self.assertIsInstance(error, RuntimeError)
-                self.assertEqual(error.sn_stage, 'think')
+                # these turns called tools: not run again, their work would run twice
+                self.assertEqual(error.sn_stage, 'work')
 
     def test_legacy_or_incomplete_brin_response_does_not_fall_back_to_content(self):
         for fields in ({}, {'final_answer': None}, {'final_answer': ''},

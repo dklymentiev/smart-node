@@ -52,7 +52,7 @@
 
 ## Can be added, not working until set up
 Say what it gives and what setting it up takes; never present it as ready, never as impossible. Where no connector exists, offer to have one built: first create a developer agent for it, once the owner agrees.
-- **Google Drive** — an integration that comes with Smart Node (`gdrive`): install it, the owner signs in to Google.
+- **Google Drive** — Docs, Sheets and Drive files, through the node's Google service account: comes with Smart Node (`gdrive`, see node_inventory). *Switch on: the service-account key stored as secret `google-cloud-service-account`; the owner shares each file or folder with the service account's address (Viewer to read, Editor to write).* Then grant `gdrive` to the agents that need it. A file's web link alone opens nothing: it is private. <!-- by: core-api --> <!-- call: node_inventory, grant_tools {gdrive: r--} | gate: owner shares the file -->
 - **Slack** — a real connector exists, not yet in the release build.
 - **Gmail, Google Calendar** — a connector (an MCP server) to install and set up; the owner signs in.
 - **Telephony** — answering or placing calls on a real phone number: a connector to a phone service.

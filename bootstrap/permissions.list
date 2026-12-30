@@ -81,6 +81,7 @@
 /opt/smart-node/admin-runner           -                    -                  2755  tree
 /opt/smart-node/gateway                -                    -                  2755  tree
 /opt/smart-node/studio                 -                    -                  2755  tree
+/opt/smart-node/guest                  -                    -                  2755  tree
 /opt/smart-node/hitl                   root                 smart-node         2755  tree
 /opt/smart-node/flows                  -                    -                  2755  tree
 # The node's own flows, published by core-api, and the Runner's run directories
@@ -139,6 +140,11 @@
 # Backups of the account store hold the same password hashes as the live file
 # but nothing needs to read them. Root only.
 /var/lib/smart-node/authum/auth/users.json.bak-* root        root               0600
+# One-time sign-in record (core-api routes/setup.py). Authum reads it as "other" and
+# removes it through the folder, so nobody writes it after core-api. Declared so a node
+# where an older core-api left it 0664 is fixed by the next install instead of refused
+# (node update, 2026-12-21). Absent on most nodes: the stage skips a missing path.
+/var/lib/smart-node/authum/auth/onetime.json smart-node-core-api smart-node    0644
 /var/lib/smart-node/panel              82                   smart-node         2770
 
 # --- secrets ---------------------------------------------------------------

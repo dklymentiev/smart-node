@@ -76,6 +76,11 @@ EOF
 _api() {
   local method="$1" path="$2"; shift 2
   local _tmp _code
+  # Whose request this turn serves, set by the gateway (see mcp_messaging.py).
+  [ -z "${SN_MESSAGE_ORIGIN_TRUST:-}" ] || set -- "$@" -H "X-SN-Turn-Trust: $SN_MESSAGE_ORIGIN_TRUST"
+  # and in which conversation or wake: what is sent belongs there
+  [ -z "${SN_MESSAGE_TURN_CONVERSATION:-}" ] || set -- "$@" -H "X-SN-Turn-Conversation: $SN_MESSAGE_TURN_CONVERSATION"
+  [ -z "${SN_MESSAGE_TURN_WAKE:-}" ] || set -- "$@" -H "X-SN-Turn-Wake: $SN_MESSAGE_TURN_WAKE"
   _tmp="$(mktemp)"
   # shellcheck disable=SC2064
   trap "rm -f '$_tmp'" RETURN

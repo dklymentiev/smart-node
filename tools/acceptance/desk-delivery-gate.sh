@@ -15,6 +15,9 @@ as_agent_code() { # user, json -> "<http code> <body>"
   sudo -u "$1" curl -s -w '\n%{http_code}' --unix-socket $SOCK -H "Content-Type: application/json" -X POST http://x/api/messages/send -d "$2" \
     | python3 -c "import sys; b=sys.stdin.read().rsplit(chr(10),1); print(b[-1], b[0])"
 }
+reply_as() { # user, message id, text -> response body
+  sudo -u "$1" curl -s --unix-socket $SOCK -H "Content-Type: application/json" -X POST http://x/api/messages/reply -d "{\"to_message_id\":$2,\"body\":\"$3\"}"
+}
 rows_with() { $PSQL -c "select count(*) from sn_core.messages where content like '%$1%'"; }
 status_of() { $PSQL -c "select status from sn_core.message_state where message_id=$1"; }
 wait_decided() { for i in $(seq 1 15); do s=$(status_of $1); [ "$s" != new ] && [ "$s" != routed ] && { echo $s; return; }; sleep 1; done; echo "$s"; }
@@ -46,16 +49,16 @@ R=$(as_agent_code agent-agent-a "{\"to\":\"desk:00000000-0000-0000-0000-00000000
 [ "${R%% *}" = 403 ] && ok "c. unknown desk refused at send (403)" || bad "c. unknown desk answered ${R:0:120}"
 [ "$(rows_with "$TAG c")" = 0 ] && ok "c. no row written" || bad "c. a row was written"
 
-# d+e+g. agent-a asks max on behalf of her desk; max answers with a plain SEND (the old prompt's way).
+# d+e+g. agent-a asks max on behalf of her desk; max answers by the number of the message.
 R=$(as_agent agent-agent-a "{\"to\":\"max\",\"body\":\"$TAG q: test question, please ignore\",\"origin\":{\"channel\":\"internal\",\"conversation\":\"desk:$DT\"}}")
 MQ=$(echo "$R" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))")
-R=$(as_agent agent-max "{\"to\":\"agent-a\",\"body\":\"$TAG answer: test answer, please ignore\"}")
-MAN=$(echo "$R" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))")
+R=$(reply_as agent-max "$MQ" "$TAG answer: test answer, please ignore")
+MAN=$(echo "$R" | python3 -c "import sys,json;print(json.load(sys.stdin).get('outbound_id',''))")
 close_msg $MAN   # nobody needs to wake agent-a for a test answer
 Q=$(status_of $MQ)
 [ "$Q" = processed ] && ok "d. the question was closed by the answer (msg $MQ)" || bad "d. question status=$Q"
 META=$($PSQL -c "select metadata->>'reply_to_message_id', metadata->'origin'->>'conversation', metadata->>'relayed_by_system' from sn_core.messages where id=$MAN")
-[ "$META" = "$MQ|desk:$DT|true" ] && ok "e. send coerced to a reply with the origin ($META)" || bad "e. answer metadata=$META"
+[ "$META" = "$MQ|desk:$DT|true" ] && ok "e. the reply keeps the origin ($META)" || bad "e. answer metadata=$META"
 RL=$($PSQL -c "select id from sn_core.messages where metadata->>'source'='system-relay' and (metadata->>'relay_of')::int=$MAN")
 if [ -n "$RL" ]; then
   S=$(wait_decided $RL)
@@ -65,30 +68,16 @@ else
   bad "g. no system relay row"
 fi
 
-# h. The case that lost answers on example-node 2026-09-25: agent-a asks max from
-#    her desk, max answers with a SEND TO THE DESK (origin.conversation), not to
-#    agent-a. It must become the reply and reach the desk through the system relay.
+# h. A send to the desk is no answer, also with a question open: refused, the
+#    refusal names inbox_reply, no row, and the question stays open.
 R=$(as_agent agent-agent-a "{\"to\":\"max\",\"body\":\"$TAG hq: test question, please ignore\",\"origin\":{\"channel\":\"internal\",\"conversation\":\"desk:$DT\"}}")
 MHQ=$(echo "$R" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))")
 R=$(as_agent_code agent-max "{\"to\":\"desk:$DT\",\"body\":\"$TAG h: answer into the desk, please ignore\"}")
-[ "${R%% *}" = 200 ] && ok "h. max -> agent-a desk with an open question accepted" || bad "h. answered ${R:0:160}"
-MH=$(echo "${R#* }" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
-if [ -n "$MH" ]; then
-  close_msg $MH
-  META=$($PSQL -c "select recipient, metadata->>'reply_to_message_id', metadata->>'relayed_by_system' from sn_core.messages where id=$MH")
-  [ "$META" = "agent-a|$MHQ|true" ] && ok "h. re-addressed to agent-a as the reply to $MHQ" || bad "h. answer row=$META"
-  [ "$(status_of $MHQ)" = processed ] && ok "h. the question was closed" || bad "h. question status=$(status_of $MHQ)"
-  RL=$($PSQL -c "select id from sn_core.messages where metadata->>'source'='system-relay' and (metadata->>'relay_of')::int=$MH")
-  [ -n "$RL" ] && S=$(wait_decided $RL) || S=none
-  [ "$S" = processed ] && ok "h. relayed into the desk (msg $RL)" || bad "h. relay status=$S"
-  [ "$(history_has $DT "$TAG h:")" -ge 1 ] && ok "h. the desk shows the answer" || bad "h. answer NOT shown in the desk"
-else
-  bad "h. no answer row"
-fi
-
-# i. the same send once the question is answered: nothing open, refused again.
-R=$(as_agent_code agent-max "{\"to\":\"desk:$DT\",\"body\":\"$TAG i: second write\"}")
-[ "${R%% *}" = 403 ] && ok "i. no open question -> refused (403)" || bad "i. answered ${R:0:120}"
+[ "${R%% *}" = 403 ] && ok "h. max -> agent-a desk refused with a question open (403)" || bad "h. answered ${R:0:160}"
+echo "$R" | grep -q inbox_reply && ok "h. the refusal names inbox_reply" || bad "h. refusal does not name the reply path"
+[ "$(rows_with "$TAG h:")" = 0 ] && ok "h. no row written" || bad "h. a row was written"
+[ "$(status_of $MHQ)" != processed ] && ok "h. the question is still open" || bad "h. the question was closed"
+[ -n "$MHQ" ] && close_msg $MHQ
 
 # j. the chat-channel door: the same agent names the same
 #    foreign desk on channel web-chat. Refused at send, no row, even with a

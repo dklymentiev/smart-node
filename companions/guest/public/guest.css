@@ -1,0 +1,15 @@
+@layer app {   /* geometry only; everything else comes from the kit */
+  main{ max-width:640px; margin:0 auto; height:100dvh; display:flex; flex-direction:column; gap:12px; padding:max(16px, env(safe-area-inset-top)) 16px max(12px, env(safe-area-inset-bottom)) }
+  main h1{ font:600 24px/1.2 var(--sn-font); color:var(--sn-ink); margin:0 }
+  main p{ margin:0; color:var(--sn-ink-mute) }
+  .hello{ margin:auto 0; display:grid; gap:16px }
+  .hello .sn-btn{ min-height:48px }
+  .head{ display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:44px }
+  .head .sn-btn{ min-height:44px }
+  .talk{ flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; display:flex; flex-direction:column; gap:10px; padding:4px 0 }
+  .talk > :first-child{ margin-top:auto }
+  .talk .sn-msg{ font-size:16px; padding:10px 14px; white-space:pre-wrap; overflow-wrap:anywhere; flex:none }
+  .is-sending{ opacity:.55 }
+  main .sn-field input{ font-size:16px; min-width:0 }   /* a smaller field makes an iPhone zoom in */
+  main .sn-send svg{ width:18px; height:18px }
+}

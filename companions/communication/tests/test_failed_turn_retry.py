@@ -111,7 +111,7 @@ def test_after_the_last_retry_the_message_is_failed_and_the_person_told_once(mon
         node.scan_once()
     assert node.state[1] == "failed" and node.attempts[1] == 2
     assert len(node.notices) == 1
-    assert "could not answer" in node.notices[0][1]
+    assert node.notices[0][1].startswith("Could not answer")
     node.clock = 5000
     node.scan_once()
     assert len(node.notices) == 1, "the person is told more than once"
@@ -125,7 +125,7 @@ def test_the_notice_is_in_english_for_an_english_message(monkeypatch):
     monkeypatch.setattr(dispatch, "RETRY_DELAYS", [], raising=False)
     node.scan_once()
     assert node.state[1] == "failed"
-    assert len(node.notices) == 1 and node.notices[0][1].startswith("I could not answer")
+    assert len(node.notices) == 1 and node.notices[0][1].startswith("Could not answer")
 
 
 def test_a_failed_delivery_is_not_run_again(monkeypatch):
@@ -138,3 +138,24 @@ def test_a_failed_delivery_is_not_run_again(monkeypatch):
     node.scan_once()
     assert len(node.asked) == 1, "the turn was spent twice"
     assert node.state[1] == "failed" and node.attempts.get(1, 0) == 0
+
+
+def test_a_turn_that_had_called_a_tool_is_not_run_again(monkeypatch):
+    """Its work would run twice; the person is told once, in plain words."""
+    def think(agent, content):
+        exc = RuntimeError("brin returned no completed final answer")
+        exc.acted = True
+        raise exc
+    node = RetryNode(monkeypatch, [row(1, "refund me")], think)
+    node.scan_once()
+    assert len(node.asked) == 1 and node.delays == [] and node.state[1] == "failed"
+    assert [t for _, t in node.notices] == ["Could not answer. Your message is saved. Send it again to try once more."]
+
+
+@pytest.mark.parametrize("did, state, told", [("answered", "processed", 0), ("open", "failed", 1)])
+def test_a_turn_that_ends_without_a_word(monkeypatch, did, state, told):
+    """Fine when a tool answered the person; otherwise nobody did, and they are told."""
+    node = RetryNode(monkeypatch, [row(1, "hello")], lambda a, c: "")
+    monkeypatch.setattr(dispatch, "_turn_outcome", lambda *a: did)
+    node.scan_once()
+    assert (node.state[1], len(node.notices), node.delays, node.delivered) == (state, told, [], [])

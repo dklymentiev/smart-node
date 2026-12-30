@@ -59,7 +59,11 @@ def functions(path, names, namespace=None):
             and n.name in names]
     for node in keep:
         node.decorator_list = []
-    ns = {"Any": Any, "Dict": Dict, "Optional": Optional}
+    ns = {"Any": Any, "Dict": Dict, "Optional": Optional,
+          "_TurnTrust": Optional[str], "_TurnConversation": Optional[str],
+          "_known_trust": lambda trust: trust,
+          # the turns of this test serve an administrator: nothing is out of sight
+          "_own_conversation": lambda *a: None, "_in_this_conversation": lambda *a: True}
     ns.update(namespace or {})
     exec(compile(ast.Module(body=keep, type_ignores=[]), path, "exec"), ns)
     return ns
@@ -69,7 +73,7 @@ def check(name, condition):
     print(("ok " if condition else "FAIL ") + name)
 
 
-gateway = functions(sys.argv[1], {"_message_origin_env"})
+gateway = functions(sys.argv[1], {"_message_origin_env", "_trust_of"})
 origin_env_fn = gateway.get("_message_origin_env")
 if origin_env_fn is None:
     check("a desk CLI process inherits its message origin", False)
@@ -156,6 +160,7 @@ messages = functions(
         "HTTPException": HTTPException,
         "cursor": lambda: CursorContext(),
         "_refused_hidden": lambda principal, mine: ("TRUE", []),
+        "_trust_hidden": lambda trust: ("TRUE", []),
         "log": Log(),
     },
 )
@@ -165,22 +170,10 @@ result = messages["my_inbox"](
     thread_id=None,
     principal=SimpleNamespace(username="sam", cross_tenant=False, tenant_id=1),
 )
-check("a desk question produces a nonempty to_relay for its answer",
-      len(result.get("to_relay") or []) == 1
-      and result["to_relay"][0]["origin"].get("conversation") == "desk:9f1f")
-check("the pending answer is visibly named as a relay duty",
-      "YOU HAVE ANSWERS TO RELAY" in result.get("guidance", ""))
-# A colleague's question carries the colleague's origin too, but is not an answer:
-# relayed, the agent would send the question itself into that chat as the answer.
-answer["metadata"] = {"origin": request.get("origin")}
-question = messages["my_inbox"](
-    limit=20,
-    view="new",
-    thread_id=None,
-    principal=SimpleNamespace(username="sam", cross_tenant=False, tenant_id=1),
-)
-check("a colleague's question with an origin is not listed for relay",
-      not question.get("to_relay"))
+# What a colleague answered is never handed on word for word: the asker is woken with the
+# question it was asked itself, and its own words are the answer.
+check("the inbox tells nobody to pass an answer on",
+      "to_relay" not in result and "RELAY" not in result.get("guidance", ""))
 
 voice = open(sys.argv[4]).read()
 check("voice uses the same origin key as its consumer",

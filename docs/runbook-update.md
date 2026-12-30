@@ -52,6 +52,9 @@ and validate between.
 
 The common case: a fix landed in the gateway, the voice companion, tracking.
 
+Not every release allows it: a companion that needs a newer database schema needs the whole-node update below.
+The release's note in [upgrade/](upgrade/) says so.
+
 You connect as the SSH user the node was installed with, normally `admin`, and
 raise privilege with `sudo`. There is no root login: the installer's host
 hardening sets `PermitRootLogin no`, so every `root@NODE` command you may have

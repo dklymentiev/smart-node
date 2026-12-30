@@ -10,6 +10,30 @@ messaging and reminders servers but none of their contracts (2026-10-29).
 """
 
 
+def keep_runtime_tools(cur) -> int:
+    """Once per node: write down the shell, files and web that agents on a CLI
+    runtime already use. Until 1.15.7 the runtime gave them to every agent whatever
+    the grants said; now the grants decide, and an update must not take a tool from
+    an agent at work. From here the owner narrows them in the panel. An agent
+    created later gets only what it is granted, and an agent on an HTTP runtime is
+    left alone: for it the grant would be a new tool, not one it already has."""
+    cur.execute("UPDATE sn_config.node_control SET runtime_tools_granted = true "
+                " WHERE id AND NOT runtime_tools_granted")
+    if not cur.rowcount:
+        return 0
+    cur.execute(
+        "INSERT INTO sn_config.agent_tools (agent_id, tool_id, granted_caps) "
+        "SELECT a.id, t.id, '{read,write,delete}' "
+        "  FROM sn_config.agents a, sn_core.tools t "
+        " WHERE t.name IN ('bash', 'fs', 'fetch') AND a.archived_at IS NULL "
+        "   AND EXISTS (SELECT 1 FROM sn_config.cli_providers cp "
+        "                WHERE cp.slug LIKE '%-cli' AND cp.slug = CASE "
+        "                      WHEN position('/' IN a.model) = 0 THEN 'claude-cli' "
+        "                      ELSE split_part(a.model, '/', 1) END) "
+        "ON CONFLICT (agent_id, tool_id) DO UPDATE SET granted_caps = EXCLUDED.granted_caps")
+    return cur.rowcount
+
+
 def apply(cur, agent_id=None) -> None:
     """Grant the tools marked default to one agent, or to every active agent
     when agent_id is None. A grant the agent already holds is left as it is."""

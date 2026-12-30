@@ -134,7 +134,7 @@ echo "agent model = <runtime>/<model> (${BASELINE:+git:}${BASELINE:-working tree
     || { echo "cannot run: postgres did not start" >&2; cat "$WORK/pg.log" >&2; exit 2; }
 
 PSQL=("$PG_BIN/psql" -h "$WORK" -U postgres -X -q -v ON_ERROR_STOP=1)
-"${PSQL[@]}" -c "CREATE ROLE smartnode LOGIN" >/dev/null
+"${PSQL[@]}" -c "CREATE ROLE smartnode LOGIN; CREATE ROLE sn_turn NOLOGIN; GRANT sn_turn TO smartnode" >/dev/null
 
 FAILED=0
 ok()  { printf '  ok   %s\n' "$1"; }

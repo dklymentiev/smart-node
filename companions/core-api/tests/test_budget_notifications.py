@@ -49,6 +49,8 @@ class FakeCursor:
         self.calls.append((compact, args))
         if "FROM sn_config.budgets" in compact and "FOR UPDATE" in compact:
             self._next = self.budget
+        elif "FROM sn_config.budget_status" in compact:
+            self._next = {k: self.budget[k] for k in ("limit_usd", "hard_limit")}
         elif "FROM sn_config.users u" in compact:
             self._next = self.owner
         elif "INSERT INTO sn_core.messages" in compact:

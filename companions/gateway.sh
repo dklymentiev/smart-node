@@ -597,6 +597,14 @@ Environment=FLINT_PATH=$FLINT_ABS_PATH
 # from its stdin frame and execs the real CLI with it set.
 Environment=CLI_AGENT_WRAPPER_PATH=$WRAPPER_BIN
 EOF
+    # Python (the door's httpx, urllib) reads certifi's bundle, not the system store, so a model
+    # router signed by the node's own CA failed with CERTIFICATE_VERIFY_FAILED and the agent's first
+    # turn came back 502. Flint trusts the store through NODE_USE_SYSTEM_CA
+    # (flint.sh); this is the same for both gateway units. The system bundle carries the public CAs too.
+    local ca="${SN_SYSTEM_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+    if [[ -r "$ca" ]]; then
+        echo "Environment=SSL_CERT_FILE=$ca"
+    fi
 }
 
 render_unit() {

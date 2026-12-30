@@ -17,6 +17,7 @@ Stage 2c). Process handles must therefore live at MODULE level, not instance.
 """
 import asyncio
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -77,6 +78,26 @@ class SpawnCapReached(RuntimeError):
     fault of the session: the turn is refused, the session stays usable and the
     same message can be sent again when a slot frees (sessions_v2_routes answers
     503 with Retry-After and does not fail the session)."""
+
+
+class ProcessDied(RuntimeError):
+    """The runtime's process ended before a result, and what could be tried again
+    here was."""
+
+
+class _StoppedWaiting(Exception):
+    """The person pressed Stop while their turn waited for a free process."""
+
+
+#: People whose turn waits for a free process, first come first served, and how long
+#: one waits before the turn is refused.
+_SPAWN_QUEUE: list = []
+SPAWN_WAIT_S = float(os.environ.get("SN_CLI_SPAWN_WAIT", "300"))
+SPAWN_POLL_S = 0.1
+#: A wait this long is said on the live line; a shorter one is not worth a word.
+SPAWN_SAY_S = 5.0
+#: Sessions whose turn in flight has called a tool: it is never run again by itself.
+_TURN_ACTED: set = set()
 
 
 _TURN_LIMITS: Dict[str, float] = {}
@@ -569,6 +590,18 @@ _REMINDER_ACK = re.compile(
     r"[^\n.]*(?:\.+|$)[ \t]*\n?")
 
 
+# A model now and then writes its tool call out as text and ends the turn with it: the text went out as the
+# letter or as the answer to a guest (19 of 2,756 last texts, gpt-oss-120b). Only a text that BEGINS
+# as a call counts, or one that ends with the model's own mark of a call: an answer that speaks about one
+# stays an answer. A letter tool's short name counts too: "send_message to alex: ..." reached a guest.
+_WRITTEN_CALL = re.compile(r"""\s*(?:</?\w*<?\|\w+\|>|(?:NO_REPLY\W+)?[<{\[("'`\s]*(?:functions\.)?"""
+                           r"""(?:mcp_\w+[\s:]*[({<]|mcp_\w+\s+\w+=|(?:\w+[\s({"']+)?to_message_id["']?\s*[=:]"""
+                           r"""|(?:send_message|inbox_reply)\s+(?:to\s+@?[\w-]+|\d+)\s*:)|(?s:.*)<\|call\|>\s*$)""")
+_CALL_IT = ("[From the node, not from a person] Nothing was sent: your last answer was a tool call written as "
+            "text. Call the tool itself now. If no tool is needed, write only the words of your answer.")
+_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
 def _strip_reminder_ack(text: str) -> str:
     """Drop the model's answer to a runtime reminder from a block of reply text.
     '' when the block held nothing else."""
@@ -900,6 +933,25 @@ def agent_activity(agent: str) -> dict:
     return {"agent": agent, "turns": turns, "last": _AGENT_LAST_TURN.get(agent)}
 
 
+async def _evict_idle(session_id: str, proc) -> None:
+    """Kill an idle session's process to free a cap slot, then forget it only if it
+    is still the same idle session.
+
+    The kill is awaited, and in that wait the session's next message can arrive: the
+    turn takes the send lock, finds the process dying, and respawns it. Forgetting
+    after that wiped the NEW process and the turn's state, and the turn failed with
+    KeyError on its own session id: a 502 and "I could not answer" to the guest
+    (stub run, 80 guests on a 50-process pool, 2026-12-21). A turn
+    in flight owns its process; it recovers a dead one by its own retry."""
+    await _kill_tree(session_id, proc, "evicted to free a cap slot")
+    lock = _SEND_LOCKS.get(session_id)
+    if _PROCESSES.get(session_id) is not proc or (lock is not None and lock.locked()):
+        logger.info("claude-cli session=%s took a turn while being evicted; left to it",
+                    session_id)
+        return
+    _forget_process(session_id)
+
+
 def _forget_process(session_id: str) -> None:
     """Drop the per-process bookkeeping of a session whose process is gone:
     reclaimed, evicted, stopped or found dead. The conversation, agent and
@@ -1200,19 +1252,27 @@ def _message_origin_env(metadata: Optional[Dict[str, Any]]) -> Dict[str, str]:
     wake_desk = (metadata or {}).get("wake_desk")
     if "desk:" not in conversation and isinstance(wake_desk, str) and wake_desk:
         conversation = f"desk:{wake_desk}"
+    env = {"SN_MESSAGE_ORIGIN_TRUST": _trust_of(metadata)}
+    # The conversation this turn is in, the only one a turn for anybody but an
+    # administrator may read. A wake (runner-...) names itself instead: core-api knows its
+    # conversation from the messages that wake was given.
+    own = str((metadata or {}).get("conversation") or "").partition(":")[2]
+    if own:
+        env["SN_MESSAGE_TURN_WAKE" if own.startswith("runner-") else "SN_MESSAGE_TURN_CONVERSATION"] = own
     marker = conversation.find("desk:")
     if marker == -1:
-        return {}
+        return env
     destination = conversation[marker:].strip()
     if destination == "desk:":
-        return {}
+        return env
     return {
+        **env,
         "SN_MESSAGE_ORIGIN_CHANNEL": "internal",
         "SN_MESSAGE_ORIGIN_CONVERSATION": destination,
     }
 
 
-# The tools every agent has for its own work, in Claude Code's names (Flint
+# The runtime's own tools an agent may be granted, in Claude Code's names (Flint
 # reads them the same way; Claude Code skips LS, which Glob covers there).
 # Everything else an agent can do comes from what it was granted, which
 # core-api renders into its .mcp.json. Without the list each runtime offered
@@ -1223,14 +1283,98 @@ AGENT_BASE_TOOLS = ("Read", "Write", "Edit", "Glob", "Grep", "LS", "Bash",
                     "WebSearch", "WebFetch")
 
 
-def _agent_tools(cwd: str) -> str:
-    """The agent's tool list for --tools: the base set and its granted servers."""
+# Flint hands a turn its MCP tools whole only while they are few (FLINT_MCP_INLINE_MAX,
+# 30 at the normal spend); past that the model loads them through its own tool_search.
+# Claude Code has no such tool, so the list above never names it, and Flint's --tools
+# filter then took tool_search away too: on a demo node John had 8
+# built-ins of 75 tools, no way to reach Screenbox, and told the owner "no virtual
+# desktops are installed". tool_search only finds tools this list already allows.
+FLINT_TOOL_SEARCH = "tool_search"
+
+
+def _runtime_tools_off(cwd: str) -> List[str]:
+    """The runtime's own tools this agent was not granted (bash, fs, fetch), which
+    core-api writes into withheld-tools.json at every regenerate. A file without
+    the key was written before these grants were enforced: nothing is taken away."""
     try:
-        with open(os.path.join(cwd, ".mcp.json")) as fh:
-            servers = sorted(json.load(fh).get("mcpServers") or {})
+        with open(os.path.join(cwd, "withheld-tools.json")) as fh:
+            return list(json.load(fh).get("runtime_off") or [])
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+# How many MCP tools a Flint agent is shown at once; past it Flint shows only its
+# own tools and hides the granted ones behind tool_search. At Flint's 30 a seller
+# with documents, planner, messages and Drive was over the line, saw the disk but
+# not the documents, and never opened the price sheet (demo node, 2026-12-22).
+# 60 shows a working agent everything it was granted; an administrator with every
+# server still searches.
+FLINT_MCP_INLINE_MAX = "60"
+
+
+# The catalogue row behind each of the runtime's own tools.
+_RUNTIME_ROW = {"Bash": "bash", "WebSearch": "fetch", "WebFetch": "fetch",
+                **{t: "fs" for t in ("Read", "Write", "Edit", "Glob", "Grep", "LS")}}
+
+
+def _trust_of(metadata) -> str:
+    """A session that says nothing is the node's own; an unknown word is the lowest."""
+    trust = (metadata or {}).get("trust") or "full"
+    return trust if trust in ("full", "trusted", "standard") else "minimal"
+
+
+def _own_memory_env(runtime: str, session_id: str, metadata, os_user: Optional[str]) -> Dict[str, str]:
+    """A runtime keeps a memory of its own, one per agent: what one person said reached
+    the next person's prompt. The agent's memory is the node's, so this one is off for
+    everybody: Flint, which has no switch for it, gets a state folder per conversation
+    (retention.py clears the old ones), Claude Code runs without it."""
+    meta = metadata or {}
+    if runtime != "flint-cli":
+        return {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    home = pwd.getpwnam(os_user).pw_dir if os_user else os.path.expanduser("~")
+    # A wake's conversation is the wake itself, so its folder is its session's.
+    name = _message_origin_env(meta).get("SN_MESSAGE_TURN_CONVERSATION") or session_id
+    state = os.path.join(home, ".flint")
+    return {"FLINT_DATA_DIR": os.path.join(state, "conversations", hashlib.sha256(name.encode()).hexdigest()[:32]),
+            "FLINT_ENV_DIR": os.path.join(state, "env")}   # its Python (16 MB) stays one for all
+
+
+def _turn_tools(trust: str) -> Optional[set]:
+    """The catalogue rows a turn of this trust may use, whatever the agent was granted
+    (sn_core.turn_tools); None is all of them. Not caught: a turn whose tools cannot be
+    read does not run."""
+    if trust == "full":
+        return None
+    return {r[0] for r in db.query("SELECT name FROM sn_core.turn_tools(%s)", (trust,), fetch=True) or []}
+
+
+def _barred_tools(servers: List[str], may: set) -> List[str]:
+    """Single tools of a server the turn may use that it may not: a guest's turn has the
+    documents and not doci_delete."""
+    rows = db.query("SELECT name FROM sn_core.tools", (), fetch=True) or []
+    return [f"mcp__{s}__{n}" for s in servers if s in may
+            for (n,) in rows if n.startswith(s + "_") and n not in may]
+
+
+def _mcp_servers(cwd: Optional[str]) -> List[str]:
+    try:
+        with open(os.path.join(cwd or "", ".mcp.json")) as fh:
+            return sorted(json.load(fh).get("mcpServers") or {})
     except (OSError, ValueError, AttributeError):
-        servers = []
-    return ",".join(list(AGENT_BASE_TOOLS) + [f"mcp__{s}" for s in servers])
+        return []
+
+
+def _agent_tools(cwd: str, flint: bool = False, may: Optional[set] = None) -> str:
+    """The agent's tool list for --tools: the runtime's own tools it was granted
+    and its granted servers, of these what the turn may use (_turn_tools)."""
+    servers = [s for s in _mcp_servers(cwd) if may is None or s in may]
+    off = set(_runtime_tools_off(cwd))
+    names = [t for t in AGENT_BASE_TOOLS
+             if t not in off and (may is None or _RUNTIME_ROW[t] in may)]
+    names += [f"mcp__{s}" for s in servers]
+    if flint and servers:
+        names.append(FLINT_TOOL_SEARCH)
+    return ",".join(names)
 
 
 def _agent_withheld(cwd: Optional[str]) -> List[str]:
@@ -1243,7 +1387,10 @@ def _agent_withheld(cwd: Optional[str]) -> List[str]:
         return []
     try:
         with open(os.path.join(cwd, "withheld-tools.json")) as fh:
-            names = json.load(fh).get("tools") or []
+            data = json.load(fh)
+        # "by_grant": tools the agent's grant mode does not allow (doci r-- has no
+        # create/update/delete), written by core-api at every regenerate.
+        names = (data.get("tools") or []) + (data.get("by_grant") or [])
     except (OSError, ValueError, AttributeError):
         return []
     return [n for n in names if isinstance(n, str) and n.startswith("mcp__")]
@@ -1297,7 +1444,7 @@ async def _spawn(model_suffix: str,
                  os_user: Optional[str] = None,
                  runtime: str = "claude-cli",
                  provider: Optional[str] = None,
-                 withhold: str = "") -> asyncio.subprocess.Process:
+                 withhold: str = "", trust: str = "full") -> asyncio.subprocess.Process:
     # An agent waiting for its model (the seed's "none"): the runtime would answer
     # "Run --model", which speaks to a developer.
     if model_suffix == "none":
@@ -1334,9 +1481,16 @@ async def _spawn(model_suffix: str,
     if ((FLINT_SKIP_PERMISSIONS or os_user in FLINT_SKIP_PERMISSIONS_USERS)
             if is_flint else SKIP_PERMISSIONS):
         cmd.append("--dangerously-skip-permissions")
+    may = _turn_tools(trust)
     if cwd and os.path.isfile(os.path.join(cwd, ".mcp.json")):
-        cmd.extend(["--tools", _agent_tools(cwd)])
+        cmd.extend(["--tools", _agent_tools(cwd, flint=is_flint, may=may)])
+    elif trust == "minimal":
+        # No agent folder, so no list of its own: the runtime would offer its defaults.
+        cmd.extend(["--tools", "WebSearch,WebFetch"])
     hidden = [n for n in withhold.split(",") if n] + _agent_withheld(cwd)
+    if may is not None:
+        servers = _mcp_servers(cwd)
+        hidden += [f"mcp__{s}" for s in servers if s not in may] + _barred_tools(servers, may)
     if hidden:
         cmd.extend(["--disallowedTools", ",".join(dict.fromkeys(hidden))])
     if system_prompt:
@@ -1363,6 +1517,7 @@ async def _spawn(model_suffix: str,
         for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_API_KEY"):
             env.pop(key, None)
         env["FLINT_UPDATE_CHECK"] = "0"
+        env.setdefault("FLINT_MCP_INLINE_MAX", FLINT_MCP_INLINE_MAX)
     if extra_env:
         env.update(extra_env)
     # Agent identity for tool attribution (planner CLI Remote-User etc.),
@@ -1647,7 +1802,8 @@ class ClaudeCliBackend(SessionBackend):
             #                on the total cap (SN_CLI_MAX_PROCS).
             #   Background pool: SN_CLI_MAX_PROCS - SN_CLI_PERSON_SLOTS slots.
             #                Background sessions are refused when this ceiling
-            #                is reached, even if person slots are free.
+            #                is reached, even if person slots are free. The total
+            #                cap holds for them too: 130 allowed, 216 lived.
             _MAX_PROCS = int(os.environ.get("SN_CLI_MAX_PROCS", "6"))
             _PERSON_SLOTS = int(os.environ.get("SN_CLI_PERSON_SLOTS", "1"))
             _BG_CEILING = _MAX_PROCS - _PERSON_SLOTS
@@ -1661,48 +1817,42 @@ class ClaudeCliBackend(SessionBackend):
                 )
                 return live, bg
 
+            def _bg_full(bg):
+                return _sess_type != "person" and bg >= _BG_CEILING
+
             _live, _live_bg = _proc_counts()
-            _over_cap = (
-                _live >= _MAX_PROCS if _sess_type == "person"
-                else _live_bg >= _BG_CEILING
-            )
-            if _over_cap:
+            if _live >= _MAX_PROCS or _bg_full(_live_bg):
                 # Before refusing: reclaim slots held by IDLE sessions. A live
                 # claude proc is kept alive for resume after its turn finishes; an
                 # idle session (no turn in flight -> its _send_lock not held) then
                 # hogs a cap slot doing nothing (the session-leak that jammed the
-                # cap on 2026-06-16). Evict the oldest idle sessions (dict is in
-                # insertion order) until under cap; a killed idle session respawns
+                # cap on 2026-06-16). Evict the sessions idle the longest
+                # until under cap; a killed idle session respawns
                 # with --resume on its next message, so no context is lost. Refuse
                 # only if every live slot is genuinely mid-turn.
-                # Background spawns only evict other idle background sessions
-                # (never person-facing ones) to avoid displacing a person's turn.
-                for _sid, _p in list(_PROCESSES.items()):
+                # A background spawn takes idle background sessions first, and an idle
+                # person's one only while background work is below its own ceiling:
+                # else a hall of silent guests would leave their agents' mail no place.
+                for _sid, _p in sorted(_PROCESSES.items(), key=lambda x: (
+                        _sess_type != "person" and _SESSION_TYPES.get(x[0]) == "person",
+                        _LAST_USED.get(x[0], 0))):
                     _live, _live_bg = _proc_counts()
-                    if _sess_type == "person" and _live < _MAX_PROCS:
-                        break
-                    if _sess_type != "person" and _live_bg < _BG_CEILING:
+                    if _live < _MAX_PROCS and not _bg_full(_live_bg):
                         break
                     if _sid == session_id or _p.returncode is not None:
                         continue
                     _l = _SEND_LOCKS.get(_sid)
                     if _l is not None and _l.locked():
                         continue  # mid-turn: never evict
-                    # Background sessions must not evict person-facing sessions.
-                    if _sess_type != "person" and _SESSION_TYPES.get(_sid) == "person":
-                        continue
+                    if _bg_full(_live_bg) and _SESSION_TYPES.get(_sid) == "person":
+                        break  # a person's place does not help over the background ceiling
                     logger.info(
                         "claude-cli evicting idle session=%s pid=%s to free a cap slot",
                         _sid, _p.pid,
                     )
-                    await _kill_tree(_sid, _p, "evicted to free a cap slot")
-                    _forget_process(_sid)
+                    await _evict_idle(_sid, _p)
                 _live, _live_bg = _proc_counts()
-                _over_cap = (
-                    _live >= _MAX_PROCS if _sess_type == "person"
-                    else _live_bg >= _BG_CEILING
-                )
-                if _over_cap:
+                if _live >= _MAX_PROCS or _bg_full(_live_bg):
                     raise SpawnCapReached(
                         "agent spawn cap reached (%d/%d live, %d/%d background); "
                         "refusing new %s session %s"
@@ -1726,11 +1876,12 @@ class ClaudeCliBackend(SessionBackend):
             # return to the browser.
             extra_env.update(_message_origin_env(metadata))
             extra_env.update(_person_tz_env(extra_env.get("SN_MESSAGE_ORIGIN_CONVERSATION")))
+            extra_env.update(_own_memory_env(self.runtime_name, session_id, metadata, os_user))
             proc = await _spawn(model_suffix, system_prompt, cwd, extra_env,
                                 session_id=session_id, resume=resume,
                                 os_user=os_user, runtime=self.runtime_name,
                                 provider=self.provider_name,
-                                withhold=_withheld_tools(metadata))
+                                withhold=_withheld_tools(metadata), trust=_trust_of(metadata))
             _PROCESSES[session_id] = proc
             _SESSION_RUNTIME[session_id] = self.runtime_name
             _RUNAS[session_id] = os_user
@@ -1760,6 +1911,8 @@ class ClaudeCliBackend(SessionBackend):
             "claude-cli.create session=%s model=%s pid=%s cwd=%s user=%s",
             session_id, model_suffix, proc.pid, cwd, os_user or _current_user(),
         )
+        if session_id in _SPAWN_QUEUE:      # it has its process: the next in line need not wait out the grace
+            _SPAWN_QUEUE.remove(session_id)
         await asyncio.sleep(SPAWN_GRACE_SEC)
 
     # ------------------------------------------------------------------ send
@@ -1791,11 +1944,19 @@ class ClaudeCliBackend(SessionBackend):
             _TURN_STEP_SEQ.pop(session_id, None)
             _TURN_TEXT[session_id] = ""
             _TURN_STEERS[session_id] = {}
+            _TURN_ACTED.discard(session_id)
             _live_changed(session_id)
             _journal_desk_work(session_id, True)
             try:
                 return await self._send_locked(session_id, history, message)
+            except _StoppedWaiting:
+                return BackendResponse(content="", usage={}, stopped=True,
+                                       stopped_by=_INTERRUPTS[session_id].get("by"))
+            except Exception as e:
+                e.acted = session_id in _TURN_ACTED
+                raise
             finally:
+                _TURN_ACTED.discard(session_id)
                 _remember_last_turn(session_id)
                 _forget_turn(session_id)
                 _TURN_WRITTEN.discard(session_id)
@@ -1893,7 +2054,59 @@ class ClaudeCliBackend(SessionBackend):
         logger.info("claude-cli session=%s: interrupt sent (by %s)", session_id, requested_by or "unknown")
         return {"interrupted": True}
 
+    async def _start(self, session_id, runtime, resume) -> Optional[str]:
+        """create(), and at the process cap a person's turn waits for a free process
+        instead of being refused: nothing of it has run yet. Background work is refused
+        as before, its caller comes back. Returns what to say in debug mode, or None."""
+        meta = runtime.get("metadata") or {}
+
+        async def start():
+            await self.create(session_id, runtime["model"], runtime.get("system_prompt"),
+                              meta, resume=resume)
+        if meta.get("session_type") != "person":
+            await start()
+            return None
+        # create() ties the session to its chat, but a waiting turn has not got there:
+        # without this the chat shows no waiting, and Stop finds no turn to stop
+        if meta.get("conversation"):
+            _bind_conversation(session_id, str(meta["conversation"]))
+        began, refused, said = time.monotonic(), None, False
+        # The line is for a full node only. While there is room people start side by side:
+        # one line for everybody let one process a second start on the whole node
+        if not _SPAWN_QUEUE:
+            try:
+                await start()
+                return None
+            except SpawnCapReached as e:
+                refused = e
+        _SPAWN_QUEUE.append(session_id)
+        try:
+            while True:
+                if _SPAWN_QUEUE[0] == session_id:
+                    try:
+                        await start()
+                        _TURN_PHASE.pop(session_id, None)
+                        return "waited %.0f s for a free process: %s" % (
+                            time.monotonic() - began, str(refused or "others were first").split(";")[0])
+                    except SpawnCapReached as e:
+                        refused = e
+                if session_id in _INTERRUPTS:
+                    raise _StoppedWaiting()
+                waited = time.monotonic() - began
+                if waited >= SPAWN_WAIT_S:
+                    raise refused or SpawnCapReached(
+                        "no free process in %.0f s, %d people ahead" % (waited, _SPAWN_QUEUE.index(session_id)))
+                if waited >= SPAWN_SAY_S and not said:
+                    said = True
+                    _set_phase(session_id, "waiting")
+                    _live_changed(session_id)
+                await asyncio.sleep(SPAWN_POLL_S)
+        finally:
+            if session_id in _SPAWN_QUEUE:      # create() lets the next one through at once
+                _SPAWN_QUEUE.remove(session_id)
+
     async def _send_locked(self, session_id, history, message):
+        trouble: list = []
         proc = _PROCESSES.get(session_id)
 
         # Autorespawn if process gone (gateway restart) or dead
@@ -1945,13 +2158,7 @@ class ClaudeCliBackend(SessionBackend):
             if not resume:
                 resume = _transcript_exists(
                     session_id, _runas_user(runtime.get("metadata")))
-            await self.create(
-                session_id,
-                runtime["model"],
-                runtime.get("system_prompt"),
-                runtime.get("metadata") or {},
-                resume=resume,
-            )
+            trouble.append(await self._start(session_id, runtime, resume))
             proc = _PROCESSES[session_id]
             if proc.returncode is not None:
                 tail = " | ".join(_STDERR_TAILS.get(session_id, [])[-3:])
@@ -1960,13 +2167,7 @@ class ClaudeCliBackend(SessionBackend):
                         "claude-cli session=%s refused resume=%s (%s); "
                         "respawning the other way",
                         session_id, resume, tail[:120])
-                    await self.create(
-                        session_id,
-                        runtime["model"],
-                        runtime.get("system_prompt"),
-                        runtime.get("metadata") or {},
-                        resume=not resume,
-                    )
+                    trouble.append(await self._start(session_id, runtime, not resume))
                     proc = _PROCESSES[session_id]
 
         # If a prior turn was lost before reaching the transcript, re-present
@@ -2052,6 +2253,7 @@ class ClaudeCliBackend(SessionBackend):
             _done_early = False
             stopped_by = None
             _failed = None
+            _asked_again = None      # usage and cost of the answer that was a written call
 
             # A hard wall clock for the whole turn. Each read waits only for
             # the time remaining, including when a child emits no output.
@@ -2215,6 +2417,7 @@ class ClaudeCliBackend(SessionBackend):
                                     _live_append(session_id, _t[len(streamed_reply):], False)
                                 _live_changed(session_id)
                         elif btype == "tool_use":
+                            _TURN_ACTED.add(session_id)
                             tool_calls.append({
                                 "id": block.get("id"),
                                 "name": block.get("name"),
@@ -2278,6 +2481,27 @@ class ClaudeCliBackend(SessionBackend):
                         _failed = str(data.get("result") or _result_subtype or "error")[:500]
                     elif _result_subtype == "success":
                         final_answer = _strip_reminder_ack(data.get("result", "") or "")
+                    if _asked_again:
+                        usage_raw = {k: (usage_raw.get(k) or 0) + (_asked_again[0].get(k) or 0) for k in _USAGE_KEYS}
+                        cost_usd += _asked_again[1]
+                    if (self.runtime_name == "flint-cli" and session_id not in _INTERRUPTS
+                            and _WRITTEN_CALL.match(final_answer)):
+                        logger.warning("flint session=%s: the last text is a written tool call%s: %.120r",
+                                       session_id, ", again" if _asked_again else "", final_answer)
+                        if _asked_again:
+                            _failed = "the model wrote a tool call as text twice"
+                            break
+                        _asked_again = (usage_raw, cost_usd)
+                        content = final_answer = streamed_reply = ""
+                        _TURN_TEXT[session_id] = ""
+                        _live_changed(session_id)
+                        try:
+                            proc.stdin.write((json.dumps({"type": "user", "message": {
+                                "role": "user", "content": _CALL_IT}}) + "\n").encode())
+                            await proc.stdin.drain()
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass    # the process ended on its own; the loop reads that
+                        continue
                     if not content:
                         content = _strip_reminder_ack(data.get("result", "") or "")
                     break
@@ -2317,6 +2541,10 @@ class ClaudeCliBackend(SessionBackend):
                 break  # got a result; leave the retry loop
 
             # The process exited without producing a result.
+            if tool_calls:
+                # It had already done something. Sent again, the work would run twice;
+                # the message is in the transcript, so nothing is lost with it.
+                raise ProcessDied(_eof_error)
             if _attempt == 1:
                 # Both retries exhausted. The person's message is in
                 # ai_session_messages but NOT in the transcript -- the two
@@ -2347,7 +2575,7 @@ class ClaudeCliBackend(SessionBackend):
                 )
                 # Tell the person the turn failed rather than leaving silence.
                 # A8 asserts this honest-failure shape and passes on the stand.
-                raise RuntimeError(_eof_error)
+                raise ProcessDied(_eof_error)
 
             # First failure: log, respawn once, then retry.
             logger.warning(
@@ -2355,6 +2583,7 @@ class ClaudeCliBackend(SessionBackend):
                 "retrying once. %s",
                 session_id, _eof_error,
             )
+            trouble.append("the process ended before a result, started again")
             _TURN_TEXT[session_id] = ""
             if _retry_runtime is None:
                 _retry_runtime = _load_session_runtime(session_id)
@@ -2365,12 +2594,7 @@ class ClaudeCliBackend(SessionBackend):
                     session_id, _runas_user(_retry_runtime.get("metadata")))
             if _RESUME_MISMATCH.search(_tail_for_mismatch or ""):
                 _resume = not _resume
-            await self.create(
-                session_id, _retry_runtime["model"],
-                _retry_runtime.get("system_prompt"),
-                _retry_runtime.get("metadata") or {},
-                resume=_resume,
-            )
+            trouble.append(await self._start(session_id, _retry_runtime, _resume))
             # Loop continues to attempt 2 (index 1)
 
         # Map usage. CLI returns at least {input_tokens, output_tokens, ...}
@@ -2407,21 +2631,6 @@ class ClaudeCliBackend(SessionBackend):
                 "requests": request_usages,
             }
 
-        # Silent-turn guard: the model ran tools but never emitted any assistant
-        # text, so content is empty. Without this the caller stores "" and the
-        # chat shows "The agent did not reply." with nothing to go back to. One
-        # service line turns the silent end into an honest one. The owner asked for
-        # this as a hotfix on 2026-11-04 after a live occurrence.
-        if (not content and not _failed and not _stopped
-                and tool_calls and not _done_early):
-            n = len(tool_calls)
-            content = ("[runtime] the turn ran %d tool call%s but ended without "
-                       "any reply text. Try asking again." % (n, "" if n == 1 else "s"))
-            if not final_answer:
-                final_answer = content
-            logger.warning("claude-cli session=%s: silent turn guard fired "
-                           "(%d tool calls, no reply text)", session_id, n)
-
         return BackendResponse(
             content=content,
             usage=usage,
@@ -2430,6 +2639,7 @@ class ClaudeCliBackend(SessionBackend):
             stopped_by=stopped_by,
             failed=_failed if not _stopped else None,
             final_answer=final_answer if not (_stopped or _failed) else "",
+            trouble="; ".join(t for t in trouble if t) or None,
         )
 
     # ----------------------------------------------------------------- close

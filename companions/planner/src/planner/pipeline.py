@@ -312,6 +312,7 @@ class Pipeline:
                 summary=task.status,
                 workflow_id=getattr(task, "workflow_id", None),
                 task_status=getattr(task, "status", None),
+                actor=actor,
             )
 
         # Wake the reviewer (pending_review) or assignee (other transitions).
@@ -344,6 +345,9 @@ class Pipeline:
             task_id=task.id,
             to_status=task.status,
             task_title=task.title,
+            wait_reason=getattr(task, "wait_reason", None),
+            close_outcome=getattr(task, "close_outcome", None),
+            actor=actor,
         )
 
         return task

@@ -30,6 +30,8 @@ _TAG = "send-outbound"
 
 CREDS_FILE = get("AGENT_ACCOUNTS_FILE",
                  "/opt/smart-node/mail/agent-accounts.env")
+PROVISIONED_FILE = get("AGENT_PROVISIONED_FILE",
+                       "/var/lib/smart-node/mail/provisioned-accounts.env")
 
 # Every queued outbound row, oldest first. Column order is consumed
 # positionally below -- common.db.query returns plain tuples.
@@ -43,11 +45,6 @@ SCAN_SQL = """
        AND (ms.send_next_at IS NULL OR ms.send_next_at <= now())
      ORDER BY m.id
 """
-
-
-def _cred_key(addr):
-    """The PW_ key the mail companion stored for an address (@ and . -> _)."""
-    return "PW_" + addr.replace("@", "_").replace(".", "_")
 
 
 # --- Egress guard -----------------------------------------
@@ -300,20 +297,11 @@ def _is_system_owner_notification(channel_type, recipient, metadata, targets=Non
     return True
 
 
-def _load_passwords(path):
-    """Parse the generate-once creds file into {PW_key: password}."""
-    out = {}
-    try:
-        with open(path) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, val = line.split("=", 1)
-                out[key.strip()] = val.strip()
-    except FileNotFoundError:
-        LOG(_TAG, "creds file not found: %s" % path)
-    return out
+def _passwords():
+    """Every mailbox password this node holds: the installer's accounts file, and
+    the mailboxes the node made itself for its agents (core-api
+    lib/agent_mailbox.py). The node's own are the newer word."""
+    return {**mailcreds.load_passwords(CREDS_FILE), **mailcreds.load_passwords(PROVISIONED_FILE)}
 
 
 # A send that failed for a reason that passes is tried again, with the wait
@@ -653,7 +641,7 @@ _SENDERS = {
 
 
 def main():
-    passwords = _load_passwords(CREDS_FILE)
+    passwords = _passwords()
     rows = db.query(SCAN_SQL, fetch=True) or []
     LOG(_TAG, "send pass start -- %d queued%s"
         % (len(rows), "" if contacts.enabled() else " (contact gate: report-only)"))

@@ -172,7 +172,7 @@ const _modeSeg = document.getElementById('mode');
 // arrive from /api/me at boot. They exist so that no label in this file has to
 // name a particular person or a particular domain: on somebody else's node a
 // literal is simply wrong, and it is wrong silently.
-let meIdentity = { user: null, handle: null, role: null, mailDomain: null, voiceUrl: null };
+let meIdentity = { user: null, handle: null, role: null, mailDomain: null, voiceUrl: null, debug: false };
 let meAuthUrl = '';   // Authum's address, from /api/me (sign out, password)
 
 // The contacts registry, handle (lower-cased) -> display name, resolved by the
@@ -738,14 +738,24 @@ function paintJump() {
 // One stored message of the chat, drawn at the end of the thread.
 function drawStored(m, opts) {
   const isUser = m.role === 'user';
+  // The agent has asked a colleague: a sign and not a sentence, so it needs no language.
+  // It stands until the next words of an agent.
+  if (!isUser && !m.silent) thread.querySelectorAll('.is-checking').forEach((e) => e.remove());
+  if (m.checking) {
+    const sign = document.createElement('div');
+    sign.className = 'sn-status sn-status--work is-checking';
+    sign.textContent = 'Checking';
+    return thread.appendChild(sign);
+  }
   // A user turn goes through userHtml so a pasted block stays collapsed after
   // a reload, as it was when sent. A reply cut short by Stop keeps its
   // mark after a reload.
   const el = bubble(isUser ? 'user' : 'agent',
     isUser ? userHtml(m.content)
-           : (snHumanFailure(m.content) ? `<span class="sn-reconnect">${esc(snHumanFailure(m.content))}</span>`
-             : window.snFormatter ? snFormatter.format(m.content, {}) : esc(m.content))
+           : (m.failure ? '<span></span>' : window.snFormatter ? snFormatter.format(m.content, {}) : esc(m.content))
              + (m.stopped ? stoppedNote(null) : ''), opts);
+  if (el && m.failure) drawFailure(el, m.failure, opts && opts.retryText);
+  if (el && m.debug) debugLine(el, m.debug, m.created_at);
   // What "Copy as Markdown" hands back: the message as it was written.
   if (el) el._raw = m.content;
   if (el) stampTime(el, m.created_at);
@@ -786,7 +796,11 @@ async function loadHistory(id) {
     const atBottom = !sc || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 40;
     const keepTop = sc ? sc.scrollTop : 0;
     t.innerHTML = '';
-    for (const m of (messages || [])) drawStored(m);
+    // The question a failed answer belongs to: Try again sends it once more. Only the
+    // chat's last word offers it; an older failure has been talked past.
+    const _all = messages || [];
+    _all.forEach((m, i) => drawStored(m, m.failure && i === _all.length - 1
+      ? { retryText: (_all.slice(0, i).reverse().find((x) => x.role === 'user') || {}).content } : undefined));
     // The newest stored message on screen: the live stream's next "this chat
     // changed" reads only what came after it (refreshOpenChat).
     const _newest = (messages || [])[(messages || []).length - 1];
@@ -809,7 +823,7 @@ async function loadHistory(id) {
     // stored it, and the reply that did not come, with Try again.
     for (const f of _failed[id] || []) {
       if (!(messages || []).some((m) => m.role === 'user' && m.content === f.text)) bubble('user', userHtml(f.text, id));
-      failedTurn(id, f.text, f.message);
+      failedTurn(id, f.text, f.failure);
     }
     // The person's last message with no answer while nothing works on it, seen
     // after a reload (the failure was only on the screen that sent it). A
@@ -817,7 +831,7 @@ async function loadHistory(id) {
     const _lm = (messages || [])[(messages || []).length - 1];
     if (_lm && _lm.role === 'user' && !hasTurns(id) && !(_failed[id] || []).some((f) => f.text === _lm.content)
         && _deskWorkKnown === true && !_deskWork[id] && Date.now() - new Date(_lm.created_at).getTime() > 60000) {
-      failedTurn(id, _lm.content, 'No reply.');
+      failedTurn(id, _lm.content, NO_ANSWER);
     }
     // heads, day lines, avatars drawn now, in this step (chat-authors.js)
     if (window.snAuthorsPaint) window.snAuthorsPaint();
@@ -1214,7 +1228,8 @@ async function loadMe() {
   let me;
   try { me = await (await fetch('/api/me', { headers: { Accept: 'application/json' } })).json(); }
   catch { me = { user: null, authUrl: null, mailDomain: null }; }
-  meIdentity = { user: me.user || null, handle: me.handle || null, role: me.role || null, mailDomain: me.mailDomain || null, voiceUrl: me.voiceUrl || null };
+  meIdentity = { user: me.user || null, handle: me.handle || null, role: me.role || null, mailDomain: me.mailDomain || null, voiceUrl: me.voiceUrl || null, debug: !!me.debug };
+  if (window.snDebugKnown) window.snDebugKnown(meIdentity.debug);
   $('#whoName').textContent = me.user || 'unknown';
   const form = $('#logoutForm');
   meAuthUrl = me.authUrl ? me.authUrl.replace(/\/$/, '') : '';
@@ -1666,15 +1681,19 @@ const _sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // cut off by its counted length).
 const LIVE_STATE_WORDS = { working: 'Thinking', writing: 'Writing the answer',
   queued: 'Queued, answered after the current turn', stopping: 'Stopping',
-  reconnecting: 'Reconnecting', compacting: 'Compacting context',
-  'node-unavailable': 'The node is not answering' };
+  compacting: 'Compacting context' };
+// Waiting for a free place, for the node to come back, for a dropped line: one calm
+// line for all of them. Which one it is, is said in the node's debug mode.
+const LONGER = 'Taking a little longer than usual';
+const LONGER_WHY = { waiting: 'waiting for a free process', reconnecting: 'the request came back without its answer',
+  'node-unavailable': 'the node is not answering' };
 function liveLabelWords(l) {
   const i = l.indexOf(': ');
+  if (LONGER_WHY[l]) return LONGER + (meIdentity.debug ? ' (' + LONGER_WHY[l] + ')' : '');
   if (i < 0) return LIVE_STATE_WORDS[l] || l;
   const state = l.slice(0, i), on = l.slice(i + 2);
   return state === 'thinking' ? 'Thinking: ' + on
     : state === 'thinking-after' ? 'Thinking over: ' + doingWords(on)
-    : state === 'no-liveness' ? 'No sign of life since ' + on
     : state === 'working' ? doingWords(on) : l;
 }
 
@@ -1702,7 +1721,6 @@ function thinkingIndicator(el, t0) {
     const s = Math.floor((Date.now() - start) / 1000);
     const w = liveLabelWords(label);
     if (lab.textContent !== w) lab.textContent = w;
-    if (lab.classList) lab.classList.toggle('is-offline', label === 'node-unavailable' || /^no-liveness: /.test(label));
     // A real separator in the text, not only the flex gap: without it the label and
     // the seconds read as one word ("Thinking19s") whenever the gap does not apply,
     // and always when the text is copied. No-break, so it neither
@@ -1778,6 +1796,7 @@ function turnBubble(turn, arrive) {
 // What a running turn's line says, the chat agent's and a colleague's alike:
 // the tool it is calling; between tool calls, what the model is on.
 function liveLabelOf(x) {
+  if (x.phase === 'waiting') return 'waiting';
   if (x.action) return 'working: ' + x.action;
   if (x.phase === 'writing') return 'writing';
   if (x.phase === 'thinking' && x.thought) return 'thinking: ' + x.thought;
@@ -1810,12 +1829,7 @@ function paintTurn(turn) {
   if (turn.state === 'queued') turn.think.setLabel('queued');
   else if (turn.state === 'cancelling') turn.think.setLabel('Cancelling queued message');
   else if (turn.state === 'stopping') turn.think.setLabel('stopping');
-  else if (turn.nodeUnavailableSince) {
-    const downFor = Date.now() - turn.nodeUnavailableSince;
-    turn.think.setLabel(downFor >= NO_SIGN_OF_LIFE_MS
-      ? 'no-liveness: ' + new Date(turn.nodeUnavailableSince).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      : 'node-unavailable');
-  }
+  else if (turn.nodeUnavailableSince) turn.think.setLabel('node-unavailable');
   else turn.think.setLabel(liveLabelFor(turn));
   paintTurnStop(turn);
 }
@@ -1915,34 +1929,23 @@ function chatErrored(r, data) {
   return /^\s*\[ERROR\]/.test(c) || /Gateway returned\s+5\d\d/.test(c);
 }
 
-// Friendly copy for a failed turn. Distinguish timeout from overload so the
-// message is accurate: a long response hitting a 504/524 is not the same as
-// the spawn cap being full (429) or a true backend error (502/503).
-function chatErrorMessage(r, data) {
-  const status = r ? r.status : 0;
-  const detail = String((data && (data.error || data.content)) || '');
-  if (status === 504 || status === 524)
-    return 'The agent did not respond in time. Please try again.';
-  if (status === 429 || /spawn cap reached/i.test(detail))
-    return 'All agent slots are busy. Please try again in a moment.';
-  if ([502, 503].includes(status) || /Gateway returned\s+5\d\d/i.test(detail))
-    return 'Could not reach the agent. Please try again.';
-  if (/\[ERROR\]/i.test(detail))
-    return 'The agent encountered an error. Please try again.';
-  return 'Could not reach the agent. Please try again.';
-}
+// What this page says itself, when the node could not say it: every other failure
+// comes worded from the node (core-api lib/turn_failures.py) with the stored message.
+const NO_ANSWER = { code: 'failed', text: 'Could not answer. Your message is saved.', action: 'retry' };
+const NOT_SENT = { code: 'unsent', text: 'Not sent. Check the connection.', action: 'retry' };
 
-// A turn the CLI could not do comes back as an "answer" that is really an API
-// error. The reader gets a calm state, not the raw line; the line stays in the
-// event log. Temporary conditions (limit, overload) are waiting, not breakage.
+// Rows written before the node told a failure from an answer hold the runtime's raw
+// line: it is a failure like any other.
 window.snHumanFailure = function (text) {
-  const t = String(text || '').trim();
-  if (!/^(API Error\b|Prompt is too long|Claude AI usage limit reached|You've hit your (usage )?limit)/i.test(t)) return null;
-  if (/\b429\b|rate.?limit|usage limit|hit your/i.test(t)) return 'Waiting: the subscription limit is reached. The agent continues when it resets.';
-  if (/\b(529|503|502)\b|overload/i.test(t)) return 'The model is busy right now. Please try again in a moment.';
-  if (/too long/i.test(t)) return 'This chat has grown too long for the model. Start a new chat to continue.';
-  return 'The agent could not finish this turn. Please try again.';
+  return /^(API Error\b|Prompt is too long|Claude AI usage limit reached|You've hit your (usage )?limit)/i.test(String(text || '').trim())
+    ? NO_ANSWER.text : null;
 };
+// A stored answer as the outcome of its turn.
+function storedOutcome(a) {
+  if (a.failure) return { kind: 'failed', failure: a.failure, debug: a.debug };
+  return a.stopped ? { kind: 'stopped', content: a.content || '', by: null }
+    : { kind: 'ok', content: a.content || '', silent: !!a.silent, debug: a.debug };
+}
 
 async function fetchHistory(deskId) {
   try {
@@ -1967,7 +1970,7 @@ function replyFor(msgs, turn) {
 // passed, or the connection dropped): the turn goes on in the gateway and its
 // answer is stored when it ends. Wait for it for as long as the gateway says this
 // chat still has a turn running. The old wait gave up after two minutes and said
-// "did not respond in time" over a turn that was still working (the case
+// that nothing came, over a turn that was still working (the case
 // logged on example-node 2026-09-15). Only a chat that has gone quiet for 30 s
 // without the answer appearing is given up on.
 // The next word about this chat from the live stream (an event about it, any
@@ -2025,16 +2028,21 @@ async function runTurn(deskId, turn, text, ag) {
   } catch (e) {
     r = null; data = {};
   }
-  if (r && r.ok && data && data.stopped) return { kind: 'stopped', content: data.content || '', by: data.stopped_by };
+  if (r && r.ok && data && data.stopped && data.stopped_by !== 'turn_seconds') return { kind: 'stopped', content: data.content || '', by: data.stopped_by };
   if (r && r.ok && data && data.cancelled) return { kind: 'cancelled' };
-  if (r && r.ok && data && data.failed) return { kind: 'error', message: data.content || 'The agent could not answer.' };
+  if (r && r.ok && data && (data.failed || data.stopped)) {
+    // the node's own words are on the stored row
+    const _mf = await fetchHistory(deskId);
+    const _sf = _mf && replyFor(_mf, turn);
+    return _sf ? storedOutcome(_sf) : { kind: 'failed', failure: NO_ANSWER };
+  }
   if (r && r.ok && data && !data.working && !chatErrored(r, data)) {
     if (String(data.content || '').trim()) {
       // the stored row says what it is (an agent's silence is the node's mark):
       // a quick NO_REPLY was drawn as text until the chat was read again (D7)
       const _m0 = await fetchHistory(deskId);
       const _s0 = _m0 && replyFor(_m0, turn);
-      return { kind: 'ok', content: data.content, specialist: data.specialist, silent: !!(_s0 && _s0.silent) };
+      return { kind: 'ok', content: (_s0 && _s0.content) || data.content, specialist: data.specialist, silent: !!(_s0 && _s0.silent), debug: _s0 && _s0.debug };
     }
     // The sync response said ok but carried no text. On a long turn the body
     // can be dropped while the stored answer has already landed in history.
@@ -2042,9 +2050,7 @@ async function runTurn(deskId, turn, text, ag) {
     // there yet, same path a quiet sync takes.
     const _msgs = await fetchHistory(deskId);
     const _a = _msgs && replyFor(_msgs, turn);
-    if (_a && String(_a.content || '').trim()) {
-      return { kind: 'ok', content: _a.content, specialist: _a.specialist || data.specialist, silent: !!_a.silent };
-    }
+    if (_a && (_a.failure || String(_a.content || '').trim())) return storedOutcome(_a);
   }
   // No answer in hand. Never resend blindly: the turn may be running or done on
   // the server, and a resend would run the work twice. Wait for its stored answer.
@@ -2055,15 +2061,14 @@ async function runTurn(deskId, turn, text, ag) {
   const _alive = _deskWork[deskId] && _deskWork[deskId].in_progress;
   if (turn.think && !(data && data.working) && !_alive) turn.think.setLabel('reconnecting');
   const got = await awaitReply(deskId, turn);
-  if (got && got.lost) return { kind: 'lost' };
-  if (got) return got.stopped ? { kind: 'stopped', content: got.content || '', by: null }
-    : { kind: 'ok', content: got.content || '', silent: !!got.silent };
-  if (data && data.working) {
-    return { kind: 'late', message: data.content || 'The agent is still working. The response will appear in this chat.' };
-  }
+  if (got && got.lost) return { kind: 'failed', failure: NO_ANSWER };
+  if (got) return storedOutcome(got);
+  if (data && data.working) return { kind: 'late' };
   // Never post the message a second time.  A dropped response does not prove the
   // first request failed before it became durable.
-  return { kind: 'error', message: chatErrorMessage(r, data) };
+  const _last = await fetchHistory(deskId);
+  const _kept = _last && _last.some((m) => m.role === 'user' && m.client_turn_id === turn.clientTurnId);
+  return { kind: 'failed', failure: _kept || (r && r.ok) ? NO_ANSWER : NOT_SENT };
 }
 
 function stoppedNote(by) {
@@ -2172,26 +2177,46 @@ function usedLine(el, tools) {
 // the stored history every few seconds, and a failed turn may have stored nothing:
 // a failure drawn only once was wiped a moment later with the question above it.
 const _failed = {};
-function failedTurn(deskId, text, message) {
+function failedTurn(deskId, text, failure) {
   const el = bubble('agent', '<span></span>');
   if (!el) return;
   el._retry = () => {
     _failed[deskId] = (_failed[deskId] || []).filter((f) => f.text !== text);
     deliverChat(deskId, text);
   };
-  failedReply(el, message);
+  drawFailure(el, failure);
 }
 // A reply that did not come says so and offers to send the same text again, on
 // the person's press only: an automatic resend could run the work twice.
-function failedReply(el, text) {
-  el.innerHTML = `<span class="sn-msg-err">${esc(text)}</span>`
-    + (el._retry ? ' <button type="button" class="sn-btn sn-btn--ghost sn-retry">Try again</button>' : '');
+// Drawn as any quiet line of the chat: what is said and which button follows are the
+// node's (failure.action). A failure without its question offers no resend.
+const FAILURE_ACTIONS = {
+  retry: ['Try again', null],
+  'new-chat': ['New chat', () => createDeskFor(deskAgent(desks.find((d) => d.id === activeId)), 'New chat')],
+  agent: ['Open the agent', () => openAgentPage(deskAgent(desks.find((d) => d.id === activeId)))],
+  limits: ['Open limits', () => { location.href = '/limits/'; }],
+};
+function drawFailure(el, failure, retryText) {
+  const f = failure || NO_ANSWER;
+  if (retryText && !el._retry) el._retry = () => deliverChat(activeId, retryText);
+  const [word, go] = FAILURE_ACTIONS[f.action] || FAILURE_ACTIONS.retry;
+  const act = go || el._retry;
+  const until = f.until && !isNaN(new Date(f.until)) ? ' It resets ' + new Date(f.until).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + '.' : '';
+  el.innerHTML = `<span class="sn-failed">${esc(f.text + until)}</span>`
+    + (act ? ` <button type="button" class="sn-btn sn-btn--ghost sn-retry">${esc(word)}</button>` : '');
   const b = el.querySelector('.sn-retry');
-  if (b) b.addEventListener('click', () => { b.disabled = true; el._retry(); }, { once: true });
+  if (b) b.addEventListener('click', () => { if (!go) b.disabled = true; act(); }, { once: !go });
+}
+// Why, under a message, in the node's debug mode: the node sends it to nobody else.
+function debugLine(el, why, at) {
+  const d = document.createElement('div');
+  d.className = 'sn-debug';
+  d.textContent = (at ? new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + '  ' : '') + why;
+  el.appendChild(d);
 }
 function renderOutcome(el, outcome, ag) {
   const fmt = (raw, spec) => (window.snFormatter ? snFormatter.format(raw, { specialist: spec || ag }) : esc(raw));
-  if (!outcome) return failedReply(el, 'Could not reach the agent.');
+  if (!outcome) return drawFailure(el, NOT_SENT);
   if (outcome.kind === 'ok' && outcome.silent) {
     // the agent's silence, as the node marks it (NO_REPLY, or a turn that
     // answered through its tools): not drawn, and not "did not reply" (D2)
@@ -2204,8 +2229,9 @@ function renderOutcome(el, outcome, ag) {
     const html = _hf ? `<span class="sn-reconnect">${esc(_hf)}</span>`
       : String(outcome.content || '').trim() ? fmt(outcome.content, outcome.specialist) : '';
     // An empty answer is a reply that did not come: said, never just removed.
-    if (!html.trim()) return failedReply(el, 'The agent did not reply.');
+    if (!html.trim()) return drawFailure(el, NO_ANSWER);
     el.innerHTML = html;
+    if (outcome.debug) debugLine(el, outcome.debug);
     el._raw = outcome.content;
     if (outcome.silent) el.dataset.silent = '1';
     el.dataset.at = new Date().toISOString();
@@ -2218,13 +2244,12 @@ function renderOutcome(el, outcome, ag) {
     el.innerHTML = (String(outcome.content || '').trim() ? fmt(outcome.content) : '') + stoppedNote(outcome.by);
     el._raw = outcome.content || '';
   } else if (outcome.kind === 'late') {
-    el.innerHTML = `<span class="sn-reconnect">${esc(outcome.message)}</span>`;
+    el.innerHTML = `<span class="sn-reconnect">${esc(LONGER)}</span>`;
   } else if (outcome.kind === 'waiting-stopped') {
     el.innerHTML = '<span class="sn-reconnect">Stopped waiting; if the turn is still running, its answer will appear here.</span>';
-  } else if (outcome.kind === 'lost') {
-    failedReply(el, 'This turn was lost when the node restarted.');
   } else {
-    failedReply(el, String(outcome.message || '').replace(/\s*Please try again\.?$/, ''));
+    drawFailure(el, outcome.failure);
+    if (outcome.debug) debugLine(el, outcome.debug);
   }
 }
 
@@ -2270,14 +2295,12 @@ function settleTurn(deskId, turn, outcome, ag) {
   if (turn.think) turn.think.stop();
   // Painted only if its bubble is still on screen. In another chat, or after the
   // thread was rebuilt, the stored history already carries the outcome.
-  const failed = !outcome || ['error', 'lost'].includes(outcome.kind)
-    || (outcome.kind === 'ok' && !String(outcome.content || '').trim());
+  const failed = !outcome || outcome.kind === 'failed'
+    || (outcome.kind === 'ok' && !outcome.silent && !String(outcome.content || '').trim());
   if (failed) {
-    const message = !outcome ? 'Could not reach the agent.'
-      : outcome.kind === 'lost' ? 'This turn was lost when the node restarted.'
-      : outcome.kind === 'ok' ? 'The agent did not reply.'
-      : String(outcome.message || '').replace(/\s*Please try again\.?$/, '');
-    (_failed[deskId] = _failed[deskId] || []).push({ text: turn.text, message });
+    const failure = !outcome ? NOT_SENT : outcome.failure || NO_ANSWER;
+    // one the node has stored is in the history itself
+    if (failure === NOT_SENT || failure === NO_ANSWER) (_failed[deskId] = _failed[deskId] || []).push({ text: turn.text, failure });
   }
   // never reached the node: it was not sent, so no tick
   if (!outcome && turn.userEl) { const tick = turn.userEl.querySelector('.sn-read'); if (tick) tick.remove(); }
@@ -2504,7 +2527,6 @@ $('#orchSend').addEventListener('click', () => sendChat());
 var _deskWork = {};
 var _deskWorkKnown = null;
 const NODE_UNAVAILABLE_MS = 5000;
-const NO_SIGN_OF_LIFE_MS = 60000;
 var _deskWorkLastOkAt = Date.now();
 var _deskWorkFailedSince = null;
 var _nodeUnavailableSince = null;
@@ -3316,7 +3338,7 @@ async function refreshOpenChat() {
     _histLen[id] = (_histLen[id] || 0) + add.length;
     if (window.snAuthorsPaint) window.snAuthorsPaint();
     paintChatControls();
-    const _last = add.filter((m) => !m.silent).pop();
+    const _last = add.filter((m) => !m.silent && !m.checking).pop();
     if (_last) _deskMeta[id] = deskLast(_last.content, _last.created_at, _last.author);
     renderTabs();
   } catch {}

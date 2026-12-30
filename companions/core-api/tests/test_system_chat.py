@@ -44,6 +44,18 @@ def _system_desks(db):
         return cur.fetchall()
 
 
+@pytest.fixture
+def agent(db):
+    """An enabled agent whose name is not its slug."""
+    slug, title = "sys-" + uuid.uuid4().hex[:8], "Test Name"
+    with db(commit=True) as cur:
+        cur.execute("INSERT INTO sn_config.agents (slug, title, enabled, tenant_id) VALUES (%s, %s, true, 1)",
+                    (slug, title))
+    yield {"slug": slug, "title": title}
+    with db(commit=True) as cur:
+        cur.execute("UPDATE sn_config.agents SET enabled = false, archived_at = now() WHERE slug = %s", (slug,))
+
+
 def _key():
     return "test:" + uuid.uuid4().hex
 
@@ -109,26 +121,17 @@ def test_its_lines_read_as_the_systems(db):
     with db(commit=True) as cur:
         cur.execute("UPDATE sn_core.message_state ms SET status = 'processed' FROM sn_core.messages m "
                     "WHERE ms.message_id = m.id AND m.metadata->>'key' = %s", (key,))
-    lines = [m for m in desk_history(desk["id"], SimpleNamespace(tenant_id=1))["messages"]
+    lines = [m for m in desk_history(desk["id"], SimpleNamespace(tenant_id=1, role="user", actor_id=None))["messages"]
              if m["content"] == "Something needs you."]
     assert lines and all(m["system"] is True for m in lines) and "reminder" not in lines[0]
 
 
-def test_a_broken_agent_is_told(db):
+def test_a_broken_agent_is_told(db, agent):
     from routes.agents import RuntimeAction, agent_runtime_action
-    with db() as cur:
-        cur.execute("SELECT slug FROM sn_config.agents WHERE enabled AND archived_at IS NULL ORDER BY id LIMIT 1")
-        slug = cur.fetchone()["slug"]
-        cur.execute("SELECT status, last_error FROM sn_core.agent_runtime WHERE agent_slug = %s", (slug,))
-        was = cur.fetchone()
-    try:
-        agent_runtime_action(slug, RuntimeAction(action="broken", error="wake 500 (3 consecutive)"))
-        lines = _lines(db, f"broken:{slug}")
-        assert lines and "wake 500" not in lines[-1]["content"] and f"/agents/{slug}" in lines[-1]["content"]
-    finally:
-        with db(commit=True) as cur:
-            cur.execute("UPDATE sn_core.agent_runtime SET status = %s, last_error = %s WHERE agent_slug = %s",
-                        (was["status"] if was else "free", was["last_error"] if was else None, slug))
+    slug = agent["slug"]
+    agent_runtime_action(slug, RuntimeAction(action="broken", error="wake 500 (3 consecutive)"))
+    lines = _lines(db, f"broken:{slug}")
+    assert lines and "wake 500" not in lines[-1]["content"] and f"/agents/{slug}" in lines[-1]["content"]
 
 
 def _overdue(db, monkeypatch, sender, recipient, meta):
@@ -165,16 +168,12 @@ def test_an_unanswered_reminder_whose_chat_is_gone_is_told(db, monkeypatch):
     assert len(lines) == 1 and "check the mail" in lines[0]["content"]
 
 
-def test_the_agent_is_told_by_its_name_not_its_slug(db, monkeypatch):
-    with db() as cur:
-        cur.execute("SELECT slug, title FROM sn_config.agents WHERE enabled AND archived_at IS NULL "
-                    "AND title IS NOT NULL AND title <> slug ORDER BY id LIMIT 1")
-        a = cur.fetchone()
-    mid = _overdue(db, monkeypatch, "system", a["slug"],
+def test_the_agent_is_told_by_its_name_not_its_slug(db, monkeypatch, agent):
+    mid = _overdue(db, monkeypatch, "system", agent["slug"],
                    {"reminder_text": "check the mail",
                     "origin": {"channel": "web-chat", "conversation": f"desk:{uuid.uuid4()}"}})
     (line,) = _lines(db, f"overdue:{mid}")
-    assert a["title"] in line["content"] and a["slug"] not in line["content"]
+    assert agent["title"] in line["content"] and agent["slug"] not in line["content"]
 
 
 def _event(db, event_type, entity_id, payload):

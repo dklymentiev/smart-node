@@ -275,8 +275,8 @@
   // person learns why it is silent instead of waiting for nothing
   const waitLabel = (w) => (w.state === 'busy' ? 'Busy with another task; this is next'
     : w.state === 'queued' ? 'Waiting for ' + nameOf(w.agent) + ' to start'
-    : w.state === 'failing' ? nameOf(w.agent) + ' could not start: the model provider is not answering'
-      + (w.retry_at ? '. Next try at ' + readWhen(w.retry_at) : '')
+    : w.state === 'failing' ? LONGER + (meIdentity.debug ? ' (' + nameOf(w.agent) + ' could not start: ' + (w.reason || 'no reason given')
+      + (w.retry_at ? ', next try at ' + readWhen(w.retry_at) : '') + ')' : '')
     : 'working');
   function dropWait(agent) {
     // its work here is over: the next call starts from its own first push,
@@ -572,7 +572,11 @@
       el.insertBefore(body, el.firstChild);
     }
     const lh = parseFloat(getComputedStyle(body).lineHeight) || 21;
-    const long = body.scrollHeight > lh * 13;
+    // Pictures do not count: a short message with one picture is not "long",
+    // and folding it cut the picture in half (owner, 2026-12-17).
+    let pics = 0;
+    for (const f of body.querySelectorAll('.snobj--image')) pics += f.getBoundingClientRect().height;
+    const long = body.scrollHeight - pics > lh * 13;
     if (!long) {
       if (el.classList.contains('sn-long')) el.classList.remove('sn-long', 'sn-clip');
       if (btn) btn.remove();

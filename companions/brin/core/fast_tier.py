@@ -28,6 +28,7 @@ import httpx
 
 from services.ledger_service import fetch_internal_mail, _snippet
 from core.service_proof import service_headers as _service_headers
+from core.tls import TLS
 
 logger = logging.getLogger("brin.fast_tier")
 
@@ -46,7 +47,7 @@ async def _emit(actor: str, event_type: str, entity_id: str, payload: dict) -> N
     """Best-effort audit event so a fast-tier call is auditable + ledger-visible.
     Never raises -- telemetry must not break a user reply."""
     try:
-        async with httpx.AsyncClient(timeout=3.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=3.0) as c:
             await c.post(
                 f"{CORE_API_URL}/api/events",
                 headers=_service_headers(),

@@ -169,9 +169,9 @@ def adapter_with(monkeypatch):
 
         def _record_inbound(**kw):
             recorded.append(kw)
-            return len(recorded)
+            return len(recorded), True
 
-        monkeypatch.setattr(email_adapter.db, "record_inbound", _record_inbound)
+        monkeypatch.setattr(email_adapter.db, "record_inbound_with_attachments", _record_inbound)
         return email_adapter, transport, recorded
     return _build
 

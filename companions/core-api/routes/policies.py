@@ -19,6 +19,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
+from auth import Principal, get_principal
 from db import cursor
 from events_emit import emit
 from permissions import requires
@@ -27,7 +28,11 @@ log = logging.getLogger("core-api.policies")
 
 router = APIRouter()
 
-CATEGORIES = ("safety", "workflow", "sales", "communication", "data-handling")
+# "global" reaches every agent (routes/agents.py _agent_policies reads it, the
+# DB check allows it) but the route refused it, so nothing short of SQL could
+# write the one instruction all agents share: who the business is and where its
+# facts live. The configurator was left copying them into each agent.
+CATEGORIES = ("safety", "workflow", "sales", "communication", "data-handling", "global")
 SEVERITIES = ("info", "warn", "block")
 SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,60}$")
 
@@ -52,6 +57,29 @@ def _scope(tenant_id, agent_id=None) -> str:
     if agent_id is not None:
         return "agent"
     return "node" if tenant_id is None else "enterprise"
+
+
+def _may_write(cur, principal: Principal, tenant_id: int | None) -> None:
+    """Refuse a rule that is not the caller's to change: an administrator changes the rules of their
+    own tenant. A rule of the whole node (tenant_id None) reaches everybody's agents, so once the node has
+    more than one tenant it is the super-admin's. With one tenant the node is that tenant's."""
+    if principal.cross_tenant or (tenant_id is not None and tenant_id == principal.tenant_id):
+        return
+    if tenant_id is None:
+        cur.execute("SELECT count(*) AS n FROM sn_config.tenants WHERE archived_at IS NULL")
+        if cur.fetchone()["n"] <= 1:
+            return
+        raise HTTPException(403, "a rule of the whole node reaches every tenant: only a super-admin changes it. "
+                                 "Write a rule of your own tenant (tenant_id) instead")
+    raise HTTPException(403, "this rule belongs to another tenant")
+
+
+def _agent(cur, slug: str) -> dict:
+    cur.execute("SELECT id, tenant_id FROM sn_config.agents WHERE slug = %s AND archived_at IS NULL", (slug,))
+    row = cur.fetchone()
+    if row is None:
+        raise HTTPException(404, f"agent '{slug}' not found")
+    return row
 
 
 SELECT_COLS = (
@@ -128,14 +156,19 @@ class PolicyCreate(BaseModel):
 
 
 @router.get("", dependencies=[Depends(requires("policies.read"))])
-def list_policies(category: str | None = Query(default=None)):
+def list_policies(category: str | None = Query(default=None),
+                  principal: Principal = Depends(get_principal)):
     """The catalog. Node-level (scope=node) and enterprise policies, optionally
-    filtered by category. Each row includes a `collision` flag: True when another
-    non-archived row with the same slug exists at a different scope. Agents that
+    filtered by category. Rules of another tenant, or of its agents, are left out.
+    Each row includes a `collision` flag: True when another non-archived row with the same slug exists at a different scope. Agents that
     receive a colliding slug get both rule bodies; the collision field makes this
     visible so the operator can resolve it before it causes confusion."""
     where = ["archived_at IS NULL"]
     params: list = []
+    if not principal.cross_tenant:
+        where.append("COALESCE((SELECT a.tenant_id FROM sn_config.agents a WHERE a.id = policies.agent_id), "
+                     "tenant_id, %s) = %s")
+        params += [principal.tenant_id, principal.tenant_id]
     if category:
         where.append("category = %s")
         params.append(category)
@@ -167,7 +200,8 @@ def list_policies(category: str | None = Query(default=None)):
 
 @router.post("", status_code=201,
               dependencies=[Depends(requires("policies.write"))])
-def create_policy(payload: PolicyCreate, created_by: str = "panel"):
+def create_policy(payload: PolicyCreate, created_by: str = "panel",
+                  principal: Principal = Depends(get_principal)):
     """Author a new rule. If slug is omitted it is derived from the title.
     Default tenant_id is NULL (node-level)."""
     slug = payload.slug or _slugify(payload.title)
@@ -175,14 +209,11 @@ def create_policy(payload: PolicyCreate, created_by: str = "panel"):
         # Resolve agent scope: agent_slug set -> the rule belongs to that one agent.
         agent_id = None
         if payload.agent_slug is not None:
-            cur.execute(
-                "SELECT id FROM sn_config.agents WHERE slug = %s AND archived_at IS NULL",
-                (payload.agent_slug,),
-            )
-            a = cur.fetchone()
-            if a is None:
-                raise HTTPException(404, f"agent '{payload.agent_slug}' not found")
+            a = _agent(cur, payload.agent_slug)
             agent_id = a["id"]
+            _may_write(cur, principal, a["tenant_id"])
+        if payload.agent_slug is None or payload.tenant_id is not None:
+            _may_write(cur, principal, payload.tenant_id)
         # Uniqueness is per (tenant_id, agent_id, slug) among non-archived rows.
         # COALESCE collapses NULLs (NULL = NULL is never true in a bare comparison).
         cur.execute(
@@ -250,34 +281,31 @@ class PolicyUpdate(BaseModel):
 
 
 def _scope_filter(scope: str, tenant_id: int | None, agent_slug: str | None,
-                  cur) -> tuple[str, list]:
+                  cur, principal: Principal) -> tuple[str, list]:
     """Build the WHERE fragment and params for scope-targeted queries.
 
     scope='node'       -> tenant_id IS NULL AND agent_id IS NULL  (default, seeded rules)
     scope='enterprise' -> tenant_id = <tenant_id> AND agent_id IS NULL
     scope='agent'      -> agent_id = <agent row id resolved from agent_slug>
 
-    Raises HTTPException(400) on bad inputs.
+    Raises HTTPException(400) on bad inputs, 403 when the rule is not the caller's to change.
     """
     if scope == "node":
+        _may_write(cur, principal, None)
         return "tenant_id IS NULL AND agent_id IS NULL", []
 
     if scope == "enterprise":
         if tenant_id is None:
             raise HTTPException(400, "scope=enterprise requires tenant_id")
+        _may_write(cur, principal, tenant_id)
         return "tenant_id = %s AND agent_id IS NULL", [tenant_id]
 
     if scope == "agent":
         if not agent_slug:
             raise HTTPException(400, "scope=agent requires agent_slug")
-        cur.execute(
-            "SELECT id FROM sn_config.agents WHERE slug = %s AND archived_at IS NULL",
-            (agent_slug,),
-        )
-        row = cur.fetchone()
-        if row is None:
-            raise HTTPException(404, f"agent '{agent_slug}' not found")
-        return "agent_id = %s", [row["id"]]
+        a = _agent(cur, agent_slug)
+        _may_write(cur, principal, a["tenant_id"])
+        return "agent_id = %s", [a["id"]]
 
     raise HTTPException(400, f"scope must be one of: node, enterprise, agent (got '{scope}')")
 
@@ -290,6 +318,7 @@ def update_policy(
     scope: str = Query(default="node"),
     tenant_id: int | None = Query(default=None),
     agent_slug: str | None = Query(default=None),
+    principal: Principal = Depends(get_principal),
 ):
     """Edit a rule. Default scope='node' preserves the original behaviour for
     callers that do not pass a scope. Pass scope='enterprise' with tenant_id to
@@ -308,7 +337,7 @@ def update_policy(
     params.append(updated_by)
 
     with cursor(commit=True) as cur:
-        scope_sql, scope_params = _scope_filter(scope, tenant_id, agent_slug, cur)
+        scope_sql, scope_params = _scope_filter(scope, tenant_id, agent_slug, cur, principal)
         params_full = params + scope_params + [slug]
         cur.execute(
             f"UPDATE sn_config.policies SET {', '.join(sets)} "
@@ -338,12 +367,13 @@ def delete_policy(
     scope: str = Query(default="node"),
     tenant_id: int | None = Query(default=None),
     agent_slug: str | None = Query(default=None),
+    principal: Principal = Depends(get_principal),
 ):
     """Archive (soft-delete) a rule. Default scope='node'. Pass scope='enterprise'
     with tenant_id, or scope='agent' with agent_slug, to target seeded or agent
     rules respectively. Exactly one row is archived per call (LIMIT 1 via subquery)."""
     with cursor(commit=True) as cur:
-        scope_sql, scope_params = _scope_filter(scope, tenant_id, agent_slug, cur)
+        scope_sql, scope_params = _scope_filter(scope, tenant_id, agent_slug, cur, principal)
         # Use a subquery to enforce a single-row limit: Postgres UPDATE has no LIMIT.
         cur.execute(
             "UPDATE sn_config.policies SET archived_at = now(), updated_by = %s "

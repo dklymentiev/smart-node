@@ -89,7 +89,7 @@ if grep -q 'i.endpoint, t.integration_slug' <<<"$(body_of "$D/agents.py" get_age
 else
     bad "the tools view says which integration a tool belongs to"
 fi
-if grep -q 'headers=_api_headers(r, self.agent_slug),' "$D/catalog_tools.py"; then
+if grep -q 'headers=_api_headers(r, self.agent_slug, self.trust, self.conversation),' "$D/catalog_tools.py"; then
     ok "the catalog dispatcher builds its headers per row"
 else
     bad "the catalog dispatcher builds its headers per row"
@@ -146,7 +146,7 @@ else:
     check("the positional form is unchanged for the list", pos.count("%s") == 4 == len(params))
 
 c = load(sys.argv[2], ("_api_headers", "_is_core_api"), ("SERVICE_NAME", "_CORE_API_INTEGRATION"),
-         {"SERVICE_SECRET": "s3cret"})
+         {"SERVICE_SECRET": "s3cret", "conversation_of": lambda c: c})
 h = c.get("_api_headers")
 if h is None:
     check("the catalog dispatcher has a per-row header rule", False)

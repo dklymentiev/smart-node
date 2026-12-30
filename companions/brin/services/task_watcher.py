@@ -25,6 +25,7 @@ import os
 
 import httpx
 from core.service_proof import service_headers as _service_headers
+from core.tls import TLS
 
 logger = logging.getLogger("brin.task_watcher")
 
@@ -124,7 +125,7 @@ class TaskWatcher:
         if wait:
             url += "&wait_reason=%s" % wait
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 r = await client.get(url, headers=self._headers())
                 r.raise_for_status()
                 data = r.json()
@@ -142,7 +143,7 @@ class TaskWatcher:
                          "source": "task-watcher-crutch"},
         }
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 r = await client.post(
                     "%s/api/messages/inbound" % _CORE_API_URL,
                     headers={"Content-Type": "application/json", **_service_headers()},

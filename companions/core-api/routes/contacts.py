@@ -16,6 +16,13 @@ node up by conversation -- "let my assistant write to the accountant" should be 
 an agent does, not something a person does in SQL. So this is granted as a tool
 like any other, and an agent holding it manages the address book.
 
+COLLEAGUES. A colleague is a contact too: kind "agent", channel "internal", handle =
+the agent's slug. Here the default is the other way round, so that a node nobody has
+set up works: an agent with no grant on "internal" writes to every colleague, one with
+at least one grant writes only to those (may_write_to). An answer to a letter is always
+allowed. Revoking the last such grant therefore opens the agent up again; to close it
+off, disable the contact instead.
+
 Every grant change RE-COMPOSES the agent's CLAUDE.md, because the prompt carries
 a "# Who you may contact" section built from the same rows. The gate enforces and
 the prompt informs; they read one table, so they cannot drift apart. Change a
@@ -94,6 +101,24 @@ def _agent_or_404(cur, slug: str) -> dict:
     if r is None:
         raise HTTPException(404, f"no agent {slug}")
     return r
+
+
+def may_write_to(cur, slug: str) -> list[str] | None:
+    """The colleagues this agent may begin to write to, by slug; None = all of them. A grant
+    of a colleague that is worth nothing now (archived, no channel left) still says that the
+    agent does not write to everybody; revoking the grant is what opens it."""
+    cur.execute(
+        "SELECT lower(cc.handle) AS handle, ct.enabled AND cc.enabled AND ct.archived_at IS NULL "
+        "       AND ch.id = ANY (g.allowed_channels) IS TRUE AS open "
+        "  FROM sn_config.agent_contacts g JOIN sn_config.agents a ON a.id = g.agent_id "
+        "  JOIN sn_config.contacts ct ON ct.id = g.contact_id "
+        "  JOIN sn_config.channels ch ON ch.slug = 'internal' "
+        "  LEFT JOIN sn_config.contact_channels cc ON cc.contact_id = ct.id AND cc.channel_id = ch.id "
+        # a customer is no colleague: it has no address inside the node
+        " WHERE a.slug = %s AND (cc.id IS NOT NULL OR ct.kind = 'agent') "
+        "   AND (ch.id = ANY (g.allowed_channels) OR g.allowed_channels = '{}')", (slug,))
+    rows = cur.fetchall() or []
+    return sorted({r["handle"] for r in rows if r["open"]}) if rows else None
 
 
 def _recompose(cur, slug: str) -> None:
@@ -186,9 +211,8 @@ def update_contact(cid: int, payload: ContactPatch,
 
 @router.delete("/{cid}", dependencies=[Depends(requires("contacts.archive"))])
 def archive_contact(cid: int, principal: Principal = Depends(get_principal)):
-    """Archive, not delete. The grants cascade away with it, so archiving a
-    contact silently removes every agent's permission to write to them -- which
-    is the safe direction."""
+    """Archive, not delete. The grants stay and are worth nothing (may_write_to): no agent
+    writes to them any more, and an agent that had only this colleague writes to nobody."""
     with cursor(commit=True) as cur:
         _contact_or_404(cur, cid)
         cur.execute("SELECT DISTINCT a.slug FROM sn_config.agent_contacts g "
@@ -196,7 +220,6 @@ def archive_contact(cid: int, principal: Principal = Depends(get_principal)):
                     (cid,))
         affected = [r["slug"] for r in cur.fetchall() or []]
         cur.execute("UPDATE sn_config.contacts SET archived_at = now() WHERE id = %s", (cid,))
-        cur.execute("DELETE FROM sn_config.agent_contacts WHERE contact_id = %s", (cid,))
         for slug in affected:
             _recompose(cur, slug)
     return {"archived": cid, "recomposed": affected}
@@ -236,13 +259,14 @@ def list_grants(slug: str, principal: Principal = Depends(get_principal)):
     with cursor() as cur:
         a = _agent_or_404(cur, slug)
         cur.execute(
-            "SELECT c.id, c.display_name, c.kind, c.org_name, "
+            # an archived contact's grant still closes the agent: it is shown, so that it can be revoked
+            "SELECT c.id, c.display_name, c.kind, c.org_name, c.archived_at IS NOT NULL AS archived, "
             "       array_remove(array_agg(ch.slug ORDER BY ch.slug), NULL) AS channels "
             "  FROM sn_config.agent_contacts g "
             "  JOIN sn_config.contacts c ON c.id = g.contact_id "
             "  LEFT JOIN sn_config.channels ch ON ch.id = ANY (g.allowed_channels) "
-            " WHERE g.agent_id = %s AND c.archived_at IS NULL "
-            " GROUP BY c.id, c.display_name, c.kind, c.org_name "
+            " WHERE g.agent_id = %s "
+            " GROUP BY c.id, c.display_name, c.kind, c.org_name, c.archived_at "
             " ORDER BY c.display_name", (a["id"],))
         rows = cur.fetchall() or []
     return {"agent": slug, "contacts": rows}

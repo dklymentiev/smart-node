@@ -242,6 +242,13 @@ ALTER TABLE sn_config.agents ADD COLUMN IF NOT EXISTS actor_id text;
 -- capability column. NOT NULL DEFAULT '' so the column
 -- arrives non-nullable on update; the backfill below populates the correct value.
 ALTER TABLE sn_config.agents ADD COLUMN IF NOT EXISTS capability text NOT NULL DEFAULT '';
+-- May somebody who is not this agent's contact wake it? Off unless the owner says so.
+-- An update keeps what each agent did before (communication.sh keep_open_doors).
+ALTER TABLE sn_config.agents ADD COLUMN IF NOT EXISTS accepts_strangers boolean NOT NULL DEFAULT false;
+-- How many conversations the agent may work on at once, each in a wake of its own.
+ALTER TABLE sn_config.agents ADD COLUMN IF NOT EXISTS parallel_wakes integer NOT NULL DEFAULT 1;
+ALTER TABLE sn_config.agents DROP CONSTRAINT IF EXISTS agents_parallel_wakes_check;
+ALTER TABLE sn_config.agents ADD CONSTRAINT agents_parallel_wakes_check CHECK (parallel_wakes BETWEEN 1 AND 30);
 -- an agent's model is always <runtime>/<model>. The default moves with it,
 -- or an insert that leaves the model out would store the bare form the catalog
 -- trigger now refuses. Guarded: ALTER takes an exclusive lock on a live table.
@@ -828,6 +835,8 @@ CREATE TABLE IF NOT EXISTS sn_config.policies (
     CONSTRAINT policies_severity_check CHECK ((severity = ANY (ARRAY['info'::text, 'warn'::text, 'block'::text]))),
     CONSTRAINT policies_slug_check CHECK ((slug ~ '^[a-z][a-z0-9-]{1,60}$'::text))
 );
+-- why the rule is there; the API asks for it
+ALTER TABLE sn_config.policies ADD COLUMN IF NOT EXISTS rationale text;
 
 CREATE TABLE IF NOT EXISTS sn_config.projection_ledger (
     id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
@@ -1139,10 +1148,34 @@ ALTER TABLE sn_core.agent_runtime ADD COLUMN IF NOT EXISTS wake_requested_at tim
 ALTER TABLE sn_core.agent_runtime ADD COLUMN IF NOT EXISTS wake_seen_at timestamp with time zone;
 ALTER TABLE sn_core.agent_runtime ADD COLUMN IF NOT EXISTS budget_suspended_until timestamp with time zone;
 ALTER TABLE sn_core.agent_runtime ADD COLUMN IF NOT EXISTS wake_suspended_until timestamp with time zone;
--- The messages one wake is for, {"ref": <current_ref>, "ids": [...]}: a wake for
--- one chat answers that chat only, in its own context. Read
--- only while that same claim stands (same ref, busy, lease valid).
-ALTER TABLE sn_core.agent_runtime ADD COLUMN IF NOT EXISTS wake_scope jsonb;
+-- the messages of a wake are on its claim (sn_core.agent_wakes)
+ALTER TABLE sn_core.agent_runtime DROP COLUMN IF EXISTS wake_scope;
+
+-- Who works on what: one row per agent and conversation, and the only claim there is.
+-- A chat turn, a wake for a letter, a message of a fast channel take the
+-- row of their conversation; work on the whole agent (a task, a general wake) takes '*'.
+-- agent_runtime repeats from here whether the agent works at all, and keeps what is the
+-- agent's own: the task flag, the budget and cap pauses, a breakdown.
+-- lease_until is empty once the work has ended; updated_at is then when it ended.
+CREATE TABLE IF NOT EXISTS sn_core.agent_wakes (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    agent_slug text NOT NULL,
+    conversation text NOT NULL,
+    ref text NOT NULL,
+    messages bigint[] NOT NULL,
+    lease_until timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (agent_slug, conversation)
+);
+CREATE OR REPLACE FUNCTION sn_core.agent_wakes_touch() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $agent_wakes_touch$
+BEGIN
+    NEW.updated_at := now();
+    RETURN NEW;
+END $agent_wakes_touch$;
+CREATE OR REPLACE TRIGGER agent_wakes_touch BEFORE UPDATE ON sn_core.agent_wakes
+    FOR EACH ROW EXECUTE FUNCTION sn_core.agent_wakes_touch();
 
 -- Existing nodes: alias resolution columns.
 ALTER TABLE sn_core.actors ADD COLUMN IF NOT EXISTS canonical_id text;
@@ -1537,6 +1570,10 @@ ALTER TABLE sn_core.message_state ADD COLUMN IF NOT EXISTS send_attempts smallin
 ALTER TABLE sn_core.message_state ADD COLUMN IF NOT EXISTS handed_at timestamp with time zone;
 ALTER TABLE sn_core.message_state ADD COLUMN IF NOT EXISTS handed_ref text;
 ALTER TABLE sn_core.message_state ADD COLUMN IF NOT EXISTS handed_count smallint DEFAULT 0 NOT NULL;
+-- What a question to a colleague was asked for: the messages its sender owed an answer
+-- to then. They wait until the question is answered (sn_core.waits).
+ALTER TABLE sn_core.message_state ADD COLUMN IF NOT EXISTS asked_for bigint[];
+CREATE INDEX IF NOT EXISTS message_state_asked_for_idx ON sn_core.message_state USING gin (asked_for) WHERE asked_for IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS sn_core.messages (
     id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
@@ -1843,6 +1880,71 @@ CREATE TABLE IF NOT EXISTS sn_core.tools (
 -- Granted to every agent by default, with these caps (lib/default_grants.py):
 -- the registry says what a new agent gets, not a list in code.
 ALTER TABLE sn_core.tools ADD COLUMN IF NOT EXISTS default_caps text[];
+-- Whose request a tool may serve: guest, user or admin and above. The turn
+-- is held against it, not the agent: what the agent holds is agent_tools. A tool
+-- nobody marked is for administrators only. The bands of what the node ships are
+-- written here once and set when a row is created; the owner may change any row.
+CREATE OR REPLACE FUNCTION sn_core.shipped_band(p_name text) RETURNS text
+LANGUAGE sql IMMUTABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $shipped_band$
+    SELECT CASE
+        WHEN p_name IN ('agents', 'secrets', 'secrets_resolve', 'node-admin', 'gateway')
+          OR p_name LIKE 'lxc\_node\_%' THEN 'admin'
+        WHEN p_name IN ('bash', 'run_command', 'run_background_command', 'fs', 'read_file',
+                        'write_file', 'edit_file', 'list_directory', 'glob', 'search_in_files',
+                        'screenbox', 'laptop-operator', 'reminders', 'my_wakes',
+                        'mesh', 'memory_search', 'memory_write', 'planner',
+                        'project_state', 'project-state', 'node_summary', 'work_now', 'mail')
+          OR p_name ~ '^(mesh|planner)[_-]'   -- the tasks are the team's
+          -- a guest reads what the agent may show, and changes nothing
+          OR p_name IN ('doci_create', 'doci_update', 'doci_delete', 'doci_reply', 'doci_thread',
+                        'doci_inbox', 'gdrive_upload_file', 'gdrive_sheet_write_range',
+                        'gdrive_sheet_append_rows', 'gdrive_sheet_add_tab') THEN 'user'
+        WHEN p_name IN ('messaging', 'doci', 'hitl', 'fetch', 'web_search', 'web_fetch',
+                        'think', 'view_image', 'contacts', 'comm', 'asr', 'audio_gen', 'image_gen',
+                        'image-gen', 'gdrive', 'gsheets', 'google-ads', 'google-search-console',
+                        'reminders_contract')
+          OR p_name ~ '^(messages|doci)[_-]' THEN 'guest' END;
+$shipped_band$;
+-- A tool that answers with what other people told the agent (its memory is one store
+-- for all of them), or reads the whole node (its projects, its mailboxes): only a turn
+-- that may see all the agent has is offered it.
+ALTER TABLE sn_core.tools ADD COLUMN IF NOT EXISTS cross_person boolean NOT NULL DEFAULT false;
+CREATE OR REPLACE FUNCTION sn_core.shipped_cross_person(p_name text) RETURNS boolean
+LANGUAGE sql IMMUTABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $shipped_cross_person$
+    SELECT p_name ~ '^(mesh|memory)([_-]|$)'
+        OR p_name IN ('project_state', 'project-state', 'node_summary', 'work_now', 'mail');
+$shipped_cross_person$;
+DO $band$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'sn_core'
+                    AND table_name = 'tools' AND column_name = 'band') THEN
+        ALTER TABLE sn_core.tools ADD COLUMN band text NOT NULL DEFAULT 'admin'
+            CONSTRAINT tools_band_check CHECK (band IN ('admin', 'user', 'guest'));
+        -- What a node already has keeps working: only what the lists in code took
+        -- away from a guest or a user is marked above guest.
+        UPDATE sn_core.tools SET band = coalesce(sn_core.shipped_band(name), 'guest'),
+               cross_person = sn_core.shipped_cross_person(name);
+    END IF;
+END $band$;
+-- no default: the trigger below fills what nobody chose, and keeps what somebody did
+ALTER TABLE sn_core.tools ALTER COLUMN band DROP DEFAULT;
+CREATE OR REPLACE FUNCTION sn_core.tools_set_band() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $tools_set_band$
+DECLARE server sn_core.tools;    -- one tool of an MCP server is for whom the server is
+BEGIN
+    SELECT t.* INTO server FROM sn_config.mcp_servers s
+      JOIN sn_core.tools t ON t.name = s.slug AND t.kind = 'mcp'
+     WHERE s.id = NEW.mcp_server_id AND s.slug <> NEW.name;
+    IF NEW.band IS NULL THEN
+        NEW.band := coalesce(sn_core.shipped_band(NEW.name), server.band, 'admin');
+    END IF;
+    NEW.cross_person := NEW.cross_person OR coalesce(server.cross_person, false)
+                        OR sn_core.shipped_cross_person(NEW.name);
+    RETURN NEW;
+END $tools_set_band$;
+DROP TRIGGER IF EXISTS tools_set_band ON sn_core.tools;
+CREATE TRIGGER tools_set_band BEFORE INSERT ON sn_core.tools
+    FOR EACH ROW EXECUTE FUNCTION sn_core.tools_set_band();
 -- What a chat shows while the tool runs ("Searching the web"); title when empty.
 -- People read this, never the tool's technical name.
 ALTER TABLE sn_core.tools ADD COLUMN IF NOT EXISTS doing text;
@@ -2490,99 +2592,146 @@ END;
 $$;
 CREATE OR REPLACE TRIGGER messages_seed_state_trg AFTER INSERT ON sn_core.messages FOR EACH ROW EXECUTE FUNCTION sn_core.messages_seed_state();
 
+-- The conversation a message belongs to, as one key: the chat ('desk:<id>') or the
+-- thread of a channel. Mail between agents belongs to the conversation the work came
+-- from: the one its sender's turn served, else the one of the message it answers; with
+-- neither it is a conversation of its own. A turn that may see only its own
+-- conversation is held to this key. Written once, when the message is.
+ALTER TABLE sn_core.messages ADD COLUMN IF NOT EXISTS conversation text;
+CREATE OR REPLACE FUNCTION sn_core.conversation_of(m sn_core.messages) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $conversation_of$
+    SELECT coalesce(
+        'desk:' || (m.metadata->>'desk_id'),
+        CASE WHEN m.recipient LIKE 'desk:%' THEN m.recipient END,
+        -- A call writes every phrase as a message with no thread: the call is the key.
+        CASE WHEN m.channel_type = 'voice' THEN 'voice:' || (m.metadata->>'voice_session') END,
+        -- What the agent wrote first has no thread yet: in Telegram it belongs to the
+        -- chat it went to, a letter is the root its answers will name (without <>).
+        CASE WHEN m.channel_type = 'telegram' AND m.recipient ~ '^-?[0-9]+$' THEN coalesce(m.thread_id, m.recipient) END,
+        CASE WHEN m.channel_type = 'email' THEN coalesce(m.thread_id, btrim(m.external_id, '<> ')) END,
+        CASE WHEN m.channel_type NOT IN ('internal', 'system') THEN coalesce(m.thread_id, m.external_id) END,
+        m.metadata->'origin'->>'conversation',
+        m.metadata->>'turn_conversation',
+        (SELECT p.conversation FROM sn_core.messages p
+          WHERE p.id = CASE WHEN m.metadata->>'reply_to_message_id' ~ '^[0-9]{1,18}$'
+                            THEN (m.metadata->>'reply_to_message_id')::bigint END),
+        m.thread_id, m.external_id);
+$conversation_of$;
+CREATE OR REPLACE FUNCTION sn_core.messages_set_conversation() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $messages_set_conversation$
+BEGIN
+    NEW.conversation := sn_core.conversation_of(NEW);
+    RETURN NEW;
+END $messages_set_conversation$;
+CREATE OR REPLACE TRIGGER messages_set_conversation BEFORE INSERT ON sn_core.messages
+    FOR EACH ROW EXECUTE FUNCTION sn_core.messages_set_conversation();
+DO $conversation$
+DECLARE one sn_core.messages;
+BEGIN
+    IF (SELECT is_nullable FROM information_schema.columns WHERE table_schema = 'sn_core'
+         AND table_name = 'messages' AND column_name = 'conversation') = 'YES' THEN
+        -- Once per node: the messages it already has, oldest first, an answer after
+        -- what it answers. Nothing that was written in them changes.
+        ALTER TABLE sn_core.messages DISABLE TRIGGER messages_no_update_delete;
+        -- Only what may take its conversation from the message it answers goes one by one.
+        UPDATE sn_core.messages m SET conversation = sn_core.conversation_of(m)
+         WHERE m.metadata->>'reply_to_message_id' IS NULL;
+        FOR one IN SELECT * FROM sn_core.messages WHERE conversation IS NULL ORDER BY id LOOP
+            UPDATE sn_core.messages SET conversation = sn_core.conversation_of(one) WHERE id = one.id;
+        END LOOP;
+        ALTER TABLE sn_core.messages ENABLE TRIGGER messages_no_update_delete;
+        ALTER TABLE sn_core.messages ALTER COLUMN conversation SET NOT NULL;
+    END IF;
+END $conversation$;
+CREATE INDEX IF NOT EXISTS messages_conversation_idx ON sn_core.messages USING btree (conversation);
+
 
 -- ======================================================================
 -- Functions (sn_core) -- the agent lock, one implementation
 -- ======================================================================
--- The immutability functions live in public and are created by B02-schema.sql.
--- These two are different and belong here: they operate on sn_core.agent_runtime
--- and they exist so that a SECOND service can take the lock without owning a
--- copy of the rule.
---
--- WHY. Two services decide to run an agent: the Runner wakes one that
--- has pending work, and the communication dispatcher answers a chat message on a
--- fast channel. The Runner claimed the lock through core-api; the dispatcher did
--- not, because it talks to brin and never had a reason to know this table
--- existed. So the two paths ran the same agent at the same time. Seen live on
--- a node in the field: the owner asked in telegram how much
--- RAM the node had, the wake carrying the answer was already running, and he got
--- the figures twice in two languages with "I have no direct access to system
--- metrics" in between -- said by the turn that did not know the other one was at
--- that moment carrying exactly that access.
---
--- The lock was right. What was missing was a second honest caller. The rule
--- moved into the database rather than behind an HTTP call because the dispatcher
--- writes to this database directly and has no core-api URL: an HTTP claim would
--- have meant a new config knob AND a second implementation of "may these run at
--- once" -- which is the very thing that produced the defect.
---
--- Semantics are unchanged from the core-api route that used to hold them:
---   claim   -- atomic; succeeds when free, when the lease has expired, or when
---              the agent is 'broken' (so a retry can revive one that a past wake
---              failure left dead). FAIL-CLOSED: false means do not run, and it
---              returns false rather than NULL so a caller writing
---              `if not claimed` need not know which it got.
---   release -- back to free, reporting whether work arrived DURING the run
---              (wake_requested_at moved away from the snapshot claim took), so
---              the caller can leave the flag standing rather than wiping work it
---              never saw.
---
--- SECURITY DEFINER because the dispatcher runs as its own least-privilege role
--- with no grants on sn_core.agent_runtime, and granting it UPDATE there to take
--- a lock would hand it everything else on that table too. EXECUTE is granted to
--- that role by companions/communication.sh, where the rest of its grants live --
--- this file states in its own header that it carries no GRANTs.
+-- Functions (sn_core) -- who works on what: one claim, one release
 -- ======================================================================
+-- Every start of an agent takes its row in sn_core.agent_wakes here: the Runner and brin
+-- through core-api, the fast channels directly (that service has no URL for core-api). One
+-- rule in one place: two copies of "may these run at the same time" is how one question
+-- came to be answered twice.
+--
+--   claim   -- true when it is taken. Refused while somebody else works on that
+--              conversation. Work on the whole agent ('*') runs alone, and an agent works on
+--              at most agents.parallel_wakes conversations. A person's chat turn runs
+--              whatever else the agent does, so it is refused by its own conversation only.
+--              Under the same ref it renews the lease.
+--   release -- gives back the claim of this ref, or all of the agent's without one. Says
+--              whether a task still waits: one flagged during the run stays flagged.
+--
+-- The lease recovers a claim nobody gave back. SECURITY DEFINER because the communication
+-- service runs as a role with no grants on these tables; EXECUTE is granted by
+-- companions/communication.sh.
+-- ======================================================================
+DROP FUNCTION IF EXISTS sn_core.claim_agent(text, text, integer);
+DROP FUNCTION IF EXISTS sn_core.release_agent(text);
+DROP FUNCTION IF EXISTS sn_core.claim_wake(text, text, text, integer, bigint[]);
+DROP FUNCTION IF EXISTS sn_core.release_wake(text, text);
+
 CREATE OR REPLACE FUNCTION sn_core.claim_agent(
-    p_slug          text,
-    p_ref           text,
-    p_lease_seconds integer DEFAULT 900
+    p_slug text, p_conversation text, p_ref text, p_lease_seconds integer,
+    p_messages bigint[] DEFAULT '{}', p_person boolean DEFAULT false
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config, public AS $claim_agent$
-DECLARE
-    v_got boolean;
 BEGIN
-    INSERT INTO sn_core.agent_runtime (agent_slug, status, current_ref, lease_until, updated_at)
-    VALUES (p_slug, 'busy', p_ref, now() + (p_lease_seconds || ' seconds')::interval, now())
-    ON CONFLICT (agent_slug) DO UPDATE SET
-        status       = 'busy',
-        current_ref  = EXCLUDED.current_ref,
-        lease_until  = EXCLUDED.lease_until,
-        last_error   = NULL,
-        updated_at   = now(),
-        -- Snapshot the wake flag as it stands at the moment of the claim, so
-        -- release can tell "nothing new arrived" from "work landed mid-run".
-        wake_seen_at = sn_core.agent_runtime.wake_requested_at
-    WHERE sn_core.agent_runtime.status = 'free'
-       OR (sn_core.agent_runtime.status = 'busy' AND sn_core.agent_runtime.lease_until < now())
-       OR sn_core.agent_runtime.status = 'broken'
-    RETURNING true INTO v_got;
-
-    RETURN coalesce(v_got, false);
+    INSERT INTO sn_core.agent_runtime (agent_slug) VALUES (p_slug) ON CONFLICT (agent_slug) DO NOTHING;
+    -- claims of one agent are decided one after another
+    PERFORM 1 FROM sn_core.agent_runtime WHERE agent_slug = p_slug FOR UPDATE;
+    IF (SELECT coalesce(bool_or(w.conversation = p_conversation)
+                        OR NOT p_person AND (bool_or('*' IN (w.conversation, p_conversation))
+                                             OR count(*) >= (SELECT max(parallel_wakes) FROM sn_config.agents
+                                                              WHERE slug = p_slug AND archived_at IS NULL)), false)
+          FROM sn_core.agent_wakes w
+         WHERE w.agent_slug = p_slug AND w.lease_until >= now() AND w.ref <> p_ref) THEN
+        RETURN false;
+    END IF;
+    INSERT INTO sn_core.agent_wakes (agent_slug, conversation, ref, messages, lease_until)
+    VALUES (p_slug, p_conversation, p_ref, p_messages, now() + make_interval(secs => p_lease_seconds))
+    ON CONFLICT (agent_slug, conversation) DO UPDATE SET
+        ref = EXCLUDED.ref, messages = EXCLUDED.messages, lease_until = EXCLUDED.lease_until;
+    -- The task flag as this run found it: its release then knows a task flagged meanwhile.
+    -- Work on named messages does not do the task.
+    UPDATE sn_core.agent_runtime SET wake_seen_at = CASE WHEN p_messages = '{}' THEN wake_requested_at END
+     WHERE agent_slug = p_slug AND p_conversation = '*';
+    PERFORM sn_core.agent_follows_wakes(p_slug);
+    RETURN true;
 END;
 $claim_agent$;
 
-CREATE OR REPLACE FUNCTION sn_core.release_agent(p_slug text)
-RETURNS boolean
+CREATE OR REPLACE FUNCTION sn_core.release_agent(p_slug text, p_ref text DEFAULT NULL) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config, public AS $release_agent$
-DECLARE
-    v_still_pending boolean;
 BEGIN
-    UPDATE sn_core.agent_runtime SET
-        status            = 'free',
-        current_ref       = NULL,
-        lease_until       = NULL,
-        last_error        = NULL,
-        updated_at        = now(),
-        wake_requested_at = CASE WHEN wake_requested_at IS NOT DISTINCT FROM wake_seen_at
-                                 THEN NULL ELSE wake_requested_at END,
-        wake_seen_at      = NULL
-    WHERE agent_slug = p_slug
-    RETURNING (wake_requested_at IS NOT NULL) INTO v_still_pending;
-
-    RETURN coalesce(v_still_pending, false);
+    PERFORM 1 FROM sn_core.agent_runtime WHERE agent_slug = p_slug FOR UPDATE;
+    WITH ended AS (
+        UPDATE sn_core.agent_wakes SET lease_until = NULL
+         WHERE agent_slug = p_slug AND ref = coalesce(p_ref, ref) AND lease_until IS NOT NULL
+        RETURNING conversation)
+    UPDATE sn_core.agent_runtime SET wake_requested_at = nullif(wake_requested_at, wake_seen_at), wake_seen_at = NULL
+     WHERE agent_slug = p_slug AND '*' IN (SELECT conversation FROM ended);
+    DELETE FROM sn_core.agent_wakes
+     WHERE agent_slug = p_slug AND lease_until IS NULL AND updated_at < now() - interval '1 day';
+    PERFORM sn_core.agent_follows_wakes(p_slug);
+    RETURN (SELECT wake_requested_at IS NOT NULL FROM sn_core.agent_runtime WHERE agent_slug = p_slug);
 END;
 $release_agent$;
+
+-- agent_runtime says whether the agent works at all.
+CREATE OR REPLACE FUNCTION sn_core.agent_follows_wakes(p_slug text) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config, public AS $agent_follows_wakes$
+    UPDATE sn_core.agent_runtime r SET
+        status = CASE WHEN w.ref IS NULL THEN 'free' ELSE 'busy' END,
+        current_ref = w.ref, lease_until = w.lease_until, last_error = NULL, updated_at = now()
+      FROM (SELECT 1) one
+      LEFT JOIN LATERAL (SELECT ref, lease_until FROM sn_core.agent_wakes
+                          WHERE agent_slug = p_slug AND lease_until >= now()
+                          ORDER BY lease_until DESC LIMIT 1) w ON true
+     WHERE r.agent_slug = p_slug;
+$agent_follows_wakes$;
 
 
 -- ======================================================================
@@ -2938,7 +3087,9 @@ UPDATE sn_config.agents
 -- (human or agent) holds it, and `agent` is already the name of an actor
 -- KIND (sn_core.actors.kind), so the role must not reuse the word. The
 -- ACTOR KIND `agent` is unchanged by this layer.
--- Allowed roles on CHECK constraints: ('super-admin', 'admin', 'user', 'installer').
+-- Allowed roles on CHECK constraints: ('super-admin', 'admin', 'user', 'guest', 'installer').
+-- `guest` is a person let in by a link: an account of its own, minimal trust. It holds
+-- no permission until a route is made for it.
 --
 -- The catalogue lists only what a route handler declares. Joining and leaving
 -- a desk have no handlers yet, so they have no rows; they are seeded in the
@@ -2948,7 +3099,7 @@ CREATE TABLE IF NOT EXISTS sn_core.actor_roles (
     actor_id   text PRIMARY KEY REFERENCES sn_core.actors(id) ON DELETE RESTRICT,
     role       text NOT NULL
                    CONSTRAINT actor_roles_role_chk
-                   CHECK (role IN ('super-admin', 'admin', 'user', 'installer')),
+                   CHECK (role IN ('super-admin', 'admin', 'user', 'guest', 'installer')),
     granted_at timestamp with time zone NOT NULL DEFAULT now(),
     granted_by text REFERENCES sn_core.actors(id),
     source     text NOT NULL
@@ -2961,6 +3112,11 @@ CREATE TABLE IF NOT EXISTS sn_core.actor_roles (
 CREATE UNIQUE INDEX IF NOT EXISTS actor_roles_super_admin_singleton_idx
     ON sn_core.actor_roles (role)
     WHERE role = 'super-admin';
+
+-- Existing nodes: the constraint written before `guest` existed.
+ALTER TABLE sn_core.actor_roles DROP CONSTRAINT IF EXISTS actor_roles_role_chk;
+ALTER TABLE sn_core.actor_roles ADD CONSTRAINT actor_roles_role_chk
+    CHECK (role IN ('super-admin', 'admin', 'user', 'guest', 'installer'));
 
 CREATE TABLE IF NOT EXISTS sn_config.capability_default_role (
     capability   text PRIMARY KEY,
@@ -2985,11 +3141,15 @@ CREATE TABLE IF NOT EXISTS sn_config.permissions (
 CREATE TABLE IF NOT EXISTS sn_config.role_permissions (
     role       text NOT NULL
                    CONSTRAINT role_permissions_role_chk
-                   CHECK (role IN ('super-admin', 'admin', 'user', 'installer')),
+                   CHECK (role IN ('super-admin', 'admin', 'user', 'guest', 'installer')),
     permission text NOT NULL REFERENCES sn_config.permissions(name) ON DELETE RESTRICT,
     granted_at timestamp with time zone NOT NULL DEFAULT now(),
     PRIMARY KEY (role, permission)
 );
+
+ALTER TABLE sn_config.role_permissions DROP CONSTRAINT IF EXISTS role_permissions_role_chk;
+ALTER TABLE sn_config.role_permissions ADD CONSTRAINT role_permissions_role_chk
+    CHECK (role IN ('super-admin', 'admin', 'user', 'guest', 'installer'));
 
 -- Credentials prove an actor on one named surface. No credential is inferred
 -- from a channel-side users row or from a shared Unix account.
@@ -3084,11 +3244,332 @@ CREATE TABLE IF NOT EXISTS sn_core.reminders (
     sent_count integer NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS reminders_due_idx ON sn_core.reminders (due_at) WHERE status = 'scheduled';
+-- ----------------------------------------------------------------------
+-- Trust: what an agent may do at somebody's request. The role is what the person
+-- may press in the Studio; trust follows from it, so there is no second list to
+-- keep: owner and admin are full, a user is standard, a guest is minimal, a known
+-- contact without an account is standard, anybody else is minimal.
+-- The door caps it and the lower of the two wins: a signed-in session is full,
+-- a channel that proves its sender (Telegram, Slack, mail with a valid signature)
+-- gives an administrator trusted. Mail proves nothing by itself: anyone can write the
+-- owner's address in From, so unsigned mail is minimal whoever it claims to be from.
+--
+-- One word carries the two roles of a turn, lowest first:
+--   word      sees (the person)          tools (the person, capped by the channel)
+--   minimal   this conversation only     guest
+--   standard  this conversation only     user
+--   trusted   all the agent has          user, and memory: an administrator by a channel
+--   full      all the agent has          admin: an administrator signed in, or the node itself
+-- SECURITY DEFINER: the communication role may ask, and may not read the accounts.
+-- ----------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION sn_core.role_trust(p_user_id integer) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $role_trust$
+    SELECT coalesce((
+        SELECT CASE WHEN r.role IN ('super-admin', 'admin') THEN 'full'
+                    -- a guest whose role row is missing is still a guest
+                    WHEN r.role = 'guest' OR u.role = 'guest' THEN 'minimal'
+                    ELSE 'standard' END
+          FROM sn_config.users u
+          LEFT JOIN sn_core.actor_roles r ON r.actor_id = u.actor_id
+         WHERE u.id = p_user_id AND u.active AND u.archived_at IS NULL), 'minimal');
+$role_trust$;
+
+CREATE OR REPLACE FUNCTION sn_core.message_trust(p_message_id bigint) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $message_trust$
+    SELECT coalesce((
+        SELECT CASE
+            WHEN i.contact_id IS NULL OR i.trust IN ('declared', 'unknown') THEN 'minimal'
+            WHEN i.trust = 'linked' AND m.channel_type = 'email' THEN 'minimal'
+            WHEN who.trust = 'full' AND i.trust <> 'session' THEN 'trusted'
+            ELSE who.trust END
+          FROM sn_core.message_identity i
+          JOIN sn_core.messages m ON m.id = i.message_id
+         CROSS JOIN LATERAL (
+            SELECT coalesce(
+                (SELECT sn_core.role_trust(u.id) FROM sn_config.users u
+                  WHERE u.contact_id = i.contact_id AND u.active AND u.archived_at IS NULL
+                  ORDER BY array_position(ARRAY['minimal', 'standard', 'full'],
+                                          sn_core.role_trust(u.id)) LIMIT 1),
+                (SELECT 'standard' FROM sn_config.contacts c
+                  WHERE c.id = i.contact_id AND c.enabled AND c.archived_at IS NULL),
+                'minimal') AS trust) who
+         WHERE i.message_id = p_message_id), 'minimal');
+$message_trust$;
+
+CREATE OR REPLACE FUNCTION sn_core.lower_trust(a text, b text) RETURNS text
+LANGUAGE sql IMMUTABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $lower_trust$
+    SELECT CASE WHEN 'minimal' IN (a, b) THEN 'minimal'
+                WHEN 'standard' IN (a, b) THEN 'standard'
+                WHEN 'trusted' IN (a, b) THEN 'trusted' ELSE 'full' END;
+$lower_trust$;
+
+-- What an agent woken by this message may do. A message from outside: message_trust.
+-- Mail between agents carries the trust of whoever started the work: the turn that
+-- sent it (metadata.trust), the person whose chat it came from, and the message it
+-- answers, back to the first one. The node's own messages carry none and are full.
+CREATE OR REPLACE FUNCTION sn_core.wake_trust(p_message_id bigint) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $wake_trust$
+    WITH RECURSIVE chain(id, depth) AS (
+        SELECT p_message_id, 0
+        UNION
+        SELECT (m.metadata->>'reply_to_message_id')::bigint, c.depth + 1
+          FROM chain c JOIN sn_core.messages m ON m.id = c.id
+         WHERE m.metadata->>'reply_to_message_id' ~ '^[0-9]{1,18}$' AND c.depth < 50
+    ), one AS (
+        SELECT sn_core.lower_trust(
+                 CASE WHEN m.direction = 'inbound' AND m.channel_type NOT IN ('internal', 'system')
+                      THEN sn_core.message_trust(m.id)
+                      ELSE coalesce(m.metadata->>'trust', 'full') END,
+                 CASE WHEN chat.id IS NULL THEN 'full'
+                      ELSE coalesce((SELECT sn_core.role_trust(d.owner_user_id)
+                                       FROM sn_core.desks d WHERE d.id::text = chat.id), 'minimal') END) AS trust
+          FROM chain JOIN sn_core.messages m ON m.id = chain.id
+         CROSS JOIN LATERAL (SELECT coalesce(
+                   m.metadata->>'desk_id',
+                   CASE WHEN left(m.metadata->'origin'->>'conversation', 5) = 'desk:'
+                        THEN substr(m.metadata->'origin'->>'conversation', 6) END) AS id) chat
+    )
+    SELECT CASE WHEN count(*) = 0 OR bool_or(trust = 'minimal') THEN 'minimal'
+                WHEN bool_or(trust = 'standard') THEN 'standard'
+                WHEN bool_or(trust = 'trusted') THEN 'trusted' ELSE 'full' END FROM one;
+$wake_trust$;
+
+-- ----------------------------------------------------------------------
+-- Who is waiting: an answer, "working on it", or a report
+--
+-- Whoever writes to an agent waits until it answers. The last text of a turn is an answer
+-- only while somebody waits and the agent waits for nobody; otherwise it is a report on
+-- its own work and goes to nobody. The rule is here, once: the chat (core-api), the
+-- Runner's wakes (core-api) and the fast channels (communication, which has no core-api)
+-- all ask it.
+-- "I am checking" is said by the node (metadata.still_working), when the agent has asked a
+-- colleague; nothing is guessed from the words.
+-- ----------------------------------------------------------------------
+
+-- Where the answer to this message goes: a conversation with a person ('desk:<id>', a
+-- channel's thread), or 'agent:<slug>'.
+CREATE OR REPLACE FUNCTION sn_core.waiting_party(p_message_id bigint) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $waiting_party$
+    SELECT CASE WHEN m.channel_type NOT IN ('internal', 'system') THEN m.conversation
+                WHEN left(m.metadata->'origin'->>'conversation', 5) = 'desk:'
+                 AND (m.sender = 'system' OR m.metadata->>'answers_your_chat_question' = 'true'
+                      OR (m.metadata->>'kind' = 'chat' AND m.metadata->>'reason' = 'mentioned'))
+                THEN m.metadata->'origin'->>'conversation'
+                ELSE 'agent:' || m.sender END
+      FROM sn_core.messages m WHERE m.id = p_message_id;
+$waiting_party$;
+
+-- Whether this agent wrote the message: by name, for the node's relay by who answered,
+-- on a channel by the address bound to it.
+CREATE OR REPLACE FUNCTION sn_core.written_by(m sn_core.messages, p_agent text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $written_by$
+    SELECT m.sender = p_agent OR coalesce(m.metadata->>'agent' = p_agent, false)
+        OR coalesce(m.provenance_chain->>'answered_by' = p_agent, false)
+        OR (m.direction = 'outbound' AND EXISTS (
+            SELECT 1 FROM sn_config.agent_channels ac JOIN sn_config.agents a ON a.id = ac.agent_id
+              JOIN sn_config.channels c ON c.id = ac.channel_id
+             WHERE ac.instance_ref = m.sender AND c.slug = m.channel_type AND ac.enabled
+               AND a.slug = p_agent AND a.archived_at IS NULL));
+$written_by$;
+
+-- Whether the person was told "working on it" by the agent since the message they wait
+-- about: the one asked about, or, for a colleague's answer, their oldest message still
+-- open in that conversation, else the last before it. Not since their last message: they
+-- may have asked for something else meanwhile, in another turn.
+CREATE OR REPLACE FUNCTION sn_core.told_to_wait(p_agent text, p_message_id bigint) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $told_to_wait$
+    WITH asked AS (
+        SELECT m.id, sn_core.waiting_party(m.id) AS party FROM sn_core.messages m WHERE m.id = p_message_id
+    ), theirs AS (
+        SELECT p.id, s.status = 'awaiting_reply' AS open
+          FROM asked a JOIN sn_core.messages p ON p.conversation = a.party AND p.id <= a.id
+          JOIN sn_core.message_state s ON s.message_id = p.id
+         WHERE p.direction = 'inbound'
+           AND (p.channel_type NOT IN ('internal', 'system')
+                OR (p.metadata->>'kind' = 'chat' AND p.metadata->>'by_agent' IS DISTINCT FROM 'true'
+                    AND p.metadata->>'reason' = 'mentioned'))
+    )
+    SELECT EXISTS (
+        SELECT 1 FROM asked a JOIN sn_core.messages m ON m.conversation = a.party
+         WHERE m.metadata->>'still_working' = 'true' AND sn_core.written_by(m, p_agent)
+           AND m.id > coalesce((SELECT t.id FROM theirs t WHERE t.id = a.id),
+                               (SELECT min(t.id) FROM theirs t WHERE t.open),
+                               (SELECT max(t.id) FROM theirs t), 0));
+$told_to_wait$;
+
+-- Whether this message was written to this agent: by name, or to a mailbox or account of its own.
+CREATE OR REPLACE FUNCTION sn_core.written_to(m sn_core.messages, p_agent text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $written_to$
+    SELECT m.recipient = p_agent OR (m.channel_type NOT IN ('internal', 'system') AND EXISTS (
+            SELECT 1 FROM sn_config.agent_channels ac JOIN sn_config.agents a ON a.id = ac.agent_id
+              JOIN sn_config.channels c ON c.id = ac.channel_id
+             WHERE ac.instance_ref = m.recipient AND c.slug = m.channel_type AND ac.enabled AND a.slug = p_agent));
+$written_to$;
+
+-- What this agent owes an answer to in a conversation, or anywhere when the turn serves no
+-- one conversation: what it was handed and what is still open.
+CREATE OR REPLACE FUNCTION sn_core.owes(p_agent text, p_conversation text) RETURNS TABLE (id bigint, party text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $owes$
+    SELECT m.id, sn_core.waiting_party(m.id) FROM sn_core.message_state s JOIN sn_core.messages m ON m.id = s.message_id
+     WHERE (s.status IN ('routed', 'awaiting_reply') OR (s.status = 'new' AND s.handed_at IS NOT NULL))
+       AND m.direction = 'inbound' AND (p_conversation IS NULL OR m.conversation = p_conversation)
+       AND sn_core.written_to(m, p_agent);
+$owes$;
+
+-- Whether this message waits for somebody else: a question asked for it is open, or its
+-- answer has not been handed to the agent yet. Not for a colleague the node has given up on
+-- (stopped, or never got through it) and has told the asker so.
+CREATE OR REPLACE FUNCTION sn_core.waits(p_message_id bigint) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $waits$
+    SELECT EXISTS (
+        SELECT 1 FROM sn_core.message_state q WHERE q.asked_for @> ARRAY[p_message_id]
+           AND ((q.status IN ('new', 'routed', 'awaiting_reply')
+                 AND NOT q.tags && ARRAY['held-recipient-stopped', 'unhandled'])
+                OR EXISTS (SELECT 1 FROM sn_core.messages r JOIN sn_core.message_state rs ON rs.message_id = r.id
+                            WHERE r.metadata->>'reply_to_message_id' = q.message_id::text
+                              AND r.direction = 'inbound' AND rs.status = 'new' AND rs.handed_at IS NULL)));
+$waits$;
+
+-- The questions a wake that was given these messages is there to answer, oldest first. The
+-- last text of the wake is the answer to the newest one, and nobody has to say so:
+--   a message that asks: a person's, or a colleague's that wants an answer
+--   what the agent had asked a colleague for, when this is the colleague's answer, or the
+--   node's word that there is none; and what the node reminds about
+--   the answer to what the agent itself had asked from a chat, when nobody's message waits for
+--   it any more: its words go on in that chat
+--   a first letter about a person's chat, unless its writer said that it needs no answer:
+--   seven good questions were thrown away with one (2026-10-31)
+-- Everything else is news, and no row comes back.
+CREATE OR REPLACE FUNCTION sn_core.wake_questions(p_agent text, p_ids bigint[]) RETURNS TABLE (id bigint, party text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $wake_questions$
+    WITH given AS (
+        SELECT m.id, m.metadata AS md, m.channel_type,
+               coalesce(m.metadata->>'about_message_id', m.metadata->>'reply_to_message_id')::bigint AS about
+          FROM sn_core.messages m WHERE m.id = ANY(p_ids) AND (m.sender <> p_agent OR m.recipient = p_agent)
+    ), went_on AS (
+        SELECT g.id AS given_id, s.message_id AS id
+          FROM given g JOIN sn_core.message_state q ON q.message_id = g.about
+          JOIN sn_core.message_state s ON s.status = 'awaiting_reply'
+           AND (s.message_id = ANY(q.asked_for) OR (s.message_id = q.message_id AND g.md ? 'about_message_id'))
+    ), asks AS (
+        SELECT w.id FROM went_on w
+        UNION SELECT g.id FROM given g
+         WHERE g.channel_type NOT IN ('internal', 'system') OR g.md->>'needs_reply' = 'true' OR g.md->>'kind' = 'chat'
+            OR (NOT EXISTS (SELECT 1 FROM went_on w WHERE w.given_id = g.id)
+                AND (g.md->>'answers_your_chat_question' = 'true'
+                     OR (left(g.md->'origin'->>'conversation', 5) = 'desk:'
+                         AND NOT g.md ?| ARRAY['reply_to_message_id', 'news'])))
+    )
+    SELECT a.id, sn_core.waiting_party(a.id) FROM asks a ORDER BY a.id;
+$wake_questions$;
+
+-- What the turn that began at p_since did about message p_message_id, for one agent, one
+-- conversation, one turn:
+--   waiting   a colleague was asked for it and has not answered: the message stays open
+--   answered  the agent has sent the answer itself: the last text is a report
+--   open      neither: the last text is the answer
+CREATE OR REPLACE FUNCTION sn_core.turn_outcome(p_agent text, p_message_id bigint, p_since timestamptz) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $turn_outcome$
+    WITH asked AS (
+        SELECT m.id, m.sender, m.conversation, m.channel_type, sn_core.waiting_party(m.id) AS party
+          FROM sn_core.messages m WHERE m.id = p_message_id
+    ), said AS (
+        SELECT o.*, a.id AS asked_id, a.sender AS asker, a.conversation AS here, a.party
+          FROM asked a JOIN sn_core.messages o ON o.received_at >= p_since AND o.id <> a.id
+         WHERE sn_core.written_by(o, p_agent)
+           -- the node's own "one moment" is no answer
+           AND o.metadata->>'still_working' IS DISTINCT FROM 'true'
+           -- another turn of the same agent, in another conversation, is not this one
+           AND coalesce(o.metadata->>'turn_conversation', a.conversation) IN (a.conversation, a.sender)
+    ), to_them AS (
+        SELECT 1 FROM said
+         WHERE metadata->>'reply_to_message_id' = asked_id::text
+            OR (party NOT LIKE 'agent:%' AND coalesce(metadata->>'source', '') <> 'web-chat'
+                AND (recipient = party OR (direction = 'outbound' AND channel_type NOT IN ('internal', 'system')
+                                           AND (conversation = here OR recipient = asker))))
+    )
+    SELECT CASE
+        WHEN sn_core.waits(p_message_id) THEN 'waiting'
+        WHEN EXISTS (SELECT 1 FROM to_them) THEN 'answered'
+        ELSE 'open' END;
+$turn_outcome$;
+
+-- The state of a question is changed by these three and by nothing else.
+-- The wait goes on: the message stays open. The reminder sweep (core-api) sets when to
+-- remind; the wakes already spent are kept.
+CREATE OR REPLACE FUNCTION sn_core.hold_wait(p_ids bigint[]) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $hold_wait$
+    UPDATE sn_core.message_state
+       SET status = 'awaiting_reply', processed_at = NULL, updated_at = now(),
+           wake_next_at = CASE WHEN status = 'awaiting_reply' THEN wake_next_at END
+     WHERE message_id = ANY(p_ids) AND status <> 'blocked';
+$hold_wait$;
+
+-- The wait is over: answered, closed by the agent, or given up (p_tag says so). Nothing is
+-- asked for these any more, so what a colleague still says about them is news.
+CREATE OR REPLACE FUNCTION sn_core.end_wait(p_ids bigint[], p_tag text DEFAULT NULL) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $end_wait$
+    UPDATE sn_core.message_state
+       SET status = 'processed', processed_at = now(), updated_at = now(),
+           tags = CASE WHEN p_tag IS NULL THEN tags ELSE array_append(tags, p_tag) END
+     WHERE message_id = ANY(p_ids);
+    UPDATE sn_core.message_state q
+       SET asked_for = ARRAY(SELECT x FROM unnest(q.asked_for) x WHERE x <> ALL(p_ids))
+     WHERE q.asked_for && p_ids;
+$end_wait$;
+
+-- When this wake was given its messages; for a turn that is no wake, no limit.
+CREATE OR REPLACE FUNCTION sn_core.wake_began(p_wake text) RETURNS timestamptz
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $wake_began$
+    SELECT coalesce(max(handed_at), 'infinity') FROM sn_core.message_state WHERE handed_ref = p_wake;
+$wake_began$;
+
+-- An agent has just written this message: what it settles. The message it answers by number,
+-- and, written to a person, all they waited for from this agent there, wait no more; what
+-- still waits for a colleague goes on waiting. A question to a colleague is kept with what it was asked
+-- for: p_asked, and what the agent owes in p_conversation. Not with a letter of that same
+-- colleague: he does not wait for himself. And not with what came after the wake that asks
+-- (p_wake) began: a chat turn beside it answers that, and its answer was kept back.
+DROP FUNCTION IF EXISTS sn_core.settle(bigint, text, text, bigint);
+CREATE OR REPLACE FUNCTION sn_core.settle(p_message_id bigint, p_agent text, p_conversation text DEFAULT NULL,
+                                          p_asked bigint DEFAULT NULL, p_wake text DEFAULT NULL) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $settle$
+    SELECT sn_core.end_wait(ARRAY(SELECT x.id FROM (
+                    SELECT (m.metadata->>'reply_to_message_id')::bigint AS id
+                    UNION SELECT w.id FROM sn_core.message_state ws JOIN sn_core.messages w ON w.id = ws.message_id
+                     WHERE ws.status = 'awaiting_reply' AND (m.recipient = m.conversation OR m.direction = 'outbound')
+                       AND w.conversation = m.conversation AND sn_core.waiting_party(w.id) = w.conversation
+                       AND sn_core.written_to(w, p_agent)) x
+                 WHERE x.id IS NOT NULL AND NOT sn_core.waits(x.id)))
+      FROM sn_core.messages m WHERE m.id = p_message_id AND m.metadata->>'still_working' IS DISTINCT FROM 'true';
+    UPDATE sn_core.message_state s
+       SET asked_for = ARRAY(SELECT o.id FROM sn_core.owes(p_agent, p_conversation) o JOIN sn_core.messages w ON w.id = o.id
+                              WHERE o.party <> 'agent:' || m.recipient AND w.received_at <= (SELECT sn_core.wake_began(p_wake))
+                             UNION SELECT p_asked WHERE p_asked IS NOT NULL)
+      FROM sn_core.messages m WHERE m.id = p_message_id AND s.message_id = m.id AND m.metadata->>'needs_reply' = 'true';
+$settle$;
+
+-- The tools a turn may use, of all in the catalogue; which of them the agent holds is
+-- agent_tools.
+CREATE OR REPLACE FUNCTION sn_core.turn_tools(p_trust text) RETURNS TABLE (name text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $turn_tools$
+    SELECT t.name FROM sn_core.tools t
+     WHERE p_trust = 'full'
+        OR ((t.band = 'guest' OR (t.band = 'user' AND p_trust IN ('standard', 'trusted')))
+            AND (p_trust = 'trusted' OR NOT t.cross_person));
+$turn_tools$;
+
 -- One System chat per owner (companions/core-api/lib/system_chat.py).
 CREATE UNIQUE INDEX IF NOT EXISTS desks_one_system_chat ON sn_core.desks (owner_user_id)
     WHERE metadata->>'system' = 'true';
 -- The daily digest e-mail is the owner's choice (Settings, offered where mail is set up).
 ALTER TABLE sn_config.node_control ADD COLUMN IF NOT EXISTS daily_digest boolean NOT NULL DEFAULT false;
+-- Debug mode, one switch for the whole node (Settings): on, a node manager sees why an
+-- answer did not come. No service or channel has a switch of its own.
+ALTER TABLE sn_config.node_control ADD COLUMN IF NOT EXISTS debug boolean NOT NULL DEFAULT false;
+-- Set once the shell, files and web that agents already used were written down as
+-- grants (core-api lib/default_grants.py keep_runtime_tools).
+ALTER TABLE sn_config.node_control ADD COLUMN IF NOT EXISTS runtime_tools_granted boolean NOT NULL DEFAULT false;
 -- How far the System chat has read the event journal.
 CREATE TABLE IF NOT EXISTS sn_core.system_chat_watch (
     id boolean PRIMARY KEY DEFAULT true CHECK (id),
@@ -3139,6 +3620,9 @@ BEGIN
     END IF;
     IF NEW.role = 'admin' AND actor_relation IS DISTINCT FROM 'internal' THEN
         RAISE EXCEPTION 'admin requires an internal actor';
+    END IF;
+    IF NEW.role = 'guest' AND actor_kind IS DISTINCT FROM 'human' THEN
+        RAISE EXCEPTION 'guest requires a human actor';
     END IF;
     IF NEW.role = 'installer' AND actor_kind IS DISTINCT FROM 'component' THEN
         RAISE EXCEPTION 'installer requires a component actor';
@@ -3728,3 +4212,200 @@ DROP TRIGGER IF EXISTS events_notify_trg ON sn_core.events;
 CREATE TRIGGER events_notify_trg
     AFTER INSERT ON sn_core.events
     FOR EACH ROW EXECUTE FUNCTION sn_core.events_notify();
+
+-- ----------------------------------------------------------------------
+-- Guest links: the owner shares an agent by a link; everybody who opens it
+-- is an account of their own (role guest) with a chat of their own and a personal key.
+-- Tokens and keys are kept as SHA-256 only. A link that ends takes its keys with it.
+-- ----------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION sn_config.set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $set_updated_at$
+BEGIN NEW.updated_at := now(); RETURN NEW; END;
+$set_updated_at$;
+
+CREATE TABLE IF NOT EXISTS sn_config.guest_links (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id integer NOT NULL,
+    agent_id integer NOT NULL REFERENCES sn_config.agents(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    token text NOT NULL UNIQUE CHECK (token ~ '^sha256:[0-9a-f]{64}$'),
+    created_by integer NOT NULL REFERENCES sn_config.users(id),
+    expires_at timestamptz NOT NULL,
+    max_guests integer NOT NULL CHECK (max_guests > 0),
+    -- all guests of the link together: what a robot with many phones cannot pass
+    messages_per_day integer NOT NULL CHECK (messages_per_day > 0),
+    -- one guest
+    messages_per_minute integer NOT NULL CHECK (messages_per_minute > 0),
+    message_length integer NOT NULL CHECK (message_length > 0),
+    said_on date NOT NULL DEFAULT current_date,
+    said integer NOT NULL DEFAULT 0,
+    revoked_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS sn_config.guest_keys (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    link_id integer NOT NULL REFERENCES sn_config.guest_links(id) ON DELETE CASCADE,
+    user_id integer NOT NULL UNIQUE REFERENCES sn_config.users(id) ON DELETE CASCADE,
+    key text NOT NULL UNIQUE CHECK (key ~ '^sha256:[0-9a-f]{64}$'),
+    -- the chat the guest is in; earlier ones stay with the account
+    desk_id uuid NOT NULL REFERENCES sn_core.desks(id) ON DELETE CASCADE,
+    said_at timestamptz NOT NULL DEFAULT date_trunc('minute', now()),
+    said integer NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS guest_keys_link_idx ON sn_config.guest_keys (link_id);
+
+DROP TRIGGER IF EXISTS guest_links_updated ON sn_config.guest_links;
+CREATE TRIGGER guest_links_updated BEFORE UPDATE ON sn_config.guest_links
+FOR EACH ROW EXECUTE FUNCTION sn_config.set_updated_at();
+DROP TRIGGER IF EXISTS guest_keys_updated ON sn_config.guest_keys;
+CREATE TRIGGER guest_keys_updated BEFORE UPDATE ON sn_config.guest_keys
+FOR EACH ROW EXECUTE FUNCTION sn_config.set_updated_at();
+
+INSERT INTO sn_config.permissions (name, description, object_axis) VALUES
+    ('guest_links.read', 'List the links that let guests talk to an agent.', 'none'),
+    ('guest_links.write', 'Create or switch off a link that lets guests talk to an agent.', 'none')
+ON CONFLICT (name) DO UPDATE SET description = EXCLUDED.description, object_axis = EXCLUDED.object_axis;
+INSERT INTO sn_config.role_permissions (role, permission) VALUES
+    ('super-admin', 'guest_links.read'), ('admin', 'guest_links.read'),
+    ('super-admin', 'guest_links.write'), ('admin', 'guest_links.write')
+ON CONFLICT (role, permission) DO NOTHING;
+
+-- The mailboxes this node made on the mail server (lib/agent_mailbox.py). Only on these does it
+-- set a password: a binding in agent_channels may name anybody's address.
+CREATE TABLE IF NOT EXISTS sn_core.agent_mailboxes (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    address text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS agent_mailboxes_updated ON sn_core.agent_mailboxes;
+CREATE TRIGGER agent_mailboxes_updated BEFORE UPDATE ON sn_core.agent_mailboxes
+FOR EACH ROW EXECUTE FUNCTION sn_config.set_updated_at();
+
+-- Announcements: a statement for some agents or for all, shown in every turn of theirs while it
+-- is true. Not in sn_core.messages: those are never changed, have one recipient and get delivered.
+-- The history of what was put up and taken down is in sn_core.events, so ended rows are not kept.
+CREATE TABLE IF NOT EXISTS sn_core.announcements (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id integer NOT NULL,
+    name text NOT NULL,
+    agents text[] CHECK (cardinality(agents) > 0),      -- empty: every agent
+    body text NOT NULL CHECK (length(body) BETWEEN 1 AND 500),
+    visibility text NOT NULL DEFAULT 'internal' CHECK (visibility IN ('internal', 'public')),      -- internal: never in a turn with a guest
+    until timestamptz,
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, name)
+);
+DROP TRIGGER IF EXISTS announcements_updated ON sn_core.announcements;
+CREATE TRIGGER announcements_updated BEFORE UPDATE ON sn_core.announcements
+FOR EACH ROW EXECUTE FUNCTION sn_config.set_updated_at();
+INSERT INTO sn_config.permissions (name, description, object_axis) VALUES
+    ('announcements.read', 'Read the announcements that are true now; an agent reads those for it.', 'none'),
+    ('announcements.write', 'Put up or take down an announcement for agents.', 'none')
+ON CONFLICT (name) DO UPDATE SET description = EXCLUDED.description, object_axis = EXCLUDED.object_axis;
+INSERT INTO sn_config.role_permissions (role, permission) VALUES
+    ('super-admin', 'announcements.read'), ('admin', 'announcements.read'), ('user', 'announcements.read'),
+    ('super-admin', 'announcements.write'), ('admin', 'announcements.write')
+ON CONFLICT (role, permission) DO NOTHING;
+
+-- ======================================================================
+-- A turn's pass: one conversation, kept to by the database
+--
+-- A turn for anybody but an administrator reads and writes its own conversation only.
+-- core-api opens the turn here, at the start of every transaction made for it,
+-- and goes on as sn_turn: a query that forgot to ask whose chat it is finds nothing and
+-- writes nothing. Everybody else (people in the Studio, the node's services, a turn for an
+-- administrator) keeps their own database account and sees what they saw.
+-- ======================================================================
+DO $sn_turn$
+BEGIN
+    -- B02-persistence.sh makes the account; here for a database made from this file alone
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sn_turn') THEN
+        CREATE ROLE sn_turn NOLOGIN;
+        EXECUTE format('GRANT sn_turn TO %I', current_user);
+    END IF;
+END $sn_turn$;
+-- The same tables as the service: what differs is the rows. Now, and for tables to come.
+GRANT USAGE ON SCHEMA sn_core, sn_config TO sn_turn;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA sn_core, sn_config TO sn_turn;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA sn_core, sn_config TO sn_turn;
+-- No keys, and no rights to give
+REVOKE ALL ON sn_config.actor_credentials, sn_config.secrets, sn_config.secret_versions, sn_config.guest_keys FROM sn_turn;
+REVOKE INSERT, UPDATE, DELETE ON sn_config.users, sn_core.actor_roles, sn_config.role_permissions FROM sn_turn;
+ALTER DEFAULT PRIVILEGES IN SCHEMA sn_core, sn_config GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO sn_turn;
+ALTER DEFAULT PRIVILEGES IN SCHEMA sn_core, sn_config GRANT USAGE, SELECT ON SEQUENCES TO sn_turn;
+
+-- Opens the turn for this transaction. Returns the conversations it is held to, or NULL
+-- for a turn that is held to none. Whose turn it is the node decides: a guest's chat, or
+-- a wake with a guest's letter, is a guest's turn whatever trust its process names.
+CREATE OR REPLACE FUNCTION sn_core.open_turn(p_agent text, p_wake text, p_conversation text, p_trust text) RETURNS text[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $open_turn$
+DECLARE
+    given bigint[] := coalesce((SELECT messages FROM sn_core.agent_wakes
+                                 WHERE agent_slug = p_agent AND ref = p_wake AND lease_until > now()), '{}');
+    level text := CASE WHEN p_trust IS NULL THEN 'full'
+                       WHEN p_trust IN ('full', 'trusted', 'standard') THEN p_trust ELSE 'minimal' END;
+    talks text[];
+    one bigint;
+BEGIN
+    IF p_conversation LIKE 'desk:%' THEN
+        level := sn_core.lower_trust(level, coalesce((SELECT sn_core.role_trust(d.owner_user_id) FROM sn_core.desks d
+                                              WHERE 'desk:' || d.id = p_conversation), 'minimal'));   -- no such chat
+    ELSIF p_conversation IS NULL THEN
+        FOREACH one IN ARRAY given LOOP
+            level := sn_core.lower_trust(level, sn_core.wake_trust(one));
+        END LOOP;
+    END IF;
+    IF level NOT IN ('full', 'trusted') THEN
+        talks := CASE WHEN p_conversation IS NOT NULL THEN ARRAY[p_conversation]
+                      ELSE ARRAY(SELECT DISTINCT conversation FROM sn_core.messages WHERE id = ANY(given)) END;
+    END IF;
+    PERFORM set_config('sn.talks', coalesce(talks, '{}')::text, true);
+    RETURN talks;
+END $open_turn$;
+
+DO $turn_policies$
+DECLARE
+    one record;
+    talks text := $$coalesce(nullif(current_setting('sn.talks', true), ''), '{}')::text[]$$;
+BEGIN
+    FOR one IN SELECT * FROM (VALUES
+        ('messages',            $$conversation = ANY(TALKS)$$),
+        ('message_state',       $$EXISTS (SELECT 1 FROM sn_core.messages m WHERE m.id = message_id)$$),
+        -- a file on a task has its own rule in core-api: who may read the task
+        ('message_attachments', $$task_id IS NOT NULL OR 'desk:' || desk_id = ANY(TALKS)
+                                  OR EXISTS (SELECT 1 FROM sn_core.messages m WHERE m.id = message_id)$$),
+        ('reminders',           $$'desk:' || desk_id = ANY(TALKS)$$),
+        ('desks',               $$'desk:' || id = ANY(TALKS)$$)) t(tab, its_own)
+    LOOP
+        EXECUTE format('ALTER TABLE sn_core.%I ENABLE ROW LEVEL SECURITY', one.tab);
+        EXECUTE format('DROP POLICY IF EXISTS a_turn_keeps_to_its_chat ON sn_core.%I', one.tab);
+        EXECUTE format('DROP POLICY IF EXISTS open_to_who_is_granted ON sn_core.%I', one.tab);
+        -- Two policies, not one with "or": the rule of a turn stays bare, so an index serves it.
+        EXECUTE format('CREATE POLICY open_to_who_is_granted ON sn_core.%I USING (true)', one.tab);
+        EXECUTE format('CREATE POLICY a_turn_keeps_to_its_chat ON sn_core.%I AS RESTRICTIVE TO sn_turn USING (%s)',
+                       one.tab, replace(one.its_own, 'TALKS', talks));
+    END LOOP;
+END $turn_policies$;
+
+-- This chat and the same guest's other chats with the same agent, so that an agent knows a
+-- returning guest. The guest is the chat's owner: an account signed in by its own link,
+-- never a name somebody wrote. With another person in the chat it is this chat alone, what
+-- the guest said in private is not for them. Reading only.
+CREATE OR REPLACE FUNCTION sn_core.guests_chats(p_conversation text) RETURNS text[]
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $guests_chats$
+    SELECT ARRAY(SELECT p_conversation UNION
+        SELECT 'desk:' || o.id FROM sn_core.desks d
+          JOIN sn_config.users u ON u.id = d.owner_user_id AND u.active AND u.archived_at IS NULL
+          JOIN sn_core.desks o ON o.owner_user_id = d.owner_user_id AND o.tenant_id = d.tenant_id
+           AND o.metadata->>'agent' = d.metadata->>'agent'
+         WHERE 'desk:' || d.id = p_conversation AND sn_core.role_trust(u.id) = 'minimal'
+           AND NOT EXISTS (SELECT 1 FROM sn_core.desk_participants p JOIN sn_core.actors a ON a.id = p.actor_id
+                            WHERE p.desk_id = d.id AND a.type = 'human' AND a.id IS DISTINCT FROM u.actor_id)
+        ORDER BY 1)
+$guests_chats$;

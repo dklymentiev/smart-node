@@ -49,12 +49,12 @@ class MeshTest extends TestCase
     // getMeshSkipFolders()
     // ========================================================================
 
-    public function testSkipFoldersDefaultIsTopMonitor(): void
+    public function testSkipFoldersDefaultIsEmpty(): void
     {
         // Ensure env is unset for this assertion
         putenv('DOCI_MESH_SKIP_FOLDERS');
         unset($_ENV['DOCI_MESH_SKIP_FOLDERS']);
-        $this->assertSame(['top-monitor'], getMeshSkipFolders());
+        $this->assertSame([], getMeshSkipFolders());
     }
 
     public function testSkipFoldersReadsEnvCsv(): void
@@ -81,7 +81,7 @@ class MeshTest extends TestCase
     {
         putenv('DOCI_MESH_SKIP_FOLDERS=');
         try {
-            $this->assertSame(['top-monitor'], getMeshSkipFolders());
+            $this->assertSame([], getMeshSkipFolders());
         } finally {
             putenv('DOCI_MESH_SKIP_FOLDERS');
         }

@@ -120,7 +120,7 @@ def run(sent):
         "_perms_from_row": lambda row: {},
     }
     exec(compile(ast.Module(body=keep, type_ignores=[]), "agents.py", "exec"), ns)
-    names = ("title", "role", "description", "model", "enabled", "os_user", "schedule", "os_groups",
+    names = ("accepts_strangers", "parallel_wakes", "title", "role", "description", "model", "enabled", "os_user", "schedule", "os_groups",
              "mesh_workspace", "fs_read", "fs_write", "forbidden_fs", "forbidden_behavior",
              "policy_categories", "department_id", "specialist_body", "change_note", "avatar")
     payload = SimpleNamespace(**{k: sent.get(k) for k in names}, model_fields_set=set(sent))

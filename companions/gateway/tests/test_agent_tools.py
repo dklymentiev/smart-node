@@ -21,6 +21,35 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(tools[len(cli_claude.AGENT_BASE_TOOLS):],
                          ["mcp__messaging", "mcp__reminders"])
 
+    def test_flint_keeps_its_tool_search_when_servers_are_granted(self):
+        """Task 6755: without tool_search in --tools, Flint hid every MCP tool past
+        its inline limit and the agent could not reach any granted server."""
+        with tempfile.TemporaryDirectory() as cwd:
+            Path(cwd, ".mcp.json").write_text(json.dumps({"mcpServers": {"screenbox": {}}}))
+            flint = cli_claude._agent_tools(cwd, flint=True).split(",")
+            claude = cli_claude._agent_tools(cwd).split(",")
+        self.assertIn("tool_search", flint)
+        self.assertIn("mcp__screenbox", flint)
+        self.assertNotIn("tool_search", claude)
+
+    def test_runtime_tools_not_granted_are_not_offered(self):
+        """A seller had a shell and searched the disk for documents. A file
+        written before the grants were enforced takes nothing away."""
+        with tempfile.TemporaryDirectory() as cwd:
+            Path(cwd, ".mcp.json").write_text(json.dumps({"mcpServers": {"doci": {}}}))
+            held = Path(cwd, "withheld-tools.json")
+            held.write_text(json.dumps({"tools": [], "by_grant": [],
+                                        "runtime_off": list(cli_claude.AGENT_BASE_TOOLS)}))
+            self.assertEqual(cli_claude._agent_tools(cwd, flint=True), "mcp__doci,tool_search")
+            held.write_text(json.dumps({"tools": [], "by_grant": []}))
+            self.assertIn("Bash", cli_claude._agent_tools(cwd).split(","))
+
+    def test_no_servers_no_tool_search(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            Path(cwd, ".mcp.json").write_text(json.dumps({"mcpServers": {}}))
+            tools = cli_claude._agent_tools(cwd, flint=True).split(",")
+        self.assertEqual(tools, list(cli_claude.AGENT_BASE_TOOLS))
+
     def test_a_session_may_withhold_tools(self):
         """A chat wake withholds the inbox tools: they become --disallowedTools,
         which only takes away. Anything that is not an MCP tool name is ignored."""

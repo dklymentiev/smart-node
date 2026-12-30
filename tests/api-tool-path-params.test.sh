@@ -99,8 +99,8 @@ cls = next((getattr(ct, n) for n in dir(ct) if isinstance(getattr(ct, n), type)
 if cls is None:
     res("wire-get", False, "no class with _dispatch_api"); res("wire-patch", False, "")
 else:
-    obj = cls.__new__(cls); obj.agent_slug = "http-agent"
-    ct._api_headers = lambda r, slug: {}
+    obj = cls.__new__(cls); obj.agent_slug = "http-agent"; obj.trust = "full"; obj.conversation = None
+    ct._api_headers = lambda *a: {}
     row = {"name": "planner_task", "endpoint": ep, "http_method": "GET", "http_path": "/api/v1/tasks/{task_id}"}
     out = asyncio.run(obj._dispatch_api(row, {"task_id": 7}))
     got = seen[-1] if seen else None

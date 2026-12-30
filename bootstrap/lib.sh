@@ -1053,9 +1053,14 @@ web_local() {
 }
 web_scheme() { web_local "$@" && echo http || echo https; }
 web_entry()  { web_local "$@" && echo web  || echo websecure; }
-# The tls line of a router in a dynamic file: `tls: {}`, or a comment where a
-# local node has none. Only the value changes, so the YAML indent stays put.
-web_tls_yaml() { web_local "$@" && echo "# plain http: a local node" || echo "tls: {}"; }
+# The tls line of a router in a dynamic file: a comment where a local node has
+# none; `tls: {certResolver: <resolver>}` when B03 named an ACME resolver for
+# this node (routing.env SMART_NODE_TLS_RESOLVER), the same rule the B05 and
+# voice routers follow; else `tls: {}`. It used to be always `tls: {}`,
+# and a router's explicit tls block wins over the entrypoint's default resolver,
+# so on a real domain Studio, core-api and Doci served Traefik's self-signed
+# certificate. One line, so the YAML indent of every caller stays put.
+web_tls_yaml() { if web_local "$@"; then echo "# plain http: a local node"; elif [[ -n "${SMART_NODE_TLS_RESOLVER:-}" ]]; then echo "tls: {certResolver: ${SMART_NODE_TLS_RESOLVER}}"; else echo "tls: {}"; fi; }
 
 # retire_route COMPONENT FILE REASON
 #

@@ -78,7 +78,7 @@ if grep -q 'sn_core.claim_agent' <<< "$route" && grep -q 'sn_core.release_agent'
 else
     bad "the core-api route calls the functions"
 fi
-if grep -q 'INSERT INTO sn_core.agent_runtime (agent_slug,status,current_ref' <<< "$route"; then
+if grep -qE 'INTO sn_core.agent_wakes|agent_slug,status,current_ref' <<< "$route"; then
     bad "the core-api route still carries its own copy of the claim"
 else
     ok "the core-api route carries no second copy of the claim"
@@ -101,8 +101,8 @@ fi
 # is taken once for the batch, under the newest message ref, and a refusal
 # puts every message of the batch back.
 if grep -q 'ref = "dispatch:%s" % last.message_id' "$D/dispatch.py" \
-   && grep -q 'if not _claim_agent(agent, ref):' "$D/dispatch.py" \
-   && grep -q '_set_state(i, "new")' <(sed -n '/if not _claim_agent(agent, ref)/,+3p' "$D/dispatch.py"); then
+   && grep -q 'if not _claim_agent(agent, ref, last.message_id):' "$D/dispatch.py" \
+   && grep -q '_set_state(i, "new")' <(sed -n '/if not _claim_agent(agent, ref, last/,+3p' "$D/dispatch.py"); then
     ok "a refused claim puts the message back to new, not to failed"
 else
     bad "a refused claim puts the message back to new, not to failed"
@@ -127,7 +127,7 @@ sec=$(awk '
     /^CREATE OR REPLACE FUNCTION / {
         core = ($0 ~ /^CREATE OR REPLACE FUNCTION sn_core\./)
     }
-    core && /LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config, public/ {
+    core && /LANGUAGE (plpgsql|sql( STABLE| IMMUTABLE)?) SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config/ {
         count++; core = 0
     }
     END { print count + 0 }

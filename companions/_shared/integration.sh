@@ -106,6 +106,8 @@ _sn_intg_build_payload() {
     local slug="" label="" purpose="" description="" kind="app" status="available"
     local install_uri="" install_path="" companion_slug="" tools_json=""
     local capabilities="[]"
+    # JSON object kept on the row, e.g. the secret ref an agent needs with its tools.
+    local metadata="{}"
     # Base URL this integration's `api` tools are CALLED on (not the browsable
     # install-uri). An api tool without it is advertised and uncallable.
     local endpoint=""
@@ -123,6 +125,7 @@ _sn_intg_build_payload() {
             --companion-slug)  companion_slug="$2";  shift 2 ;;
             --tools-json)      tools_json="$2";      shift 2 ;;
             --capabilities)    capabilities="$2";    shift 2 ;;
+            --metadata)        metadata="$2";        shift 2 ;;
             *) _sn_intg_log "unknown arg: $1"; return 2 ;;
         esac
     done
@@ -130,9 +133,9 @@ _sn_intg_build_payload() {
     [[ -z "$label" ]] && { _sn_intg_log "missing --label"; return 2; }
     python3 - "$slug" "$label" "$purpose" "$description" "$kind" "$status" \
                        "$install_uri" "$install_path" "$companion_slug" \
-                       "$tools_json" "$capabilities" "$endpoint" <<'PY'
+                       "$tools_json" "$capabilities" "$endpoint" "$metadata" <<'PY'
 import json, sys, pathlib
-slug, label, purpose, desc, kind, status, uri, path, comp, tools_path, caps_json, endpoint = sys.argv[1:13]
+slug, label, purpose, desc, kind, status, uri, path, comp, tools_path, caps_json, endpoint, meta_json = sys.argv[1:14]
 payload = {
     "slug": slug,
     "label": label,
@@ -150,6 +153,10 @@ try:
     payload["capabilities"] = json.loads(caps_json)
 except (json.JSONDecodeError, ValueError):
     payload["capabilities"] = []
+try:
+    payload["metadata"] = json.loads(meta_json)
+except (json.JSONDecodeError, ValueError):
+    payload["metadata"] = {}
 # tools: from a file path
 if tools_path:
     p = pathlib.Path(tools_path)

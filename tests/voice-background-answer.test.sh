@@ -9,8 +9,7 @@
 #   - the hand-off carried origin.conversation = voice:<uid>, the socket id of the
 #     browser, while every turn of the call was recorded on the caller's voice
 #     address; nothing ever arrived on voice:<uid>;
-#   - /inbox listed the answer (and the hand-off itself) in to_relay and told the
-#     agent to send it to voice:<uid> on channel voice;
+#   - /inbox told the agent to send the answer to voice:<uid> on channel voice;
 #   - /send queued that as an outbound voice row with an empty sender, answered
 #     ok, and the delivery gate later blocked it naming a different agent;
 #   - when the call had already ended there was no path at all.
@@ -24,10 +23,7 @@
 #   second-handoff a second hand-off to self on the same call is a new request;
 #                  it used to be taken as the answer to the first (an earlier
 #                  coercion matched the agent's own open request)
-#   request        the hand-off itself is not listed in to_relay
-#   answer         the agent's answer to it is not in to_relay, and the guidance
-#                  says the line speaks it / the node mails it
-#   desk-kept      an answer with a desk origin is still in to_relay
+#   answer         the guidance says the line speaks it / the node mails it
 #   voice-send     /send on channel voice is refused, naming inbox_reply; no row
 #   empty-sender   /send on a channel where the agent's address is empty is
 #                  refused; nothing queued
@@ -200,26 +196,11 @@ res("second-handoff: a second hand-off to self on the call is a new request, not
     f"{r.status_code} meta={json.dumps(m2)[:200]}")
 
 # request / answer / desk-kept
-ib = inbox(ALEX)
-relay_ids = [x["message_id"] for x in ib.get("to_relay", [])]
-res("request: the hand-off itself is not in to_relay", hid not in relay_ids, f"to_relay={relay_ids}")
 r = reply(ALEX, hid, "Three deals closed, two pending.")
 aid = (r.json() or {}).get("outbound_id") if r.status_code == 200 else None
 ib = inbox(ALEX)
-relay_ids = [x["message_id"] for x in ib.get("to_relay", [])]
-res("answer: the voice answer is not in to_relay, guidance says line/node deliver it",
-    aid is not None and aid not in relay_ids and "voice line speaks" in (ib.get("guidance") or ""),
-    f"reply={r.status_code} aid={aid} to_relay={relay_ids}")
-
-r = send(P("bob"), {"to": "alex", "channel": "internal", "body": "desk question",
-                    "origin": {"channel": "web-chat", "conversation": "desk:abc"}})
-dq = (r.json() or {}).get("id")
-r = reply(ALEX, dq, "desk answer")
-dans = (r.json() or {}).get("outbound_id")
-ib = inbox(P("bob"))
-relay_ids = [x["message_id"] for x in ib.get("to_relay", [])]
-res("desk-kept: an answer with a desk origin is still relayed", dans in relay_ids,
-    f"dans={dans} to_relay={relay_ids}")
+res("answer: the guidance says the line or the node delivers the voice answer",
+    aid is not None and "voice line speaks" in (ib.get("guidance") or ""), f"reply={r.status_code} aid={aid}")
 
 # voice-send / empty-sender / agent-named
 n0 = q("SELECT count(*) AS n FROM sn_core.messages WHERE channel_type = 'voice'")[0]["n"]
@@ -302,7 +283,7 @@ PGHOST="$WORK" PGDATABASE=smartnode PGUSER=smartnode \
 [[ -s "$WORK/drive.out" ]] || { echo "cannot run: driver produced nothing" >&2; tail -20 "$WORK/drive.err" >&2; exit 2; }
 sed 's/^/  /' "$WORK/drive.out"
 FAIL=$(grep -c '^FAIL' "$WORK/drive.out"); TOTAL=$(grep -cE '^(ok|FAIL)' "$WORK/drive.out")
-[[ "$TOTAL" -lt 12 ]] && { echo "  driver stopped early:"; tail -6 "$WORK/drive.err" | sed 's/^/    /'; FAIL=$((FAIL + 12 - TOTAL)); TOTAL=12; }
+[[ "$TOTAL" -lt 10 ]] && { echo "  driver stopped early:"; tail -6 "$WORK/drive.err" | sed 's/^/    /'; FAIL=$((FAIL + 10 - TOTAL)); TOTAL=10; }
 echo
 if (( FAIL == 0 )); then echo "PASS: $TOTAL checks"; exit 0; fi
 echo "FAIL: $FAIL of $TOTAL"; exit 1

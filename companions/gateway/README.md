@@ -124,7 +124,7 @@ curl https://ai.example.com/api/v1/cache/stats
 // POST /api/v1/sessions
 // Request:
 {
-  "service": "entis",
+  "service": "my-service",
   "model": "haiku",
   "system_prompt": "You are a helpful assistant",
   "timeout": 300
@@ -141,7 +141,7 @@ curl https://ai.example.com/api/v1/cache/stats
 ```
 
 **Fields:**
-- `service` (required): Calling service identifier (e.g. "entis", "rein", "top-monitor")
+- `service` (required): Calling service identifier (e.g. "rein", "my-service")
 - `model`: Claude model -- haiku (default), sonnet, opus
 - `system_prompt`: Optional system prompt for the session
 - `timeout`: Session TTL in seconds (default 3600). Gateway auto-closes idle sessions after this time.
@@ -167,7 +167,7 @@ curl https://ai.example.com/api/v1/cache/stats
 Each session has a TTL (time-to-live) that controls when idle sessions are automatically closed:
 
 - **Default**: 3600 seconds (1 hour)
-- **Short-lived services** (like Entis): use `timeout: 300` (5 minutes)
+- **Short-lived services** (one question, one answer): use `timeout: 300` (5 minutes)
 - **Long-running conversations**: use default or higher values
 - **Cleanup runs every 5 minutes**: sessions exceeding their TTL are terminated
 

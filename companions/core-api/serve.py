@@ -31,6 +31,8 @@ import uvicorn
 HOST = os.environ.get("CORE_API_HOST", "")
 PORT = int(os.environ.get("CORE_API_PORT", "8030"))
 UDS = os.environ.get("CORE_API_UDS", "/run/smart-node/api/core-api.sock")
+GUEST_UDS = os.environ.get("CORE_API_GUEST_UDS", "")   # the page for guests; empty: there is none
+GUEST_GROUP = os.environ.get("CORE_API_GUEST_GROUP", "smart-node-guest")
 UDS_GROUP = os.environ.get("CORE_API_UDS_GROUP", "smart-node-agents")
 BACKLOG = int(os.environ.get("CORE_API_BACKLOG", "2048"))
 
@@ -44,8 +46,8 @@ def _tcp_socket() -> socket.socket:
     return s
 
 
-def _unix_socket() -> socket.socket:
-    d = os.path.dirname(UDS)
+def _unix_socket(path: str = UDS, group: str = UDS_GROUP) -> socket.socket:
+    d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
     # The directory is 2750, owned by this service and group smart-node-agents.
     # systemd creates it (RuntimeDirectory) and gives it the group as root
@@ -58,31 +60,31 @@ def _unix_socket() -> socket.socket:
     # privilege to make it so.
     try:
         st = os.stat(d)
-        want = grp.getgrnam(UDS_GROUP).gr_gid
+        want = grp.getgrnam(group).gr_gid
         if st.st_gid != want or not (st.st_mode & 0o2000):
             print(f"[serve] {d} is gid={st.st_gid} mode={oct(st.st_mode & 0o7777)}, "
-                  f"expected group {UDS_GROUP} ({want}) with setgid -- agents will "
+                  f"expected group {group} ({want}) with setgid -- its members will "
                   f"NOT be able to reach the socket until that is fixed",
                   file=sys.stderr)
     except KeyError:
-        print(f"[serve] group {UDS_GROUP} does not exist on this node; "
-              f"the socket will be unreachable by agents", file=sys.stderr)
+        print(f"[serve] group {group} does not exist on this node; "
+              f"the socket {path} will be unreachable", file=sys.stderr)
 
-    if os.path.exists(UDS):
+    if os.path.exists(path):
         # A leftover file from a killed process refuses bind with EADDRINUSE and
         # the service would never come back after an unclean stop.
-        os.unlink(UDS)
+        os.unlink(path)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.bind(UDS)
+    s.bind(path)
     s.listen(BACKLOG)
-    os.chmod(UDS, 0o660)
+    os.chmod(path, 0o660)
     s.set_inheritable(True)
     return s
 
 
 def main() -> None:
     config = uvicorn.Config(
-        "main:app",
+        "doors:app",      # main, and for the guests' socket guest_app alone
         log_level=os.environ.get("CORE_API_LOG_LEVEL", "info"),
         # h11 explicitly: peer credentials are read through the protocol object
         # that owns the ASGI receive callable, and pinning the implementation
@@ -96,7 +98,13 @@ def main() -> None:
         timeout_graceful_shutdown=5,
     )
     server = uvicorn.Server(config)
-    server.run(sockets=[_tcp_socket(), _unix_socket()])
+    doors = [_tcp_socket(), _unix_socket(UDS, UDS_GROUP)]
+    if GUEST_UDS:
+        try:
+            doors.append(_unix_socket(GUEST_UDS, GUEST_GROUP))
+        except OSError as e:      # guests wait; the node itself must start
+            print(f"[serve] no door for guests: {GUEST_UDS}: {e}", file=sys.stderr)
+    server.run(sockets=doors)
 
 
 if __name__ == "__main__":

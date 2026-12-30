@@ -205,6 +205,17 @@ async function mePerson(user) {
   }
 }
 
+// The node's debug mode, for those who may read the node's state; nobody else is told.
+async function meDebug(user) {
+  if (!user) return false;
+  try {
+    const r = await fetch(`${CORE_API_URL}/api/node/about`, { headers: relayHeaders(user) });
+    return r.ok && !!(await r.json()).debug;
+  } catch (e) {
+    return false;
+  }
+}
+
 // Who may see a command line. A tool step's text carries the command itself: a
 // path, the name of a secret. Only the people who run the node read it; everyone
 // else gets the step's plain description and the tool's name. Role is cached for
@@ -227,8 +238,9 @@ function withoutCommands(data) {
 
 app.get('/api/me', async (req, res) => {
   const user = req.headers['remote-user'] || null;
-  const person = await mePerson(user);
+  const [person, debug] = await Promise.all([mePerson(user), meDebug(user)]);
   res.json({
+    debug,
     user,
     handle: person.handle || null,
     role: person.role || null,
@@ -894,6 +906,10 @@ app.get('/api/agents/:slug/channels', (req, res) =>
   proxyCore(req, res, `/api/agents/${encodeURIComponent(req.params.slug)}/channels`));
 app.put('/api/agents/:slug/channels/:channel', (req, res) =>
   proxyCore(req, res, `/api/agents/${encodeURIComponent(req.params.slug)}/channels/${encodeURIComponent(req.params.channel)}`, { method: 'PUT', body: req.body ?? {} }));
+// Guest links: an agent shared with people from outside
+app.get('/api/guest-links', (req, res) => proxyCore(req, res, `/api/guest-links?agent=${encodeURIComponent(req.query.agent || '')}`));
+app.post('/api/guest-links', (req, res) => proxyCore(req, res, '/api/guest-links', { method: 'POST', body: req.body ?? {} }));
+app.delete('/api/guest-links/:id', (req, res) => proxyCore(req, res, `/api/guest-links/${encodeURIComponent(req.params.id)}`, { method: 'DELETE' }));
 app.put('/api/agents/:slug', (req, res) =>
   proxyCore(req, res, `/api/agents/${encodeURIComponent(req.params.slug)}`, { method: 'PUT', body: req.body ?? {} }));
 

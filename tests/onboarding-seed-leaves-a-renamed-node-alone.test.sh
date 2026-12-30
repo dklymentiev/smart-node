@@ -62,7 +62,7 @@ while [[ $# -gt 0 ]]; do
         -X) method="$2"; shift 2 ;;
         -o) out="$2"; shift 2 ;;
         -w) wfmt="$2"; shift 2 ;;
-        -d|--data|--data-binary|--data-raw) data=1; shift 2 ;;
+        -d|--data|--data-binary|--data-raw) data=1; body_sent="$2"; shift 2 ;;
         -H|-m|--max-time) shift 2 ;;
         http://*|https://*) url="$1"; shift ;;
         *) shift ;;
@@ -70,6 +70,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -z "$method" ]] && { [[ $data -eq 1 ]] && method=POST || method=GET; }
 echo "$method $url" >> "$STUB_LOG"
+[[ $data -eq 1 ]] && echo "$method $url $body_sent" >> "$STUB_LOG.data"
 body='{}'
 case "$method $url" in
     "GET "*/api/agents)       body="$STUB_ROSTER" ;;
@@ -90,7 +91,7 @@ python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])'
 
 # One run of the seed against a roster. Prints the exit code; the log is $D/log.<name>.
 run_seed() { # NAME ROSTER_JSON [TASKS_JSON]
-    : > "$D/log.$1"
+    : > "$D/log.$1"; : > "$D/log.$1.data"
     # env -i: the seed sources /etc/smart-node/core-api.env when it exists, and a
     # real address there must not matter -- every request goes to the stub anyway.
     env -i PATH="$D/bin:/usr/bin:/bin" HOME="$D" STUB_LOG="$D/log.$1" STUB_ROSTER="$2" STUB_TASKS="${3:-[]}" \
@@ -127,6 +128,18 @@ if writes fresh | grep -Eq '^POST .*/api/agents$'; then
     ok "a fresh node with no agents is provisioned"
 else
     bad "a fresh node with no agents is provisioned -- sent: $(writes fresh | tr '\n' ';')"
+fi
+
+# John is born with the brand face; an existing John keeps the one he has.
+if grep -Eq '^PUT .*/api/agents/john \{"avatar": "storybook/15.webp"\}$' "$D/log.fresh.data"; then
+    ok "a fresh John gets the brand avatar"
+else
+    bad "a fresh John gets the brand avatar -- sent: $(tr '\n' ';' < "$D/log.fresh.data")"
+fi
+if cat "$D/log.resume.data" "$D/log.renamed.data" "$D/log.closed.data" | grep -q '"avatar"'; then
+    bad "an existing setup agent keeps its avatar"
+else
+    ok "an existing setup agent keeps its avatar"
 fi
 
 if writes closed | grep -Eq '^POST .*/tasks$'; then

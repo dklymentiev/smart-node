@@ -9,35 +9,48 @@ the local stack. Those tests assert validation behaviour and the documented
 "store unavailable" path rather than faking a keystore.
 """
 
+import os
+
 import pytest
+
+# Every route needs a caller whose role holds its permission.
+pytestmark = pytest.mark.usefixtures("as_owner")
 
 
 @pytest.fixture
-def as_owner():
-    """Call as the node's owner: the account whose actor holds the super-admin
-    role row. A bare TestClient presents no identity, and the system and cron
-    routes now need a caller whose role holds their permission."""
-    from auth import Principal, get_principal
-    from db import cursor
-    from main import app
+def outside(monkeypatch):
+    """What making an agent asks of the machine: the privileged runner answers that
+    the system user is made, and mail provisioning is not set up."""
+    from routes import agents
 
-    with cursor() as cur:
-        cur.execute(
-            "SELECT u.id, u.email, u.tenant_id, u.actor_id FROM sn_config.users u "
-            "JOIN sn_core.actor_roles r ON r.actor_id = u.actor_id "
-            "WHERE r.role = 'super-admin' AND u.active")
-        row = cur.fetchone()
-    assert row is not None, "this database has no owner account with a role row"
-    app.dependency_overrides[get_principal] = lambda: Principal(
-        username=row["email"], user_id=row["id"], tenant_id=row["tenant_id"],
-        role="super-admin", actor_id=row["actor_id"], actor_kind="human")
-    yield
-    app.dependency_overrides.pop(get_principal, None)
+    def _ensured(actor, op, args):
+        assert op == "ensure_agent_users"
+        return {"ok": True, "result": {"ensured": len(args["agents"]), "failed": 0,
+                                       "agents": args["agents"]}}
+    monkeypatch.setattr(agents, "runner_op", _ensured)
+    monkeypatch.setattr(agents.agent_mailbox, "_settings", lambda cur: None)
+
+
+@pytest.fixture
+def tools(client, uid):
+    """Two registered tools: only a registered one can be granted."""
+    names = [uid + "a", uid + "b"]
+    for name in names:
+        r = client.post("/api/tools", json={"name": name, "kind": "builtin", "title": "T"})
+        assert r.status_code == 201, r.text
+    yield names
+    for name in names:
+        assert client.delete(f"/api/tools/{name}").status_code == 200
+
+
+def _agent_yaml(slug):
+    with open(os.path.join(os.environ["SN_AGENTS_ROOT"], slug, "agent.yaml")) as f:
+        return f.read()
 
 
 # --------------------------------------------------------------------------- system
 
-def test_system_status(client, as_owner):
+def test_system_status(client):
     r = client.get("/api/system/status")
     assert r.status_code == 200
     body = r.json()
@@ -81,11 +94,11 @@ def test_events_autoregisters_new_actor(client, uid):
 
 # --------------------------------------------------------------------------- agents
 
-def test_agents_full_lifecycle(client, uid):
+def test_agents_full_lifecycle(client, uid, outside, tools):
     slug = uid
     # create
     r = client.post("/api/agents", json={
-        "slug": slug, "title": "Test Agent", "role": "tester",
+        "tenant_id": 1, "slug": slug, "title": "Test Agent", "role": "tester",
         "model": "sonnet", "specialist_body": "# Test\n\nrole text\n",
     })
     assert r.status_code == 201, r.text
@@ -110,10 +123,10 @@ def test_agents_full_lifecycle(client, uid):
         assert r.status_code == 200
         assert r.json()["grants"] == {}
         # grants: set
-        r = client.put(f"/api/agents/{slug}/grants", json={"grants": {"mesh-cli": "rw-"}})
-        assert r.status_code == 200
+        r = client.put(f"/api/agents/{slug}/grants", json={"grants": {tools[0]: "rw-"}})
+        assert r.status_code == 200, r.text
         r = client.get(f"/api/agents/{slug}/grants")
-        assert r.json()["grants"]["mesh-cli"] == "rw-"
+        assert r.json()["grants"][tools[0]] == "rw-"
         # system prompt
         r = client.get(f"/api/agents/{slug}/system-prompt")
         assert r.status_code == 200
@@ -124,35 +137,31 @@ def test_agents_full_lifecycle(client, uid):
         assert r.status_code == 204
 
 
-def test_agent_update_rerenders_srv(client, uid):
+def test_agent_update_rerenders_srv(client, uid, outside):
     """Updating the DB row must re-render the /srv data projection."""
-    import os
     slug = uid
     r = client.post("/api/agents", json={
-        "slug": slug, "title": "RT Agent", "role": "before", "model": "sonnet",
+        "tenant_id": 1, "slug": slug, "title": "RT Agent", "role": "before", "model": "sonnet",
         "specialist_body": "# RT\n",
     })
     assert r.status_code == 201, r.text
     try:
-        yaml_path = f"/srv/agents/{slug}/agent.yaml"
-        assert os.path.isfile(yaml_path)
-        before = open(yaml_path).read()
-        assert "role: before" in before and "model: sonnet" in before
+        before = _agent_yaml(slug)
+        assert "role: before" in before and "model: claude-cli/sonnet" in before
         # update role + model
         r = client.put(f"/api/agents/{slug}", json={"role": "after", "model": "opus"})
         assert r.status_code == 200
-        after = open(yaml_path).read()
-        assert "role: after" in after and "model: opus" in after
+        after = _agent_yaml(slug)
+        assert "role: after" in after and "model: claude-cli/opus" in after
     finally:
         assert client.delete(f"/api/agents/{slug}").status_code == 204
 
 
-def test_agent_permissions_persist_and_render(client, uid):
+def test_agent_permissions_persist_and_render(client, uid, outside):
     """Access/permission fields round-trip through the DB and into agent.yaml."""
-    import os
     slug = uid
     r = client.post("/api/agents", json={
-        "slug": slug, "title": "Perm Agent", "model": "sonnet",
+        "tenant_id": 1, "slug": slug, "title": "Perm Agent", "model": "sonnet",
         "specialist_body": "# Perm\n",
         "os_user": f"agent-{slug}",
         "schedule": "*/10 * * * *",
@@ -171,7 +180,7 @@ def test_agent_permissions_persist_and_render(client, uid):
         assert a["forbidden_behavior"] == ["send_email", "delete_files"]
         assert a["fs_write"] == [f"/srv/agents/{slug}"]
 
-        y = open(f"/srv/agents/{slug}/agent.yaml").read()
+        y = _agent_yaml(slug)
         assert f"os_user: agent-{slug}" in y
         assert "send_email" in y and "delete_files" in y
         assert "directories:" in y
@@ -180,22 +189,22 @@ def test_agent_permissions_persist_and_render(client, uid):
         r = client.put(f"/api/agents/{slug}", json={"forbidden_behavior": ["modify_firewall"]})
         assert r.status_code == 200
         assert client.get(f"/api/agents/{slug}").json()["forbidden_behavior"] == ["modify_firewall"]
-        assert "modify_firewall" in open(f"/srv/agents/{slug}/agent.yaml").read()
+        assert "modify_firewall" in _agent_yaml(slug)
     finally:
         assert client.delete(f"/api/agents/{slug}").status_code == 204
 
 
-def test_agent_grants_render_into_agent_yaml(client, uid):
+def test_agent_grants_render_into_agent_yaml(client, uid, outside, tools):
     """Setting tool grants re-renders agent.yaml tools[]."""
     slug = uid
     assert client.post("/api/agents", json={
-        "slug": slug, "title": "Tooled", "specialist_body": "# T\n",
+        "tenant_id": 1, "slug": slug, "title": "Tooled", "specialist_body": "# T\n",
     }).status_code == 201
     try:
-        r = client.put(f"/api/agents/{slug}/grants", json={"grants": {"planner": "rw-", "fetch": "r--"}})
+        r = client.put(f"/api/agents/{slug}/grants", json={"grants": {tools[0]: "rw-", tools[1]: "r--"}})
         assert r.status_code == 200
-        y = open(f"/srv/agents/{slug}/agent.yaml").read()
-        assert "planner" in y and "fetch" in y
+        y = _agent_yaml(slug)
+        assert tools[0] in y and tools[1] in y
     finally:
         assert client.delete(f"/api/agents/{slug}").status_code == 204
 
@@ -206,10 +215,10 @@ def _specialist_slugs(client):
     return {s["slug"] for s in xs}
 
 
-def test_delete_agent_archives_inline_specialist(client, uid):
+def test_delete_agent_archives_inline_specialist(client, uid, outside):
     slug = uid
     r = client.post("/api/agents", json={
-        "slug": slug, "title": "Inline", "specialist_body": "# body\n", "model": "sonnet",
+        "tenant_id": 1, "slug": slug, "title": "Inline", "specialist_body": "# body\n", "model": "sonnet",
     })
     assert r.status_code == 201
     assert slug in _specialist_slugs(client)   # inline specialist created with same slug
@@ -217,13 +226,13 @@ def test_delete_agent_archives_inline_specialist(client, uid):
     assert slug not in _specialist_slugs(client)   # archived alongside the agent
 
 
-def test_delete_agent_keeps_shared_specialist(client, uid):
+def test_delete_agent_keeps_shared_specialist(client, uid, outside):
     sp = uid + "sp"
     ag = uid + "ag"
     # shared specialist (different slug from the agent)
     assert client.post("/api/specialists", json={"slug": sp, "name": "Shared"}).status_code == 201
     try:
-        r = client.post("/api/agents", json={"slug": ag, "title": "A", "specialist_slug": sp})
+        r = client.post("/api/agents", json={"tenant_id": 1, "slug": ag, "title": "A", "specialist_slug": sp})
         assert r.status_code == 201
         assert client.delete(f"/api/agents/{ag}").status_code == 204
         assert sp in _specialist_slugs(client)   # shared specialist survives
@@ -274,7 +283,7 @@ def test_tools_lifecycle(client, uid):
         assert client.delete(f"/api/tools/{name}").status_code == 200
 
 
-def test_tool_labels_say_what_a_tool_does(client, uid, as_owner):
+def test_tool_labels_say_what_a_tool_does(client, uid):
     """A chat shows "doing" while an agent uses a tool, read from the registry;
     a later edit that leaves it out keeps it."""
     r = client.post("/api/tools", json={"name": uid, "kind": "builtin", "title": "T", "doing": "Doing T"})
@@ -329,22 +338,21 @@ def test_runtimes_lifecycle(client, uid):
 
 # --------------------------------------------------------------------------- policies
 
-def test_policies_lifecycle(client, uid):
+def test_policies_lifecycle(client, uid, seeded_policies):
     slug = uid
     r = client.post("/api/policies", json={
         "slug": slug, "category": "safety", "title": "P", "body_md": "rule",
+        "rationale": "why it exists",
     })
     assert r.status_code == 201, r.text
     try:
-        assert client.get("/api/policies").status_code == 200
-        r = client.get(f"/api/policies/{slug}")
-        assert r.status_code == 200 and r.json()["slug"] == slug
-        r = client.put(f"/api/policies/{slug}", json={
-            "category": "safety", "title": "P2", "body_md": "rule2",
-        })
+        r = client.get("/api/policies")
+        assert r.status_code == 200
+        assert slug in {p["slug"] for p in r.json()["policies"]}
+        r = client.patch(f"/api/policies/{slug}", json={"title": "P2", "body_md": "rule2"})
         assert r.status_code == 200 and r.json()["title"] == "P2"
     finally:
-        assert client.delete(f"/api/policies/{slug}").status_code == 200
+        assert client.delete(f"/api/policies/{slug}").status_code == 204
 
 
 # --------------------------------------------------------------------------- crons
@@ -379,7 +387,7 @@ def _run_report(path: str, body: dict):
     return asyncio.run(_go())
 
 
-def test_crons_lifecycle(client, uid, as_owner):
+def test_crons_lifecycle(client, uid):
     slug = "job-" + uid
     r = client.post("/api/crons", json={
         "slug": slug, "schedule": "*/5 * * * *", "command": "echo hi", "description": "test cron",
@@ -410,7 +418,7 @@ def test_crons_lifecycle(client, uid, as_owner):
         assert client.delete(f"/api/crons/{cron_id}").status_code == 200
 
 
-def test_cron_slug_autoderived(client, as_owner):
+def test_cron_slug_autoderived(client):
     r = client.post("/api/crons", json={"schedule": "0 2 * * *", "command": "echo derive"})
     assert r.status_code in (200, 201), r.text
     body = r.json()

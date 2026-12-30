@@ -1,8 +1,9 @@
 """Role-axis chokepoint on routes/ai.py.
 
-Catalogue section 5.2 maps the one AI handler to:
+Catalogue section 5.2 maps the AI handlers to:
 
-- GET /api/ai/status   ai_status  -> ai.status.read
+- GET /api/ai/status       ai_status  -> ai.status.read
+- GET /api/ai/model-calls             -> ai.status.read
 
 The permission carries object_axis='none' and is granted to super-admin,
 admin and user (user-visible read, section 4.1 of the catalogue).
@@ -18,6 +19,7 @@ from fastapi.testclient import TestClient
 
 EXPECTED = {
     ("GET", "/api/ai/status"): "ai.status.read",
+    ("GET", "/api/ai/model-calls"): "ai.status.read",
 }
 
 

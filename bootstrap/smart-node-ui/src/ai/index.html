@@ -18,7 +18,7 @@
 <link rel="stylesheet" href="/ui/tokens.css">
 <link rel="stylesheet" href="/ui/base.css">
 <link rel="stylesheet" href="/ui/components.css">
-<link rel="stylesheet" href="/assets/shell.css?v=20261107-2">
+<link rel="stylesheet" href="/assets/shell.css?v=20261225-1">
 <script>try{document.documentElement.setAttribute('data-theme',(document.cookie.match(/(?:^|; )sn-theme=(light|dark)/)||[])[1]||localStorage.getItem('sn-theme')||'dark');}catch(e){document.documentElement.setAttribute('data-theme','dark');}</script>
 <script src="/assets/ready.js"></script>
 </head>
@@ -82,7 +82,7 @@
   <div class="page-head">
     <div class="eyebrow">/ 05 · ai gateway</div>
     <h1>AI Gateway</h1>
-    <p class="lead">Single egress from this node to all LLM providers. Read live from the database via <code>/api/ai/status</code>, scoped to your tenant, refreshed every 30 s. Provider health and cache stats populate once the gateway egress service is wired in.</p>
+    <p class="lead">Every model call of this node goes through here: which providers are connected, whether they answer, and what the agents ask them. Refreshed every 30 s, model calls every 3 s.</p>
   </div>
 
   <section class="stat-grid stat-grid-4">
@@ -160,7 +160,7 @@
   </section>
 
   <section class="ai-sessions-wrap">
-    <div class="ai-tabs-head">
+    <div class="ai-tabs-head" style="scroll-margin-top:130px">
       <div class="sn-seg" id="aiTabs" role="tablist">
         <button type="button" class="is-on" data-tab="sessions" role="tab">Active sessions</button>
         <button type="button" data-tab="calls" role="tab">Model calls</button>
@@ -276,6 +276,6 @@
 </div>
 
 <script src="/assets/vendor/echarts.min.js?v=5.6.0"></script>
-<script src="/assets/shell.js?v=20261107-2"></script>
+<script src="/assets/shell.js?v=20261225-4"></script>
 </body>
 </html>

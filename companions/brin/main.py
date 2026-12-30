@@ -1,5 +1,6 @@
 """Brin: unified agent routing API."""
 
+import collections
 import asyncio
 import json
 import logging
@@ -13,16 +14,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, APIRouter, Depends, Request
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from typing import Optional
 
+from core.tls import TLS
 from core.logging_config import setup_logging, CorrelationMiddleware
 from core.auth import require_api_key
 from core.health import get_health
 from core.specialist_loader import SpecialistLoader
 from core.router import Router
+from core.trust import level as trust_level, sees_all
 from core.executor import Executor, TurnArtifacts, turn_withholds, GatewayWorkingError, BudgetExhaustedError, TurnStoppedError, QueuedTurnCancelledError, AgentStoppedError, SessionBusyDeferredError
 from core.turn_budget import refresh_turn_ceiling, turn_ceiling
 from core.turn_watch import watch_turn
@@ -125,10 +128,8 @@ logger = logging.getLogger("brin.main")
 # reply in the wrong language is a worse experience than a good one and a far
 # better one than leaking a stack trace, so it ships as is; giving it the turn's
 # language is a follow-up.
-_COULD_NOT_ANSWER = "I could not answer just now. Nothing was sent on your behalf."
-#: The outcome of a message the node could not deliver (chat contract, D1).
-_NOT_DELIVERED = ("This message was not delivered: the agent's session was renewed "
-                  "and sending it again failed. Please send it again.")
+# A chat does not show it: core-api words what a chat shows (lib/turn_failures.py).
+_COULD_NOT_ANSWER = "Could not answer. Your message is saved."
 # Returned (HTTP 202) when the gateway's sync window expired and the turn is
 # still running as a background task. Not a failure: the answer will arrive
 # in session history.
@@ -335,8 +336,7 @@ if not _CORE_API_URL:
     )
 
 
-async def _desk_runtime(agent_slug: str, action: str, ref: str | None = None,
-                        lease_seconds: int | None = None) -> dict:
+async def _desk_runtime(agent_slug: str, action: str, **body) -> dict:
     """Best-effort: update agent_runtime for a desk turn. Never raises.
 
     Uses the same claim/release mechanism as the runner so the runner sees the
@@ -344,16 +344,11 @@ async def _desk_runtime(agent_slug: str, action: str, ref: str | None = None,
     action must be claim|release (broken is not used for desk turns)."""
     try:
         import httpx  # local: brin imports httpx per call site
-        body: dict = {"action": action}
-        if ref is not None:
-            body["ref"] = ref
-        if lease_seconds is not None:
-            body["lease_seconds"] = lease_seconds
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
             r = await client.post(
                 f"{_CORE_API_URL}/api/agents/{agent_slug}/runtime",
                 headers=_service_headers(),
-                json=body,
+                json={"action": action, **body},
             )
             if r.status_code == 200:
                 return r.json()
@@ -368,17 +363,12 @@ async def _desk_runtime(agent_slug: str, action: str, ref: str | None = None,
 def _desk_lease_seconds() -> int:
     return int(turn_ceiling()) + 60
 
-# Desk turns of each agent running in this process, and the agents whose lease
-# one of them holds. A second message to a busy agent runs anyway, queued
-# behind the first in the gateway, but its claim fails because the first holds
-# the agent. core-api's release frees whoever holds it, so the first turn to end
-# used to free the agent while the queued one was still working. The lease now
-# goes back when the LAST desk turn of that agent here ends. Turns are kept by id
-# with their start, and an entry older than the lease is dropped: a turn that
-# died on an exception nobody caught must not hold the agent for ever, and past
-# the lease the gateway's own turn cap has ended it anyway.
-_DESK_TURNS_IN_FLIGHT: dict[str, dict[str, float]] = {}
-_DESK_LEASE_HELD: set[str] = set()
+# Desk turns running in this process, by agent and claim (one per chat). A second message in
+# the same chat runs anyway, queued behind the first in the gateway, under the same claim: it
+# is given back when the LAST of them ends. Turns are kept by id with their start, and an
+# entry older than the lease is dropped: a turn that died on an exception nobody caught must
+# not hold the chat for ever, and past the lease the gateway's own turn cap has ended it.
+_DESK_TURNS_IN_FLIGHT: dict[tuple[str, str], dict[str, float]] = {}
 
 # Stops requested per desk, {desk_id: (who, when)}. A turn that outlived
 # the gateway's sync window ends in the background; its watcher reads this to
@@ -386,42 +376,24 @@ _DESK_LEASE_HELD: set[str] = set()
 _DESK_STOPS: dict[str, tuple[str | None, float]] = {}
 
 
-def _desk_turns_live(agent_slug: str) -> dict[str, float]:
-    turns = _DESK_TURNS_IN_FLIGHT.setdefault(agent_slug, {})
-    horizon = time.monotonic() - _desk_lease_seconds()
-    for tid in [t for t, started in turns.items() if started < horizon]:
-        turns.pop(tid, None)
-    return turns
-
-
 async def _desk_turn_begin(agent_slug: str, ref: str, turn_id: str) -> bool:
-    """Count a desk turn in and hold the agent for it. Returns whether THIS turn
-    took the lease (the value turn_started has always reported as `claimed`)."""
-    _desk_turns_live(agent_slug)[turn_id] = time.monotonic()
-    if agent_slug in _DESK_LEASE_HELD:
-        # Already ours, from a turn still running. Queued turns run one after
-        # another, so the lease has to cover the new one too: renew it. A claim
-        # on a busy row is refused, hence release and claim; the gap is one
-        # round trip, and a runner that took the agent in it simply holds it.
-        await _desk_runtime(agent_slug, "release")
-        _DESK_LEASE_HELD.discard(agent_slug)
-    res = await _desk_runtime(agent_slug, "claim", ref=ref, lease_seconds=_desk_lease_seconds())
-    claimed = res.get("claimed") is True
-    if claimed:
-        _DESK_LEASE_HELD.add(agent_slug)
-    return claimed
+    """Count a desk turn in and hold its chat for it, or renew the hold. False while a wake of
+    the agent works on this chat: the turn is queued behind it."""
+    _DESK_TURNS_IN_FLIGHT.setdefault((agent_slug, ref), {})[turn_id] = time.monotonic()
+    res = await _desk_runtime(agent_slug, "claim", ref=ref, lease_seconds=_desk_lease_seconds(),
+                              conversation="desk:" + ref.removeprefix("desk-"), person=True)
+    return res.get("claimed") is True
 
 
-async def _desk_turn_end(agent_slug: str, turn_id: str) -> None:
-    """Count a desk turn out; release the agent when it was the last one."""
-    turns = _desk_turns_live(agent_slug)
+async def _desk_turn_end(agent_slug: str, ref: str, turn_id: str) -> None:
+    """Count a desk turn out; give its chat back when it was the last one there."""
+    turns = _DESK_TURNS_IN_FLIGHT.get((agent_slug, ref), {})
     turns.pop(turn_id, None)
-    if turns:
+    horizon = time.monotonic() - _desk_lease_seconds()
+    if any(started >= horizon for started in turns.values()):
         return
-    _DESK_TURNS_IN_FLIGHT.pop(agent_slug, None)
-    if agent_slug in _DESK_LEASE_HELD:
-        _DESK_LEASE_HELD.discard(agent_slug)
-        await _desk_runtime(agent_slug, "release")
+    _DESK_TURNS_IN_FLIGHT.pop((agent_slug, ref), None)
+    await _desk_runtime(agent_slug, "release", ref=ref)
 
 
 async def _gateway_work() -> dict | None:
@@ -429,24 +401,10 @@ async def _gateway_work() -> dict | None:
     import httpx
     from core.executor import GATEWAY_URL
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=3.0) as client:
             r = await client.get(f"{GATEWAY_URL}/api/v1/sessions/desks-in-progress")
             if r.status_code == 200:
                 return r.json() or {}
-    except Exception as e:
-        logger.warning("desks-in-progress read failed (non-fatal): %s", e)
-    return None
-
-
-async def _gateway_desks_in_progress() -> list | None:
-    """The gateway's list of desks with a turn running, or None if unreadable."""
-    import httpx
-    from core.executor import GATEWAY_URL
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            r = await client.get(f"{GATEWAY_URL}/api/v1/sessions/desks-in-progress")
-            if r.status_code == 200:
-                return (r.json() or {}).get("desks") or []
     except Exception as e:
         logger.warning("desks-in-progress read failed (non-fatal): %s", e)
     return None
@@ -478,7 +436,7 @@ async def _watch_working_turn(agent_slug: str, desk_id: str, turn_id: str,
         # The agent is released before the end is said: a page reads who is at work
         # the moment it hears it, and read first it kept "working" on screen with no
         # later event to correct it (tester, 2026-10-30).
-        await _desk_turn_end(agent_slug, turn_id)
+        await _desk_turn_end(agent_slug, f"desk-{desk_id}", turn_id)
         ended = True
         stop = _DESK_STOPS.get(desk_id)
         if stop and stop[1] >= started_at:
@@ -490,7 +448,7 @@ async def _watch_working_turn(agent_slug: str, desk_id: str, turn_id: str,
                               {"via": "desk", "turn_id": turn_id, "after_working": True})
     finally:
         if not ended:
-            await _desk_turn_end(agent_slug, turn_id)
+            await _desk_turn_end(agent_slug, f"desk-{desk_id}", turn_id)
 
 
 async def _desk_event(
@@ -507,7 +465,7 @@ async def _desk_event(
     actor=agent:<slug> matches what the runner emits for wakes on other channels."""
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
             await client.post(
                 f"{_CORE_API_URL}/api/events",
                 headers=_service_headers(),
@@ -523,35 +481,126 @@ async def _desk_event(
         logger.warning("desk event %s for %s failed (ignored): %s", event_type, agent_slug, e)
 
 
+def turn_failed_payload(channel: str | None, user_id: str | None, exc: BaseException) -> dict:
+    """What a failed turn's event says: where it came from and the kind of failure, never the
+    exception text (it can carry internal names, see the 2026-08-04 note on the stream path)."""
+    return {"via": channel or "unknown", "conversation": user_id or "",
+            "reason": type(exc).__name__}
+
+
+async def _turn_failed_event(agent_slug: str | None, channel: str | None, user_id: str | None,
+                             exc: BaseException) -> None:
+    """Best-effort agent.turn_failed for a turn that answered a person "could not answer".
+
+    Before this only a desk turn left an event, so a web or mail guest who got the refusal left
+    nothing a watchdog could count (171 of 240 refusals on a stress run were invisible)."""
+    try:
+        import httpx
+        async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
+            await client.post(
+                f"{_CORE_API_URL}/api/events",
+                headers=_service_headers(),
+                json={"actor": "component:brin", "event_type": "agent.turn_failed",
+                      "entity_type": "agent", "entity_id": agent_slug or "",
+                      "payload": turn_failed_payload(channel, user_id, exc)},
+            )
+    except Exception as e:
+        logger.warning("turn_failed event for %s failed (ignored): %s", agent_slug, e)
+
+
 async def _desk_ensure(
     desk_id: str,
     agent_slug: str | None,
     studio_user: str | None,
     title: str | None = None,
-) -> None:
-    """Best-effort: ensure sn_core.desks has a row for this desk UUID. Never raises.
+) -> str:
+    """Best-effort: ensure sn_core.desks has a row for this desk UUID. Raises only when
+    nobody the node knows is writing, or the agent takes no strangers and a guest is.
+    Returns the trust of the turn: the lower of the person writing and the chat's
+    owner (their role), and the lowest when core-api did not say.
 
     Conversations that pre-date the UI desk-create path exist on the bus but
     have no desks row, so the chat list does not show them. This call creates
     the row if it is missing (ON CONFLICT DO NOTHING). Idempotent and silent
     on failure: a live person is waiting on the turn."""
+    if not (studio_user or "").strip():   # never "then it is the owner"
+        raise HTTPException(403, "The node does not know who is writing.")
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.put(
+        async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
+            r = await client.put(
                 f"{_CORE_API_URL}/api/desks/{desk_id}/ensure",
                 headers=_service_headers(),
                 json={
-                    "studio_user": studio_user or "owner",
+                    "studio_user": studio_user,
                     "agent_slug": agent_slug,
                     "title": (title or "")[:200] or None,
                 },
             )
+            r.raise_for_status()
+            said = r.json()
+        if said.get("admitted") is False:
+            raise HTTPException(403, "The node does not know who is writing."
+                                if said.get("reason") == "unknown_writer"
+                                else "This agent does not talk to guests.")
+        return trust_level(said.get("trust"), default="minimal")
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.warning("desk ensure %s failed (ignored): %s", desk_id, e)
+        logger.warning("desk ensure %s failed, the turn runs with minimal trust: %s", desk_id, e)
+        return "minimal"
+
+
+async def _turn_trust(ctx: dict, channel: str | None) -> str:
+    """The trust of a turn outside a chat. The caller says it (dispatch.py for mail
+    and messengers, the Runner for a wake). The voice line is behind the same login
+    as the Studio and names the person; without a name it is standard. A turn with
+    neither is the node's own."""
+    if "trust" in ctx:
+        return trust_level(ctx["trust"], default="minimal")
+    if channel != "voice":
+        return "full"
+    if not ctx.get("principal"):
+        return "standard"
+    try:
+        import httpx
+        async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
+            r = await client.get(f"{_CORE_API_URL}/api/messages/person-trust",
+                                 params={"identity": ctx["principal"]}, headers=_service_headers())
+            r.raise_for_status()
+            trust = trust_level(r.json().get("trust"), default="minimal")
+            # a call is not a signed-in Studio session: it administers nothing
+            return "trusted" if trust == "full" else trust
+    except Exception as e:
+        logger.warning("trust of %s unknown, taken as minimal: %s", ctx["principal"], e)
+        return "minimal"
+
+
+#: Messages being worked on in this process, by conversation. A wake has no session in
+#: the gateway before its turn gets there, and an agent on an HTTP model never has one,
+#: so only this process can say that such a wake runs, or that nobody has it.
+_MESSAGES_IN_HAND: collections.Counter = collections.Counter()
 
 
 @api_router.post("/message")
+async def message_route(req: MessageRequest):
+    conversation = (req.context or {}).get("user_id", "default")
+    _MESSAGES_IN_HAND[conversation] += 1
+    try:
+        return await send_message(req)
+    finally:
+        _MESSAGES_IN_HAND[conversation] -= 1
+        if not _MESSAGES_IN_HAND[conversation]:
+            del _MESSAGES_IN_HAND[conversation]
+
+
+@api_router.get("/messages/in-hand")
+async def message_in_hand(conversation: str):
+    """Is a message of this conversation being worked on here now? The Runner asks it
+    about a wake the gateway knows no session of."""
+    return {"in_hand": conversation in _MESSAGES_IN_HAND}
+
+
 async def send_message(req: MessageRequest):
     """Route a message to the appropriate specialist or workflow."""
     ctx = req.context or {}
@@ -561,8 +610,25 @@ async def send_message(req: MessageRequest):
 
     user_id = ctx.get("user_id", "default")
 
+    # Who is writing comes before anything the message may ask of the node itself
+    #: a stranger's words are only ever words for the agent.
+    _desk_id = desk_of(user_id)
+    _desk_agent = (req.agent or os.environ.get("BRIN_DEFAULT_AGENT")) if _desk_id else None
+    if _desk_id and _desk_agent:
+        # Ensure a sn_core.desks row exists for this conversation.
+        # Conversations that pre-date the UI desk-create path have no row and
+        # do not appear in the chat list.
+        _trust = await _desk_ensure(
+            _desk_id,
+            _desk_agent,
+            ctx.get("studio_user"),
+            title=req.message[:200] if req.message else None,
+        )
+    else:
+        _trust = await _turn_trust(ctx, req.channel)
+
     # Pre-route: handle /agent commands
-    agent_cmd = _parse_agent_command(req.message)
+    agent_cmd = _parse_agent_command(req.message) if _trust != "minimal" else None
     if agent_cmd:
         result = await _handle_agent_command(agent_cmd, user_id, req.channel or "web")
         return JSONResponse(result)
@@ -589,8 +655,6 @@ async def send_message(req: MessageRequest):
     # launching) and emit audit events matching what the runner emits for wakes
     # on other channels.  Best-effort at every step: if claim or emit fails the
     # turn still runs unaffected (a live person is waiting).
-    _desk_id = desk_of(user_id)
-    _desk_agent = (req.agent or os.environ.get("BRIN_DEFAULT_AGENT")) if _desk_id else None
     _desk_claimed = False
     _turn_id = None
     # The person's message on the bus, written before the turn runs; the
@@ -598,15 +662,6 @@ async def send_message(req: MessageRequest):
     _bus_id = None
     _tail_block = None
     if _desk_id and _desk_agent:
-        # Ensure a sn_core.desks row exists for this conversation.
-        # Conversations that pre-date the UI desk-create path have no row and
-        # do not appear in the chat list. Best-effort: never fails the turn.
-        await _desk_ensure(
-            _desk_id,
-            _desk_agent,
-            ctx.get("studio_user"),
-            title=req.message[:200] if req.message else None,
-        )
         _desk_ref = f"desk-{_desk_id}"
         # One id for this turn, carried by its start and by whichever end it
         # reaches. The desk ref names the conversation, which outlives every
@@ -633,8 +688,9 @@ async def send_message(req: MessageRequest):
     # classifier (not a keyword gate) decides; try_fast_path returns None for
     # everything else, so the normal path is unaffected.
     fast_agent = req.agent or os.environ.get("BRIN_DEFAULT_AGENT")
+    # It shows the agent's whole inbox, so only to those who may see all of it.
     fast = await try_fast_path(req.message, req.channel or "web", fast_agent,
-                               getattr(router, "intent_service", None))
+                               getattr(router, "intent_service", None)) if sees_all(_trust) else None
     if fast is not None:
         if active_agent:
             session_history.append(active_agent.name, user_id, "assistant", fast["content"])
@@ -644,12 +700,12 @@ async def send_message(req: MessageRequest):
         else:   # the fast path never reaches the gateway: its end is brin's
             await record_answer(ctx, _desk_agent, _bus_id, "completed", fast.get("content", ""))
         if _desk_id and _desk_agent:
-            await _desk_turn_end(_desk_agent, _turn_id)
+            await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
             await _desk_event(_desk_agent, "agent.turn_completed", _desk_id,
                               {"via": "desk", "turn_id": _turn_id, "fast_path": True})
         return JSONResponse(fast)
 
-    action = await router.route(req.message, ctx)
+    action = await router.route(req.message, ctx, shortcuts=_trust != "minimal")
 
     # Resolve workspace for agent-scoped memory search
     agent_workspace = active_agent.workspace if active_agent else None
@@ -694,11 +750,17 @@ async def send_message(req: MessageRequest):
                         artifacts=turn_artifacts,
                         client_turn_id=str(client_turn_id) if client_turn_id else None,
                         tools=_wake_tools, answer_ids=_wake_answer, wake_desk=_wake_desk,
-                        chat_tail=_tail_block,
+                        chat_tail=_tail_block, trust=_trust,
                     ):
                         full.append(chunk)
                         yield chunk
-                except Exception:
+                except (asyncio.CancelledError, GeneratorExit):
+                    # The page went away, the turn did not: it is counted out when it ends.
+                    if _desk_id and _desk_agent:
+                        asyncio.create_task(_watch_working_turn(
+                            _desk_agent, _desk_id, _turn_id, _turn_started_at))
+                    raise
+                except Exception as _turn_exc:
                     # The executor now RAISES on an upstream failure rather
                     # than returning the error text as the answer. A live person is
                     # waiting on this stream, so say one plain sentence and leave
@@ -706,8 +768,10 @@ async def send_message(req: MessageRequest):
                     # it is how internal service names and the path to a secret
                     # reached an outside address on 2026-08-04.
                     logger.exception("run_direct failed on the streaming path")
+                    if not (_desk_id and _desk_agent):  # a desk turn has its own turn_failed
+                        await _turn_failed_event(req.agent, req.channel, user_id, _turn_exc)
                     if _desk_id and _desk_agent:
-                        await _desk_turn_end(_desk_agent, _turn_id)
+                        await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                         await _desk_event(_desk_agent, "agent.turn_failed", _desk_id,
                                           {"via": "desk", "turn_id": _turn_id, "stream": True, "error": True})
                     yield _COULD_NOT_ANSWER
@@ -723,7 +787,7 @@ async def send_message(req: MessageRequest):
                 else:
                     await record_answer(ctx, _desk_agent, _bus_id, "completed", "".join(full))
                 if _desk_id and _desk_agent:
-                    await _desk_turn_end(_desk_agent, _turn_id)
+                    await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                     await _desk_event(_desk_agent, "agent.turn_completed", _desk_id,
                                       {"via": "desk", "turn_id": _turn_id, "stream": True})
             return StreamingResponse(generate(), media_type="text/plain")
@@ -739,7 +803,7 @@ async def send_message(req: MessageRequest):
                     wait_seconds=req.wait_seconds,
                     client_turn_id=str(client_turn_id) if client_turn_id else None,
                     tools=_wake_tools, answer_ids=_wake_answer, wake_desk=_wake_desk,
-                    bus_message_id=_bus_id, chat_tail=_tail_block,
+                    bus_message_id=_bus_id, chat_tail=_tail_block, trust=_trust,
                 ):
                     content += chunk
             except QueuedTurnCancelledError:
@@ -747,7 +811,7 @@ async def send_message(req: MessageRequest):
                     session_history.discard_client_turn(active_agent.name, user_id,
                                                         str(client_turn_id))
                 if _desk_id and _desk_agent:
-                    await _desk_turn_end(_desk_agent, _turn_id)
+                    await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                     await _desk_event(_desk_agent, "agent.turn_cancelled", _desk_id,
                                       {"via": "desk", "turn_id": _turn_id,
                                        "client_turn_id": str(client_turn_id)})
@@ -761,7 +825,7 @@ async def send_message(req: MessageRequest):
                 # to the web-chat transcript: an interrupted exchange is not one
                 # to replay into the next turn's context as if it finished.
                 if _desk_id and _desk_agent:
-                    await _desk_turn_end(_desk_agent, _turn_id)
+                    await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                     await _desk_event(_desk_agent, "agent.turn_stopped", _desk_id,
                                       {"via": "desk", "turn_id": _turn_id,
                                        "stopped_by": e.stopped_by})
@@ -800,7 +864,7 @@ async def send_message(req: MessageRequest):
                                 wait_seconds=req.wait_seconds,
                                 client_turn_id=str(client_turn_id) if client_turn_id else None,
                                 tools=_wake_tools, answer_ids=_wake_answer, wake_desk=_wake_desk,
-                                bus_message_id=_bus_id, chat_tail=_tail_block,
+                                bus_message_id=_bus_id, chat_tail=_tail_block, trust=_trust,
                             ):
                                 pass
                             return True
@@ -811,7 +875,9 @@ async def send_message(req: MessageRequest):
                             return False
 
                     async def _not_delivered() -> None:
-                        await record_answer(ctx, _desk_agent, _bus_id, "errored", _NOT_DELIVERED)
+                        await record_answer(
+                            ctx, _desk_agent, _bus_id, "errored", _COULD_NOT_ANSWER,
+                            {"code": "failed", "reason": "the session was renewed and sending again failed"})
 
                     asyncio.create_task(_watch_working_turn(
                         _desk_agent, _desk_id, _turn_id, _turn_started_at, _bus_id,
@@ -828,10 +894,11 @@ async def send_message(req: MessageRequest):
                 logger.info("Agent %s is stopped; turn for user_id=%s refused", who, user_id)
                 stopped_line = f"{who} is stopped by the owner. Enable it on the Agents page to continue."
                 if _desk_id and _desk_agent:
-                    await _desk_turn_end(_desk_agent, _turn_id)
+                    await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                     await _desk_event(_desk_agent, "agent.turn_failed", _desk_id,
                                       {"via": "desk", "turn_id": _turn_id, "error_type": "agent_stopped"})
-                    await record_answer(ctx, _desk_agent, _bus_id, "errored", stopped_line)
+                    await record_answer(ctx, _desk_agent, _bus_id, "errored", stopped_line,
+                                        {"code": "agent_stopped", "reason": str(e.reason or "")})
                 return JSONResponse({
                     "content": stopped_line,
                     "failed": True,
@@ -857,6 +924,10 @@ async def send_message(req: MessageRequest):
                     await _desk_event(_desk_agent, "agent.turn_working", _desk_id,
                                       {"via": "desk", "turn_id": _turn_id,
                                        "deferred": True})
+                    # It ends with the turn it waits behind; not counted out, it held the
+                    # chat for the whole lease.
+                    asyncio.create_task(_watch_working_turn(
+                        _desk_agent, _desk_id, _turn_id, _turn_started_at, _bus_id))
                 return JSONResponse(
                     {"content": _STILL_WORKING, "working": True, "deferred": True},
                     status_code=202)
@@ -877,10 +948,11 @@ async def send_message(req: MessageRequest):
                     user_id, e.period, e.reset_at,
                 )
                 if _desk_id and _desk_agent:
-                    await _desk_turn_end(_desk_agent, _turn_id)
+                    await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                     await _desk_event(_desk_agent, "agent.turn_failed", _desk_id,
                                       {"via": "desk", "turn_id": _turn_id, "error_type": "budget_exhausted"})
-                    await record_answer(ctx, _desk_agent, _bus_id, "errored", budget_msg)
+                    await record_answer(ctx, _desk_agent, _bus_id, "errored", budget_msg,
+                                        {"code": "spending_limit", "reason": budget_msg, "until": e.reset_at})
                 return JSONResponse({
                     "content": budget_msg,
                     "failed": True,
@@ -890,20 +962,25 @@ async def send_message(req: MessageRequest):
                     "spent": e.spent,
                     "period": e.period,
                 }, status_code=200)
-            except Exception:
+            except Exception as _turn_exc:
                 # the synchronous twin. Same rule: a failure is not an
                 # answer, and what a person sees must carry none of the detail.
                 logger.exception("run_direct failed on the synchronous path")
+                if not (_desk_id and _desk_agent):  # a desk turn has its own turn_failed
+                    await _turn_failed_event(req.agent, req.channel, user_id, _turn_exc)
                 if _desk_id and _desk_agent:
-                    await _desk_turn_end(_desk_agent, _turn_id)
+                    await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                     await _desk_event(_desk_agent, "agent.turn_failed", _desk_id,
                                       {"via": "desk", "turn_id": _turn_id, "error": True})
                     # The gateway writes the end of a turn it ran, before it says
                     # the turn failed, so this lands only for a turn it refused:
                     # core-api keeps the first end written.
-                    await record_answer(ctx, _desk_agent, _bus_id, "errored", _COULD_NOT_ANSWER)
+                    await record_answer(ctx, _desk_agent, _bus_id, "errored", _COULD_NOT_ANSWER,
+                                        {"code": "failed", "reason": "%s: %s" % (
+                                            type(_turn_exc).__name__, str(_turn_exc)[:200])})
                 return JSONResponse(
-                    {"content": _COULD_NOT_ANSWER, "failed": True},
+                    {"content": _COULD_NOT_ANSWER, "failed": True,
+                     "acted": bool(getattr(_turn_exc, "acted", False))},
                     status_code=200)
             # Log assistant response
             if active_agent:
@@ -917,7 +994,7 @@ async def send_message(req: MessageRequest):
                 # the gateway writes the end of a turn it ran; this one it never saw
                 await record_answer(ctx, _desk_agent, _bus_id, "completed", content)
             if _desk_id and _desk_agent:
-                await _desk_turn_end(_desk_agent, _turn_id)
+                await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                 await _desk_event(_desk_agent, "agent.turn_completed", _desk_id,
                                   {"via": "desk", "turn_id": _turn_id})
             response = {"content": content, "specialist": action.specialist_id}
@@ -937,12 +1014,12 @@ async def send_message(req: MessageRequest):
             result = await executor.run_workflow(action)
         except Exception:
             if _desk_id and _desk_agent:
-                await _desk_turn_end(_desk_agent, _turn_id)
+                await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
                 await _desk_event(_desk_agent, "agent.turn_failed", _desk_id,
                                   {"via": "desk", "turn_id": _turn_id, "workflow": True, "error": True})
             raise
         if _desk_id and _desk_agent:
-            await _desk_turn_end(_desk_agent, _turn_id)
+            await _desk_turn_end(_desk_agent, _desk_ref, _turn_id)
             await _desk_event(_desk_agent, "agent.turn_completed", _desk_id,
                               {"via": "desk", "turn_id": _turn_id, "workflow": True})
         return JSONResponse(result)
@@ -965,7 +1042,9 @@ async def send_message_async(req: MessageRequest):
     if not agent_slug:
         return JSONResponse({"error": "async requires a bound agent"}, status_code=400)
 
-    action = await router.route(req.message, ctx)
+    _trust = (await _desk_ensure(desk_of(user_id), agent_slug, ctx.get("studio_user"))
+              if desk_of(user_id) else await _turn_trust(ctx, req.channel))
+    action = await router.route(req.message, ctx, shortcuts=_trust != "minimal")
     if not isinstance(action, DirectAgent):
         return JSONResponse(
             {"error": "async path supports direct-agent actions only"}, status_code=400)
@@ -990,7 +1069,7 @@ async def send_message_async(req: MessageRequest):
             action, model=req.model, stream=False, workspace=agent_workspace,
             agent_override=req.agent, conversation_id=user_id, channel=req.channel,
             principal=ctx.get("principal") or person_identity,
-            person_identity=person_identity,
+            person_identity=person_identity, trust=_trust,
         ):
             content += chunk
         return content
@@ -1461,7 +1540,7 @@ async def restart_gateway_session(session_id: str):
     import httpx
     from core.executor import GATEWAY_URL
     url = f"{GATEWAY_URL}/api/v1/sessions/{session_id}/restart"
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=60.0) as client:
         r = await client.post(url)
     try:
         body = r.json()
@@ -1481,7 +1560,7 @@ async def clean_gateway_session(session_id: str, req: CleanSessionRequest):
     import httpx
     from core.executor import GATEWAY_URL
     url = f"{GATEWAY_URL}/api/v1/sessions/{session_id}/clean"
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
         r = await client.post(url, json=req.model_dump())
     try:
         body = r.json()
@@ -1509,7 +1588,7 @@ async def cancel_queued_desk_turn(desk_id: str, req: DeskCancelQueuedRequest):
     import httpx
     from core.executor import GATEWAY_URL
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
             r = await client.post(
                 f"{GATEWAY_URL}/api/v1/sessions/desk-cancel-queued",
                 json={"desk_id": desk_id, "client_turn_id": str(req.client_turn_id)},
@@ -1528,7 +1607,7 @@ async def steer_desk_turn(desk_id: str, req: DeskSteerRequest):
     if not req.text.strip() or len(req.text) > 8000:
         return JSONResponse({"status": "invalid_text"}, status_code=400)
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
             r = await client.post(
                 f"{GATEWAY_URL}/api/v1/sessions/desk-steer",
                 json={"desk_id": desk_id, "text": req.text},
@@ -1553,7 +1632,7 @@ async def stop_desk_turn(desk_id: str, req: DeskStopRequest):
     from core.executor import GATEWAY_URL
     agent = req.agent or os.environ.get("BRIN_DEFAULT_AGENT")
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=15.0) as client:
             r = await client.post(
                 f"{GATEWAY_URL}/api/v1/sessions/desk-interrupt",
                 # the agent says whose turn: the chat's own or a colleague's
@@ -1585,7 +1664,8 @@ async def desks_in_progress():
     not an empty list: "nobody is working" and "could not tell" are different,
     and the Studio must not clear every tab's mark on a failed poll.
     """
-    return {"desks": await _gateway_desks_in_progress()}
+    work = await _gateway_work()
+    return {"desks": None if work is None else work.get("desks") or []}
 
 
 @api_router.delete("/sessions/{session_id}/v2")
@@ -1596,7 +1676,7 @@ async def abort_gateway_session(session_id: str):
     import httpx
     from core.executor import GATEWAY_URL
     url = f"{GATEWAY_URL}/api/v1/sessions/{session_id}/v2"
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=15.0) as client:
         r = await client.delete(url)
     try:
         body = r.json()
@@ -1617,7 +1697,7 @@ async def desk_activity(desk_id: str, since: int = 0):
     import httpx
     from core.executor import GATEWAY_URL
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=3.0) as client:
             r = await client.get(
                 f"{GATEWAY_URL}/api/v1/sessions/desk-activity",
                 params={"desk_id": desk_id, "since": since},
@@ -1636,7 +1716,7 @@ async def desk_live(desk_id: str):
     gateway as they arrive: what the agent does and the text so far."""
     import httpx
     from core.executor import GATEWAY_URL
-    client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0))
+    client = httpx.AsyncClient(verify=TLS, timeout=httpx.Timeout(None, connect=5.0))
     try:
         upstream = await client.send(client.build_request(
             "GET", f"{GATEWAY_URL}/api/v1/sessions/desk-live", params={"desk_id": desk_id}), stream=True)
@@ -1666,7 +1746,7 @@ async def agent_console(slug: str):
     import httpx
     from core.executor import GATEWAY_URL
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=3.0) as client:
             r = await client.get(
                 f"{GATEWAY_URL}/api/v1/sessions/agent-activity",
                 params={"agent": slug},

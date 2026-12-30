@@ -176,7 +176,9 @@ for k in [k for k in sys.modules if k in ("models", "config")]:
     del sys.modules[k]
 stub("httpx", AsyncClient=object)
 stub("core"); stub("core.mcp_client")
+stub("core.trust", conversation_of=lambda c: c, sees_all=lambda t: True)
 stub("core.service_proof", service_headers=lambda: {"X-SN-Service": "brin"})
+stub("core.tls", TLS=None)
 try:
     ct_mod = load("catalog_under_test", "brin/core/catalog_tools.py")
     rows = [
@@ -321,29 +323,6 @@ try:
             ok("origin: runner (system) and internal turns, and tools that start no message, stamp none")
         else:
             bad("origin: a background turn or a non-send tool is stamped")
-    # The action-claim guard, run as written: a reply saying "I have sent" after
-    # a real messages_send must not be sent back as a lie (sn-4680, messages 65/66).
-    _keep = [n for n in _tree.body
-             if (isinstance(n, _ast.Assign) and any(getattr(t, "id", "") in ("_SEND_TOOLS", "_SEND_CLAIM_HINTS") for t in n.targets))
-             or (isinstance(n, _ast.ClassDef) and n.name == "Executor")]
-    _gns = {}
-    for n in _keep:
-        if isinstance(n, _ast.ClassDef):
-            n.bases = []; n.keywords = []; n.decorator_list = []
-            n.body = [f for f in n.body if isinstance(f, _ast.FunctionDef) and f.name == "_claims_unbacked_send"]
-    exec(compile(_ast.Module(body=_keep, type_ignores=[]), "executor.py", "exec"), _gns)
-    _ex = _gns.get("Executor")
-    _cl = getattr(_ex, "_claims_unbacked_send", None) if _ex else None
-    if not _cl:
-        bad("guard: executor.py has no Executor._claims_unbacked_send")
-    else:
-        sent = [("messages_send", {"to": "foreman"}, "[HTTP 200] {\"ok\":true,\"id\":65}")]
-        claim = "I have sent a message to foreman (John)."
-        if _cl(None, claim, sent) is False and _cl(None, claim, []) is True:
-            ok("guard: \"I have sent\" after messages_send is not called a lie; with no send it still is")
-        else:
-            bad("guard: after a real messages_send the guard says nothing was sent (%r), the agent sends again"
-                % _cl(None, claim, sent))
     # The context meter reads the session's latest provider request.
     nu = getattr(cl, "normalise_usage", None)
     g = nu and nu({"promptTokenCount": 9000, "cachedContentTokenCount": 8000, "candidatesTokenCount": 40})

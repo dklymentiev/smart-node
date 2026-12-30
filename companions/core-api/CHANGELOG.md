@@ -6,6 +6,10 @@ Format loosely follows Keep a Changelog; versions are date-stamped.
 ## [Unreleased]
 
 ### Changed
+- An agent asks a colleague from a chat by internal mail: neither the question nor the
+  answer is shown in the chat, the answer wakes the asker and it goes on there. A colleague
+  is brought into the chat with @name only, and agents are told to do that only with a
+  supervisor's or the owner's permission (reverses the rule of 2026-11-26).
 - Crons: the registry says whether a job is already in the node crontab. `GET /api/crons`,
   `GET /api/crons/{id}` and the answer to a write carry `materialized` (read from
   `/etc/cron.d/smart-node-agents`, null when unreadable). A write also carries a `note` that

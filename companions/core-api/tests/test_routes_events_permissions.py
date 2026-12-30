@@ -4,11 +4,13 @@ Per the 4a catalogue the handler-to-permission mapping is:
 
 - GET  /api/events            list_events       -> events.read
 - GET  /api/events/histogram  events_histogram  -> events.read
+- GET  /api/events/stream     stream_events     -> desks.read (the caller's own chats)
+- GET  /api/events/wakes      stream_wakes      -> agents.read (event types only)
 - POST /api/events            post_event        -> internal.events.write
 
 internal.events.write is held by no role and admitted by trusted origin: a
 node service that proves itself and is listed for it, or the owner. The
-structural check asserts all three declarations; the last tests ask the real
+structural check asserts all the declarations; the last tests ask the real
 chain, with real identity and the seeded catalogue, for a real refusal and a
 real admission of the write.
 """
@@ -27,6 +29,8 @@ from permission_db import OWNER, PLAIN, permission_db, session  # noqa: F401
 EXPECTED = {
     ("GET", "/api/events"): "events.read",
     ("GET", "/api/events/histogram"): "events.read",
+    ("GET", "/api/events/stream"): "desks.read",
+    ("GET", "/api/events/wakes"): "agents.read",
     ("POST", "/api/events"): "internal.events.write",
 }
 
@@ -203,3 +207,25 @@ def test_event_write_is_admitted_for_a_listed_service_and_for_the_owner(events_a
     # The node's root tools reach this as the owner.
     r = _send(events_app, "POST", "/api/events", session(OWNER), json=EVENT)
     assert r.status_code == 201, r.text
+
+
+@pytest.mark.parametrize("kind, asked, status", [
+    ("agent", "?actor=agent:test", 200),
+    ("agent", "?actor=agent:other", 403),
+    ("agent", "", 403),
+    ("agent", "/histogram?actor=agent:test", 403),
+    ("agent", "?actor=agent:test&actor=agent:other", 403),
+    ("human", "?actor=agent:test", 403),
+])
+def test_f27_an_agent_reads_its_own_events_and_no_others(monkeypatch, kind, asked, status):
+    """Its own recent actions are part of a turn, and the node was refused them (2026-12-24)."""
+    import auth
+    import permissions
+
+    def deny(principal, name, object_id=None):
+        return permissions.PermissionDecision(permission=name, role="user", axis="none", object_id=object_id,
+                                              allowed=False, reason="no")
+    app = _build_app(monkeypatch, deny)
+    app.dependency_overrides[auth.get_principal] = lambda: auth.Principal(
+        username="test", user_id=0, tenant_id=1, role="user", actor_id="agent:test", actor_kind=kind, strength="proved")
+    assert TestClient(app).get("/api/events" + asked).status_code == status

@@ -33,12 +33,14 @@ from db import cursor
 from permissions import requires
 import datetime as _dt
 from lib import owner_alert
+from lib import agent_mailbox
 from events_emit import emit
 from lib.system_chat import tell_owner
 from lib import agent_fs
+from lib import task_wake
 from lib import chat_reads
 from lib import default_grants
-from lib.channel_routing import block_ambiguous_inbound
+from lib.channel_routing import block_ambiguous_inbound, block_strangers
 from schemas.agent import AgentCreate, AgentRead, AgentUpdate
 
 log = logging.getLogger("core-api.agents")
@@ -398,7 +400,7 @@ AGENT_COLS = (
     # are on disk. It was missing from three places at once -- this SELECT,
     # AgentRead and _row_to_read -- so adding it to any one of them changed
     # nothing, which is why it stayed a coloured circle.
-    "a.avatar, "
+    "a.avatar, a.accepts_strangers, a.parallel_wakes, "
     "a.fs_read, a.fs_write, a.forbidden_fs, a.forbidden_behavior, "
     "a.tenant_id, a.department_id, "
     "a.capability, "
@@ -591,10 +593,97 @@ def _compose_body(cur, slug: str) -> str | None:
         workflows=_agent_workflows(cur, a["id"]),
         contacts=_agent_contacts(cur, a["id"]),
         channels=_agent_channels(cur, a["id"]),
+        shell=_has_tool_grant(cur, a["id"], "bash"),
         specialist_slug=a["spec_slug"],
         agent_name=a["title"],
     )
     return body
+
+
+# A grant's mode is enforced where the model meets the tools: the document server
+# is one node-wide process with no per-agent identity, so "doci: r--" was a label
+# only, and an agent on r-- rewrote a price list with invented prices (2026-12-21). The tools a mode does not allow are never offered to the model.
+_MODE_TOOLS = {
+    "doci": {"w": ("doci_create", "doci_update", "doci_reply", "doci_thread", "doci_inbox"),
+             "d": ("doci_delete",)},
+    # one Google account for the whole node: a seller on r-- was offered writing
+    # into the price sheet, in a guest's turn too (2026-12-23)
+    "gdrive": {"w": ("gdrive_upload_file", "gdrive_sheet_write_range", "gdrive_sheet_append_rows",
+                     "gdrive_sheet_add_tab")},
+}
+
+
+# The runtime's own tools and the grant each one needs. The runtime used to offer
+# all of them to every agent whatever the grants said: a seller had a shell, and
+# searched the disk for documents that are not files (2026-12-22).
+_RUNTIME_TOOLS = (
+    ("bash", "", ("Bash",)),
+    ("fs", "r", ("Read", "Glob", "Grep", "LS")),
+    ("fs", "w", ("Write", "Edit")),
+    ("fetch", "", ("WebSearch", "WebFetch")),
+)
+
+
+def _runtime_tools_off(grants: dict) -> list:
+    """The runtime's own tools this agent was not granted."""
+    out = []
+    for grant, letter, tools in _RUNTIME_TOOLS:
+        mode = str(grants.get(grant) or "").replace("-", "")
+        if not mode or letter not in mode:
+            out += tools
+    return out
+
+
+def _granted_modes(cur, slug: str) -> dict:
+    """{tool: mode} from sn_config.agent_tools, inside the caller's transaction."""
+    cur.execute(
+        "SELECT t.name, at.granted_caps FROM sn_config.agent_tools at "
+        "JOIN sn_core.tools t ON t.id = at.tool_id "
+        "JOIN sn_config.agents a ON a.id = at.agent_id "
+        "WHERE a.slug = %s AND a.archived_at IS NULL", (slug,))
+    return {r["name"]: "".join(ch if cap in (r["granted_caps"] or []) else "-"
+                               for ch, cap in zip("rwd", ("read", "write", "delete")))
+            for r in cur.fetchall() or []}
+
+
+def _withheld_by_grant(grants: dict) -> list:
+    out = []
+    for server, by_letter in _MODE_TOOLS.items():
+        if server not in grants:
+            continue
+        mode = str(grants.get(server) or "")
+        for letter, tools in by_letter.items():
+            if letter not in mode:
+                out += [f"mcp__{server}__{t}" for t in tools]
+    return out
+
+
+def _write_withheld_by_grant(slug: str, runtime_off: list) -> None:
+    """Keep withheld-tools.json in step with the grants: "by_grant" (tools of a
+    server the mode does not allow) and "runtime_off" (the runtime's own tools not
+    granted). The owner's own list ("tools") is left as it is."""
+    try:
+        grants = json.loads((AGENTS_ROOT / slug / "grants.json").read_text()).get("grants") or {}
+    except (OSError, ValueError, AttributeError):
+        grants = {}
+    if not (AGENTS_ROOT / slug).is_dir():
+        return
+    path = AGENTS_ROOT / slug / "withheld-tools.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = {}
+    by_grant = _withheld_by_grant(grants)
+    if data.get("by_grant") == by_grant and data.get("runtime_off") == runtime_off:
+        return
+    data = {"tools": data.get("tools") or [], "by_grant": by_grant, "runtime_off": runtime_off}
+    try:
+        tmp = agent_fs.tmp_beside(path)
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        _os.chmod(tmp, 0o644)
+        _os.replace(tmp, path)
+    except FileNotFoundError:
+        pass
 
 
 def _write_agent_mcp(cur, slug: str, grant_keys) -> None:
@@ -617,6 +706,7 @@ def _write_agent_mcp(cur, slug: str, grant_keys) -> None:
         agent_fs.write_mcp_json(slug, cur.fetchall() or [])
     except FileNotFoundError:
         pass
+    _write_withheld_by_grant(slug, _runtime_tools_off(_granted_modes(cur, slug)))
 
 
 def _grant_keys(slug: str) -> set:
@@ -717,6 +807,8 @@ def _row_to_read(row, body_md: str | None = None) -> AgentRead:
         os_groups=list(row["os_groups"] or []),
         mesh_workspace=row["mesh_workspace"],
         avatar=row.get("avatar"),
+        accepts_strangers=bool(row.get("accepts_strangers")),
+        parallel_wakes=row.get("parallel_wakes") or 1,
         capability=row.get("capability") or "",
         fs_read=list(row["fs_read"] or []), fs_write=list(row["fs_write"] or []),
         forbidden_fs=list(row["forbidden_fs"] or []),
@@ -797,10 +889,17 @@ def agents_state():
             "ORDER BY a.slug"
         )
         rows = cur.fetchall()
+        cur.execute("SELECT agent_slug, conversation, ref, updated_at FROM sn_core.agent_wakes "
+                    "WHERE lease_until >= now() ORDER BY id")
+        wakes = {}
+        for w in cur.fetchall():
+            wakes.setdefault(w["agent_slug"], []).append(
+                {"conversation": w["conversation"], "ref": w["ref"], "updated_at": w["updated_at"].isoformat()})
     out = []
     for r in rows:
         out.append({
             "slug": r["slug"], "title": r["title"], "status": r["status"],
+            "wakes": wakes.get(r["slug"], []),
             "stale": bool(r.get("stale")),
             "current_ref": r["current_ref"],
             "lease_until": r["lease_until"].isoformat() if r["lease_until"] else None,
@@ -810,7 +909,9 @@ def agents_state():
     counts = {"free": 0, "busy": 0, "broken": 0}
     for a in out:
         counts[a["status"]] = counts.get(a["status"], 0) + 1
-    return {"agents": out, "count": len(out), "by_status": counts}
+    # turns under way: an agent may be in several conversations at once
+    running = sum(len(a["wakes"]) for a in out)
+    return {"agents": out, "count": len(out), "by_status": counts, "running": running}
 
 
 @router.get("/{slug}/queue", dependencies=[Depends(requires("agents.read"))])
@@ -1020,6 +1121,10 @@ def _runtime_changed(cur, slug: str, event_type: str, **payload) -> None:
 
 
 
+#: The conversation of work that reads more than one: a task, a general wake.
+WHOLE_AGENT = "*"
+
+
 class RuntimeAction(BaseModel):
     action: str                 # claim | unhand | release | broken | budget_suspend
     ref: str | None = None
@@ -1030,14 +1135,21 @@ class RuntimeAction(BaseModel):
     # agent may answer while the claim stands, and no others.
     handed: list[int] | None = None
     scope: list[int] | None = None
+    # claim: what is worked on, one conversation or '*', the whole agent
+    conversation: str = WHOLE_AGENT
+    person: bool = False        # claim: a person's chat turn, which runs whatever else the agent does
+
+    @field_validator("conversation", mode="before")
+    @classmethod
+    def _named(cls, v):
+        return v or WHOLE_AGENT
 
 
 @router.post("/{slug}/runtime", dependencies=[Depends(requires("agents.runtime.control"))])
 def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length=41)],
                          body: RuntimeAction):
-    """Agent runtime status transitions. Atomic claim via INSERT..ON CONFLICT
-    so a free/lease-expired agent is grabbed and a busy+valid-lease agent is not (returns
-    claimed=false). release -> free; broken -> broken+error. Lease lets a crashed run recover."""
+    """Who works on what. claim and release are sn_core.claim_agent and release_agent, the
+    one rule for everybody who starts an agent; the lease lets a crashed run recover."""
     with cursor(commit=True) as cur:
         cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
         if body.action == "claim":
@@ -1046,34 +1158,19 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
             cur.execute("SELECT node_paused FROM sn_config.node_control WHERE id=true FOR SHARE")
             if cur.fetchone()["node_paused"]:
                 return {"claimed": False, "reason": "node_paused"}
-            # The rule itself is sn_core.claim_agent(), and the reasoning for
-            # every clause in it now lives beside the function in
-            # bootstrap/B02-sn-core-schema.sql: the snapshot of the wake flag
-            # and the self-healing claim of a 'broken' agent both
-            # moved there unchanged.
-            #
-            # It moved into the database when the communication dispatcher had
-            # to take the same lock. That service writes to this database
-            # directly and has no URL for this API, so leaving the rule here
-            # would have meant a second copy of it -- and two copies of "may
-            # these run at the same time" is exactly how one question came to be
-            # answered twice.
-            cur.execute("SELECT sn_core.claim_agent(%s, %s, %s) AS claimed",
-                        (slug, body.ref, body.lease_seconds))
-            claimed = bool(cur.fetchone()["claimed"])
-            if claimed:
-                cur.execute("UPDATE sn_core.agent_runtime SET wake_scope = %s WHERE agent_slug = %s",
-                            (Json({"ref": body.ref, "ids": body.scope}) if body.scope else None, slug))
-                if body.handed:
-                    cur.execute(
-                        "UPDATE sn_core.message_state SET handed_at = now(), handed_ref = %s, "
-                        "       handed_count = handed_count + 1 "
-                        " WHERE message_id = ANY(%s) AND status = 'new' RETURNING message_id",
-                        (body.ref, body.handed))
-                    # a chat's @calls among them: the person's messages they
-                    # carry are read now, not when the answer ends
-                    chat_reads.calls_taken(cur, slug, [r["message_id"] for r in cur.fetchall()],
-                                           body.ref)
+            cur.execute("SELECT sn_core.claim_agent(%s, %s, %s, %s, %s, %s) AS claimed",
+                        (slug, body.conversation, body.ref, body.lease_seconds, body.scope or [], body.person))
+            claimed = cur.fetchone()["claimed"]
+            if claimed and body.handed:
+                cur.execute(
+                    "UPDATE sn_core.message_state SET handed_at = now(), handed_ref = %s, "
+                    "       handed_count = handed_count + 1 "
+                    " WHERE message_id = ANY(%s) AND status = 'new' RETURNING message_id",
+                    (body.ref, body.handed))
+                # a chat's @calls among them: the person's messages they
+                # carry are read now, not when the answer ends
+                chat_reads.calls_taken(cur, slug, [r["message_id"] for r in cur.fetchall()],
+                                       body.ref)
             return {"claimed": claimed}
         if body.action == "unhand":
             # The wake of this claim failed before the agent saw anything: what it
@@ -1088,15 +1185,13 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
                 chat_reads.take_back(cur, slug, body.ref)
             return {"ok": True}
         if body.action == "release":
-            # Same reasoning as claim: one implementation, in the database.
-            # The honest report survives -- still_pending
-            # says whether work arrived mid-run and the flag was therefore left
-            # standing, rather than a flat ok.
-            cur.execute("SELECT sn_core.release_agent(%s) AS still_pending", (slug,))
+            # still_pending: a task was flagged meanwhile, or this run was not for it
+            cur.execute("SELECT sn_core.release_agent(%s, %s) AS still_pending", (slug, body.ref))
             still = bool(cur.fetchone()["still_pending"])
             _runtime_changed(cur, slug, "agent.released", ref=body.ref)
             return {"ok": True, "still_pending": still}
         if body.action == "broken":
+            cur.execute("SELECT sn_core.release_agent(%s)", (slug,))
             cur.execute("INSERT INTO sn_core.agent_runtime (agent_slug,status,last_error,updated_at) "
                         "VALUES (%s,'broken',%s,now()) ON CONFLICT (agent_slug) DO UPDATE SET "
                         "status='broken', last_error=EXCLUDED.last_error, updated_at=now()",
@@ -1112,18 +1207,12 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
             return {"ok": True}
         if body.action == "budget_suspend":
             # budget exhaustion is not a failure. Suspend the agent
-            # until the budget period resets (body.ref = ISO timestamp of reset_at).
-            # Release the claim (free up the slot) and record the suspension time.
+            # until the budget period resets (body.ref = ISO timestamp of reset_at). What it
+            # does in other conversations ends by itself; none starts meanwhile.
             reset_at = body.ref  # ISO timestamp string from the runner
-            cur.execute(
-                "INSERT INTO sn_core.agent_runtime "
-                "  (agent_slug, status, budget_suspended_until, current_ref, last_error, updated_at) "
-                "VALUES (%s, 'free', %s::timestamptz, NULL, NULL, now()) "
-                "ON CONFLICT (agent_slug) DO UPDATE SET "
-                "  status='free', budget_suspended_until=EXCLUDED.budget_suspended_until, "
-                "  current_ref=NULL, last_error=NULL, updated_at=now()",
-                (slug, reset_at),
-            )
+            cur.execute("INSERT INTO sn_core.agent_runtime (agent_slug, budget_suspended_until) VALUES (%s, %s::timestamptz) "
+                        "ON CONFLICT (agent_slug) DO UPDATE SET budget_suspended_until = EXCLUDED.budget_suspended_until",
+                        (slug, reset_at))
             _runtime_changed(cur, slug, "agent.released", budget_suspended_until=reset_at)
             # atomically claim the exhaustion notification for any
             # hard-limit budget that is over its limit and has not yet been notified
@@ -1158,6 +1247,11 @@ def agent_runtime_action(slug: Annotated[str, PathParam(min_length=2, max_length
 class WakeRequest(BaseModel):
     source: str | None = None       # audit only -- recorded, never branched on
     reason: str | None = None
+    # A wake for one task: the agent gets a message that names it (one open
+    # message per agent and task, lib/task_wake.py) instead of the bare flag.
+    task_id: int | None = None
+    title: str = Field(default="", max_length=500)
+    detail: str = Field(default="", max_length=2_000)
 
 
 @router.post("/{slug}/wake", dependencies=[Depends(requires("agents.wake"))])
@@ -1185,10 +1279,28 @@ def agent_wake(slug: Annotated[str, PathParam(min_length=2, max_length=41)],
     src = (body.source if body else None) or "unknown"
     with cursor(commit=True) as cur:
         cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
-        cur.execute("SELECT slug FROM sn_config.agents "
+        cur.execute("SELECT slug, tenant_id FROM sn_config.agents "
                     "WHERE slug=%s AND enabled AND archived_at IS NULL", (slug,))
-        if cur.fetchone() is None:
+        agent_row = cur.fetchone()
+        if agent_row is None:
             raise HTTPException(404, "no such enabled agent")
+        if body is not None and body.task_id is not None:
+            mid, new = task_wake.task_wake_message(
+                cur, slug, agent_row["tenant_id"], task_id=body.task_id,
+                reason=body.reason or "task", title=body.title, detail=body.detail)
+            emit(cur, actor=f"component:{src}", event_type="agent.wake_requested",
+                 entity_type="agent", entity_id=slug,
+                 payload={"source": src, "reason": body.reason, "task_id": body.task_id,
+                          "message_id": mid, "already_waiting": not new})
+            return {"ok": True, "agent": slug, "woke": slug, "message_id": mid,
+                    "already_waiting": not new}
+        if body is not None and body.detail.strip():
+            mid = task_wake.report_message(cur, slug, agent_row["tenant_id"], source=src,
+                                           reason=body.reason or "report", title=body.title, detail=body.detail)
+            emit(cur, actor=f"component:{src}", event_type="agent.wake_requested",
+                 entity_type="agent", entity_id=slug,
+                 payload={"source": src, "reason": body.reason, "message_id": mid})
+            return {"ok": True, "agent": slug, "woke": slug, "message_id": mid, "already_waiting": False}
         cur.execute(
             "WITH before AS ("
             "  SELECT wake_requested_at FROM sn_core.agent_runtime WHERE agent_slug=%(s)s"
@@ -1235,6 +1347,7 @@ def agents_with_pending_work():
         if cur.fetchone()["node_paused"]:
             return {"agents": [], "count": 0, "node_paused": True}
         block_ambiguous_inbound(cur)
+        block_strangers(cur, fast)
         # Requests left unanswered are reminded here, before the query below
         # decides who is woken, so a reminder written now wakes its agent on
         # this same poll. Behind a savepoint and caught on purpose: every agent
@@ -1262,27 +1375,40 @@ def agents_with_pending_work():
             "         m.sender, m.content, "
             "         ((m.metadata->>'kind' = 'chat' AND m.metadata->>'reason' = 'mentioned') "
             "          OR m.metadata->>'source' = 'reminder' "
-            "          OR left(m.metadata->'origin'->>'conversation', 5) = 'desk:') AS mention, "
-            "         COALESCE(m.metadata->>'desk_id', substr(m.metadata->'origin'->>'conversation', 6)) AS desk, "
-            "         ms.handed_at, ms.handed_count, ms.tags, "
+            "          OR left(m.metadata->'origin'->>'conversation', 5) = 'desk:' "
+            # the node's reminder of such work: with the general wake a manager was told to
+            # look through the inbox and take a task, the question nowhere in sight
+            "          OR (m.metadata->>'source' = 'reply-obligation' AND left(m.conversation, 5) = 'desk:')) AS mention, "
+            "         w.desk, "
+            "         ms.handed_at, ms.handed_count, ms.tags, (ms.wake_attempts > 0) AS reminder, "
             "         (SELECT u.email FROM sn_core.desks d JOIN sn_config.users u ON u.id = d.owner_user_id "
-            "          WHERE d.id::text = COALESCE(m.metadata->>'desk_id', "
-            "                                      substr(m.metadata->'origin'->>'conversation', 6))) AS owner, "
+            "          WHERE d.id::text = w.desk) AS owner, "
             "         (SELECT d.metadata->>'agent' FROM sn_core.desks d "
-            "          WHERE d.id::text = COALESCE(m.metadata->>'desk_id', "
-            "                                      substr(m.metadata->'origin'->>'conversation', 6))) AS chat_agent, "
+            "          WHERE d.id::text = w.desk) AS chat_agent, "
             "         COALESCE((m.metadata->>'kind' = 'chat' AND m.metadata->>'reason' = 'mentioned') "
             "                  OR m.metadata->>'source' = 'reminder', false) AS direct, "
             #  the answer to the agent's own @question in a chat
-            "         COALESCE(m.metadata->>'answers_your_chat_question' = 'true', false) AS answers_your_chat_question "
+            "         COALESCE(m.metadata->>'answers_your_chat_question' = 'true', false) AS answers_your_chat_question, "
+            "         COALESCE(m.metadata->>'answered_by_mail' = 'true', false) AS answered_by_mail, "
+            # An answer comes with what the agent itself had asked: each wake is a context
+            # of its own, and "15%" alone says nothing (2026-12-24).
+            "         (SELECT q.content FROM sn_core.messages q WHERE q.id::text = m.metadata->>'reply_to_message_id' "
+            "            AND q.sender = m.recipient AND q.recipient = m.sender) AS your_question, "
+            "         sn_core.wake_trust(m.id) AS trust, m.conversation, "
+            #  taken before ordinary mail
+            "         COALESCE(m.metadata->>'urgent' = 'true', false) AS urgent "
             "  FROM sn_core.messages m "
             "  JOIN sn_core.message_state ms ON ms.message_id=m.id AND ms.status='new' "
             "  JOIN sn_config.agents a ON a.slug=m.recipient "
+            "  CROSS JOIN LATERAL (SELECT COALESCE(m.metadata->>'desk_id', substr(m.metadata->'origin'->>'conversation', 6), "
+            "      CASE WHEN m.metadata->>'source' = 'reply-obligation' AND left(m.conversation, 5) = 'desk:' "
+            "           THEN substr(m.conversation, 6) END) AS desk) w "
             "  WHERE m.direction='inbound' AND m.channel_type IN ('internal','system') "
             "    AND a.enabled AND a.archived_at IS NULL "
             "  UNION "
             "  SELECT a.slug, m.id, true AS person, m.sender, m.content, false, NULL, "
-            "         ms.handed_at, ms.handed_count, ms.tags, NULL, NULL, false, false FROM sn_core.messages m "
+            "         ms.handed_at, ms.handed_count, ms.tags, false, NULL, NULL, false, false, false, NULL, sn_core.wake_trust(m.id), "
+            "         m.conversation, false FROM sn_core.messages m "
             "  JOIN sn_core.message_state ms ON ms.message_id=m.id AND ms.status='new' "
             "  JOIN sn_config.channels c ON c.slug=m.channel_type "
             "  JOIN sn_config.agent_channels ac ON ac.channel_id=c.id AND ac.instance_ref=m.recipient AND ac.enabled "
@@ -1298,6 +1424,11 @@ def agents_with_pending_work():
             "  SELECT agent, count(DISTINCT mid) AS pending_messages, max(mid) AS max_id, "
             "         bool_or(person) AS attended, "
             "         array_agg(mid ORDER BY mid) AS pending_ids, "
+            "         json_object_agg(mid, trust) AS trusts, "
+            "         json_object_agg(mid, conversation) AS conversations, "
+            "         json_object_agg(mid, (SELECT q.party FROM sn_core.wake_questions(agent, ARRAY[mid]) q "
+            "                               ORDER BY q.id DESC LIMIT 1)) AS askers, "
+            "         array_agg(mid) FILTER (WHERE urgent) AS urgent_ids, "
             # Seen or not (message_state.handed_at): not seen wakes the agent;
             # seen and still open is reminded after WAKE_RETRY_SECONDS, at most
             # WAKE_REMINDERS times; then it is reported once as unhandled.
@@ -1310,7 +1441,8 @@ def agents_with_pending_work():
             # them to the agent in the wake, since it cannot read the agent's
             # inbox itself (an agent identity is taken only on the unix socket).
             "         json_agg(json_build_object('id', mid, 'sender', sender, 'content', content, 'desk', desk, 'owner', owner, "
-            "                                    'chat_agent', chat_agent, 'direct', direct, 'answers_your_chat_question', answers_your_chat_question) "
+            "                                    'chat_agent', chat_agent, 'direct', direct, 'answers_your_chat_question', answers_your_chat_question, "
+            "                                    'answered_by_mail', answered_by_mail, 'your_question', your_question, 'reminder', reminder) "
             "                  ORDER BY mid) FILTER (WHERE mention) AS mentions "
             "  FROM pend GROUP BY agent"
             # The second half of the signal. Messages are not the only
@@ -1332,25 +1464,29 @@ def agents_with_pending_work():
             "       COALESCE(agg.attended, false) AS attended, "
             "       COALESCE(agg.mentions, '[]'::json) AS mentions, "
             "       COALESCE(agg.pending_ids, '{}') AS pending_ids, "
+            "       COALESCE(agg.trusts, '{}'::json) AS trusts, "
+            "       COALESCE(agg.conversations, '{}'::json) AS conversations, "
+            "       COALESCE(agg.askers, '{}'::json) AS askers, "
             "       COALESCE(agg.unseen_ids, '{}') AS unseen_ids, "
+            "       COALESCE(agg.urgent_ids, '{}') AS urgent_ids, "
             "       COALESCE(agg.remind_ids, '{}') AS remind_ids, "
             "       COALESCE(agg.exhausted_ids, '{}') AS exhausted_ids, "
-            # A reminder counts from the end of the agent's last turn, not from
-            # the wake: a turn longer than the interval used it up while the
-            # agent was still working (2026-10-10).
-            "       COALESCE(r.updated_at < now() - make_interval(secs => %s), true) AS idle, "
+            "       a.parallel_wakes, "
+            # Its conversations: those worked now, and whether the last work on the others ended
+            # a while ago. A reminder counts from there and not from the wake: a turn longer
+            # than the interval used it up while the agent was still working (2026-10-10).
+            "       (SELECT COALESCE(json_object_agg(w.conversation, CASE WHEN w.lease_until >= now() THEN 'running' "
+            "                 WHEN w.updated_at < now() - make_interval(secs => %s) THEN 'idle' ELSE 'just ended' END), '{}'::json) "
+            "          FROM sn_core.agent_wakes w WHERE w.agent_slug = a.slug) AS wakes, "
             "       r.wake_suspended_until AS wake_suspended_until, "
             "       flag.wake_requested_at AS wake_requested_at "
             "FROM agg FULL OUTER JOIN flag ON flag.agent = agg.agent "
-            "LEFT JOIN sn_core.agent_runtime r ON r.agent_slug = COALESCE(agg.agent, flag.agent) "
-            "WHERE (COALESCE(r.status,'free')='free' "
-            "   OR (r.status='busy' AND r.lease_until IS NOT NULL AND r.lease_until < now()) "
-            # Self-healing: a 'broken' agent (a past wake failure) is NOT dead forever.
-            # If it still has pending work, retry it on a backoff (>=60s since it broke)
-            # so a transient failure recovers on its own -- a successful wake flips it
-            # back to free via the Runner's release. Without this, one wake-500 stranded
-            # an agent permanently (nora was dead from 06-26 until a manual reset).
-            "   OR (r.status='broken' AND r.updated_at < now() - interval '60 seconds')) "
+            "JOIN sn_config.agents a ON a.slug = COALESCE(agg.agent, flag.agent) "
+            "LEFT JOIN sn_core.agent_runtime r ON r.agent_slug = a.slug "
+            # Self-healing: a 'broken' agent (a past wake failure) is not dead for ever. It is
+            # tried again a minute after it broke; without this, one wake-500 stranded an
+            # agent (nora was dead from 06-26 until a manual reset).
+            "WHERE NOT (COALESCE(r.status,'free')='broken' AND r.updated_at >= now() - interval '60 seconds') "
             # do not wake agents that are budget-suspended until the
             # suspension time has passed (budget period reset). This prevents retrying
             # against a 402 wall and avoids marking them broken.
@@ -1360,18 +1496,31 @@ def agents_with_pending_work():
         )
         rows = cur.fetchall()
         rows = _apply_wake_cap(cur, rows)
-    out = []
-    for r in rows:
-        due = sorted(set(r["unseen_ids"]) | (set(r["remind_ids"]) if r["idle"] else set()))
-        out.append({"slug": r["agent"], "pending_messages": r["pending_messages"],
-                    "max_id": r["max_id"],
-                    "pending_ids": list(r["pending_ids"]),
-                    "due_ids": due,
-                    "exhausted_ids": list(r["exhausted_ids"]),
-                    "attended": bool(r["attended"]),
-                    "next_wake": _next_wake(r["mentions"], due),
-                    "wake_requested_at": r["wake_requested_at"].isoformat()
-                    if r["wake_requested_at"] else None})
+        out = []
+        for r in rows:
+            talk_of = {i: _wake_conversation(i, r["mentions"], r["conversations"]) for i in r["pending_ids"]}
+            work = lambda i: {r["wakes"].get(c, "idle") for c in (talk_of[i], WHOLE_AGENT)}
+            due = sorted(set(r["unseen_ids"]) | {i for i in r["remind_ids"] if work(i) == {"idle"}},
+                         key=lambda i: (i not in r["urgent_ids"], i))
+            # its last reminder may be in work at this moment
+            exhausted = [i for i in r["exhausted_ids"] if "running" not in work(i)]
+            wakes = _next_wakes(r["mentions"], due, r["trusts"], talk_of, r["parallel_wakes"],
+                                [c for c, how in r["wakes"].items() if how == "running"], r["urgent_ids"], r["askers"])
+            if not wakes and not exhausted:
+                continue
+            for nw in wakes:
+                nw["urgent"] = any(i in r["urgent_ids"] for i in nw["ids"])
+                nw["question"] = _question(cur, r["agent"], nw)
+            out.append({"slug": r["agent"], "pending_messages": r["pending_messages"],
+                        "max_id": r["max_id"],
+                        "pending_ids": list(r["pending_ids"]),
+                        "due_ids": due,
+                        "exhausted_ids": exhausted,
+                        "attended": bool(r["attended"]),
+                        "next_wake": wakes[0] if wakes else None,
+                        "more_wakes": wakes[1:],
+                        "wake_requested_at": r["wake_requested_at"].isoformat()
+                        if r["wake_requested_at"] else None})
     return {"agents": out, "count": len(out)}
 
 
@@ -1380,21 +1529,103 @@ WAKE_RETRY_SECONDS = int(_os.environ.get("SN_WAKE_RETRY_SECONDS", "60"))
 WAKE_REMINDERS = int(_os.environ.get("SN_WAKE_REMINDERS", "3"))
 
 
-def _next_wake(mentions: list, due: list) -> dict:
+def _question(cur, slug: str, nw: dict) -> dict | None:
+    """What this wake is there to answer (sn_core.wake_questions), or None: then it brings news.
+    The chat so far comes with a person's question asked in an earlier turn: each wake is a
+    context of its own."""
+    cur.execute(
+        "SELECT q.id, q.party, m.sender, m.content FROM sn_core.wake_questions(%s, %s::bigint[]) q "
+        "JOIN sn_core.messages m ON m.id = q.id ORDER BY q.id DESC LIMIT 1", (slug, nw["ids"]))
+    asked = cur.fetchone()
+    if asked is None:
+        return None
+    from routes.desks import chat_so_far
+    earlier = asked["id"] not in nw["ids"] and asked["party"].startswith("desk:")
+    return {**asked, "chat_so_far": chat_so_far(cur, asked["party"][len("desk:"):]) if earlier else []}
+
+
+def _one_question(ids: list, askers: dict | None) -> list:
+    """One wake answers one: what the first of them asks, and the news beside it. The others
+    keep their place and get wakes of their own."""
+    askers = {int(k): v for k, v in (askers or {}).items() if v}
+    first = next((askers[i] for i in ids if i in askers), None)
+    return [i for i in ids if askers.get(i, first) == first]
+
+
+def _next_wake(mentions: list, due: list, trusts: dict | None = None,
+               conversations: dict | None = None, urgent=(), askers: dict | None = None) -> dict:
     """What the agent's next wake is for and which messages it is given, decided
     here where the message kinds are known (the Runner only launches it). A
     person waiting in a chat comes first, before colleagues' mail and before a
     task: the chat
     waiting longest, with every message of it that is due, one chat per wake so
     chats never share a context. Anything else is the general wake, given all
-    that is due; it reads the inbox."""
-    ready = [m for m in mentions if m["id"] in set(due)]
+    that is due; it reads the inbox.
+
+    trust is what the wake may do (sn_core.wake_trust). Mail of differently trusted
+    people is not worked in one wake: the oldest due message sets the level, `split`
+    says the wake answers only its own ids. A wake for a task alone is the
+    node's own work: full. Below trusted the wake is for one conversation
+    (messages.conversation): questions a colleague passed on for two guests,
+    worked in one context, are how one guest's words reach the other.
+
+    urgent: messages taken before everything else; `due` comes with them first."""
+    trusts = {int(k): v for k, v in (trusts or {}).items()}
+    talks = {int(k): v for k, v in (conversations or {}).items()}
+
+    def lowest(ids):
+        have = [trusts.get(i, "minimal") for i in ids]
+        return next((t for t in ("minimal", "standard", "trusted") if t in have), "full")
+
+    ready = sorted((m for m in mentions if m["id"] in set(due)), key=lambda m: (m["id"] not in urgent, m["id"]))
+    others = []
+    if ready and due[0] in urgent and ready[0]["id"] not in urgent:     # an urgent letter goes before the chats
+        chats = {m["id"] for m in ready}
+        due, others, ready = [i for i in due if i not in chats], ready, []
     if not ready:
-        return {"reason": "general", "ids": list(due)}
+        if not due:
+            return {"reason": "general", "ids": [], "trust": "full",
+                    "split": lowest(trusts) != "full"}
+        level = trusts.get(due[0], "minimal")
+        return {"reason": "general",
+                "ids": _one_question([i for i in due if trusts.get(i, "minimal") == level
+                                      and (level in ("trusted", "full") or talks.get(i) == talks.get(due[0]))], askers),
+                "trust": level, "split": bool(others) or level != "full" or lowest(trusts) != "full"}
     desk = ready[0]["desk"]
-    chat = [m for m in ready if m["desk"] == desk]
+    ours = _one_question([m["id"] for m in ready if m["desk"] == desk], askers)
+    chat = [m for m in ready if m["id"] in ours]
     return {"reason": "chat", "desk": desk, "person": ready[0].get("owner"), "chat_agent": ready[0].get("chat_agent"),
-            "ids": [m["id"] for m in chat], "messages": chat}
+            "ids": [m["id"] for m in chat], "messages": chat,
+            "trust": lowest(m["id"] for m in chat)}
+
+
+def _wake_conversation(mid: int, mentions: list, conversations: dict | None) -> str | None:
+    """The conversation a message is worked in: the chat it was called into, else its own."""
+    chat = next((m["desk"] for m in mentions if m["id"] == mid and m["desk"]), None)
+    return f"desk:{chat}" if chat else (conversations or {}).get(str(mid), (conversations or {}).get(mid))
+
+
+def _next_wakes(mentions: list, due: list, trusts: dict | None, talk_of: dict,
+                limit: int, running: list, urgent=(), askers: dict | None = None) -> list:
+    """The wakes to start now: the same choice as _next_wake, made again and again
+    for what is left, up to `limit` conversations at once. Each names its `conversation`.
+    The general wake and a task read more than one, so they run alone (WHOLE_AGENT): such a
+    wake is started when nothing runs, and what is behind it waits, or steady letters would
+    keep it from ever starting."""
+    levels = {int(k): v for k, v in (trusts or {}).items()}
+    busy, out = set(running), []
+    while len(busy) < limit and WHOLE_AGENT not in busy:
+        left = [i for i in due if talk_of[i] not in busy]
+        if not left and (due or busy):
+            break
+        nw = _next_wake(mentions, left, trusts, talk_of, urgent, askers)
+        whole = nw["reason"] != "chat" and (not left or levels.get(left[0], "minimal") in ("trusted", "full"))
+        if whole and busy:
+            break
+        nw["conversation"] = WHOLE_AGENT if whole else talk_of[nw["ids"][0]]
+        busy.add(nw["conversation"])
+        out.append(nw)
+    return out
 
 
 def _wake_counts(cur, slug: str) -> dict:
@@ -1778,7 +2009,38 @@ def create_agent(payload: AgentCreate, created_by: str = "panel",
             agent_fs.remove_agent_dir(payload.slug)
         raise
     _register_planner_actor(payload.slug, payload.title)
+    # Task 6766: the agent is born with its own mailbox, when this node can make one.
+    # After the commit: the mail server is outside, and a slow or broken one must not
+    # hold the transaction or stop the agent from existing; the answer says why.
+    response["mailbox"] = _provision_mailbox(payload.slug)
     return response
+
+
+def _provision_mailbox(slug: str) -> dict:
+    try:
+        with cursor(commit=True) as cur:
+            return agent_mailbox.provision(cur, slug)
+    except Exception as e:  # the store or the DB: still never the agent's birth
+        log.exception("mailbox for %s", slug)
+        return {"status": "failed", "reason": f"{type(e).__name__}: {e}"}
+
+
+@router.post("/{slug}/mailbox", dependencies=[Depends(requires("agents.channels.bind"))])
+def make_agent_mailbox(slug: Annotated[str, PathParam(min_length=2, max_length=41)]):
+    """Make (or re-take) the mailbox of an agent that has none: one born before mail
+    provisioning was set up here, or while the mail server was down."""
+    with cursor() as cur:
+        cur.execute("SELECT 1 FROM sn_config.agents WHERE slug=%s AND archived_at IS NULL", (slug,))
+        if cur.fetchone() is None:
+            raise HTTPException(404, f"agent {slug!r} not found")
+    result = _provision_mailbox(slug)
+    if result["status"] == "off":
+        raise HTTPException(409, "mail provisioning is not set up on this node: set the secrets "
+                                 f"{agent_mailbox.REF_URL}, {agent_mailbox.REF_DOMAIN} and "
+                                 f"{agent_mailbox.REF_TOKEN}")
+    if result["status"] == "failed":
+        raise HTTPException(502, result.get("reason") or "the mailbox was not made")
+    return result
 
 
 # The AgentUpdate fields update_agent actually writes. A PUT carrying none of them
@@ -1788,18 +2050,23 @@ def create_agent(payload: AgentCreate, created_by: str = "panel",
 _UPDATE_WRITES = frozenset({
     "title", "role", "description", "model", "enabled", "schedule",
     "os_groups", "mesh_workspace", "fs_read", "fs_write", "forbidden_fs",
-    "forbidden_behavior", "specialist_body", "avatar",
+    "forbidden_behavior", "specialist_body", "avatar", "accepts_strangers",
+    "parallel_wakes",
 })
+
+
+# The brand look: a node with no pictures yet starts its team on this pack.
+DEFAULT_AVATAR_PACK = "storybook"
 
 
 def _next_avatar(cur) -> str | None:
     """A picture for a new agent, chosen by the node: the next free one of the pack
-    the team already uses (crew, the one every node has, when none does). An agent
+    the team already uses (DEFAULT_AVATAR_PACK, the brand pack, when none does). An agent
     made through a tool had none, and a model has no business choosing among hundreds
     of files. None when the Studio and its pictures are not on this node."""
     cur.execute("SELECT avatar FROM sn_config.agents WHERE avatar IS NOT NULL AND archived_at IS NULL ORDER BY id")
     used = [r["avatar"] for r in cur.fetchall()]
-    pack = next((a.split("/")[0] for a in used if "/" in a and not a.startswith("custom/")), "crew")
+    pack = next((a.split("/")[0] for a in used if "/" in a and not a.startswith("custom/")), DEFAULT_AVATAR_PACK)
     try:
         files = sorted(f for f in _os.listdir(_os.path.join(AVATARS_DIR, pack)) if not f.startswith("."))
     except OSError:
@@ -1979,6 +2246,8 @@ def update_agent(
         if payload.forbidden_fs is not None: sets.append("forbidden_fs=%s"); params.append(payload.forbidden_fs)
         if payload.forbidden_behavior is not None: sets.append("forbidden_behavior=%s"); params.append(payload.forbidden_behavior)
         if avatar_sent:                  sets.append("avatar=%s");   params.append(avatar)
+        if payload.accepts_strangers is not None: sets.append("accepts_strangers=%s"); params.append(payload.accepts_strangers)
+        if payload.parallel_wakes is not None: sets.append("parallel_wakes=%s"); params.append(payload.parallel_wakes)
         params.append(slug)
         try:
             cur.execute(
@@ -2098,6 +2367,13 @@ def delete_agent(slug: Annotated[str, PathParam(min_length=2, max_length=41)]):
         agent_fs.archive_agent_dir(slug)
     except FileNotFoundError:
         log.warning("agent dir already missing for %s", slug)
+    try:
+        with cursor(commit=True) as cur:
+            released = agent_mailbox.release(cur, slug)
+        if released.get("status") == "failed":
+            log.warning("mailbox of archived agent %s: %s", slug, released.get("reason"))
+    except Exception:
+        log.exception("mailbox of archived agent %s", slug)
     return None
 
 
@@ -2185,7 +2461,7 @@ def _merge_grant_modes(existing: str, wanted: str) -> str:
 def _project_grants_file(path: Path, payload: dict):
     """Keep the file projection aligned if the database transaction fails."""
     previous = path.read_bytes() if path.exists() else None
-    tmp = path.with_suffix(".json.tmp")
+    tmp = agent_fs.tmp_beside(path)
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True))
     if previous is not None:
         tmp.chmod(path.stat().st_mode & 0o777)
@@ -2196,7 +2472,7 @@ def _project_grants_file(path: Path, payload: dict):
         if previous is None:
             path.unlink(missing_ok=True)
         else:
-            restore = path.with_suffix(".json.rollback.tmp")
+            restore = agent_fs.tmp_beside(path)
             restore.write_bytes(previous)
             restore.chmod(path.stat().st_mode & 0o777)
             restore.replace(path)
@@ -2298,8 +2574,13 @@ def put_withheld_tools(slug: Annotated[str, PathParam(min_length=2, max_length=4
             names.append(n)
     path = _withheld_path(slug)
     before = _read_withheld(slug)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"tools": names}, indent=2) + "\n")
+    tmp = agent_fs.tmp_beside(path)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = {}
+    # only the owner's list changes here; what the grants decided stays
+    tmp.write_text(json.dumps({**data, "tools": names}, indent=2) + "\n")
     _os.chmod(tmp, 0o644)
     _os.replace(tmp, path)
     with cursor(commit=True) as cur:
@@ -2757,10 +3038,12 @@ def get_system_prompt(
 
 
 @router.get("/{slug}/tools", dependencies=[Depends(requires("agents.tools.read"))])
-def get_agent_tools(slug: Annotated[str, PathParam(min_length=2, max_length=41)]):
+def get_agent_tools(slug: Annotated[str, PathParam(min_length=2, max_length=41)],
+                    trust: str | None = None):
     """Granted tools for an agent with the fields a runtime needs to expose + dispatch
     them: input_schema (function spec), kind, http_method/http_path, integration endpoint.
-    Catalog-driven -- the cloud chat loop builds tool specs and dispatches from this."""
+    Catalog-driven -- the cloud chat loop builds tool specs and dispatches from this.
+    trust: only what a turn of this trust may use (sn_core.turn_tools)."""
     with cursor() as cur:
         cur.execute(
             # integration_slug so a runtime can tell a core-api tool from a
@@ -2773,8 +3056,9 @@ def get_agent_tools(slug: Annotated[str, PathParam(min_length=2, max_length=41)]
             "JOIN sn_core.tools t ON t.id = at.tool_id "
             "LEFT JOIN sn_config.integrations i ON i.slug = t.integration_slug "
             "WHERE a.slug = %s AND a.archived_at IS NULL "
+            "  AND (%s::text IS NULL OR t.name IN (SELECT name FROM sn_core.turn_tools(%s))) "
             "ORDER BY t.name",
-            (slug,),
+            (slug, trust, trust),
         )
         rows = cur.fetchall()
     return {"tools": [dict(r) for r in rows]}
@@ -2865,6 +3149,7 @@ def get_agent_channels(slug: Annotated[str, PathParam(min_length=2, max_length=4
             "(ac.agent_id IS NOT NULL) AS bound "
             "FROM sn_config.channels c "
             "LEFT JOIN sn_config.agent_channels ac ON ac.channel_id = c.id AND ac.agent_id = %s "
+            "WHERE c.slug <> 'internal' "      # every agent has it, there is nothing to bind
             "ORDER BY c.id",
             (a["id"],),
         )

@@ -11,6 +11,84 @@ section below, and names the missing version when it stops.
 1.14.0 is the first public release. Earlier versions were developed privately
 and are not listed here.
 
+## [1.16.0] - 2026-12-29
+
+One agent can now serve many people at once, people from outside included, and each of them sees only their
+own conversation. Before updating, read [docs/upgrade/1.16.0.md](docs/upgrade/1.16.0.md).
+
+### New
+
+- Guest links. People from outside talk to one agent by a link, each in a chat of their own, on a page without
+  sign-in. Off by default, with limits per link: [docs/guest-links.md](docs/guest-links.md).
+- An agent can work on several conversations at once. The number is set per agent (`parallel_wakes`) and is 1
+  until you raise it. Each conversation is worked by itself; a task still runs alone.
+- Announcements (`/api/announcements`). A fact that agents must know at once, such as "the kitchen is closed",
+  is put into every turn while it is true. An internal one is not given to a turn with a guest.
+- An agent gets its own mailbox when it is created, if you connect your mail server. The node sets a password
+  only on a mailbox it made; a mailbox that was there before is left alone.
+- Telegram takes photos and documents. A kind it does not take (sticker, voice, video) gets a short answer.
+- An agent can show a picture it made in the chat. Pictures keep their shape, open large on a click and can be
+  downloaded.
+- Debug mode, one switch in Settings, off by default: an administrator sees under a message why its answer was
+  late or did not come.
+
+### Who may do what
+
+- What an agent may do depends on who asked. A request from an administrator, a user, a known contact or a
+  stranger gets different tools, whatever the agent itself was granted. A stranger or a guest gets no shell,
+  files, desktop or reminders and changes no documents. A request passed between agents keeps the rights of
+  whoever started it.
+- The database keeps a turn for a guest or an ordinary user to its own conversation. A query that forgets to
+  ask whose chat it is finds nothing. The installer creates the database account this needs (`sn_turn`).
+- Each agent has a switch, "Accepts strangers". It replaces the node-wide `CONTACT_GATE_INBOUND`, and an update
+  keeps what each agent did before.
+- The node checks the DKIM signature of incoming mail itself. A letter that names a contact and is not signed by
+  that contact's domain is treated as a stranger's.
+- An administrator changes the rules of their own tenant only.
+
+### Agents asking each other
+
+- The agent writes its answer and the node delivers it. The agent no longer has to name a message number, call a
+  tool or say that it is done, so an answer is not lost when the model forgets to.
+- A person's question stays open while the agent asks a colleague. The chat shows "Checking", and Telegram or
+  mail gets one short line. When the colleague answers, the agent gets the same question again with that answer.
+- What a colleague wrote to the agent is not shown in the person's chat.
+- A reminder is the question itself, handed over again, and not a letter about it.
+- Nobody waits for a colleague who is stopped or cannot be reached: the agent is told and answers the person.
+- An answer closes only the question it answers, and only the agent a letter was sent to can answer or close it.
+
+### Chats
+
+- A chat shows no technical errors. When the node is full, a message waits in line; a model that went silent is
+  asked once more; a gateway that restarts is waited for. If an answer really did not come, the person reads
+  "Could not answer. Your message is saved." with a button to try again.
+- `NO_REPLY`, the word an agent ends its turn with to say nothing, does not reach anybody as a message.
+- A tool call that a Flint model wrote out as text is not sent to a person. The model is asked once to make the
+  call.
+- Many people at once are answered sooner: the chat service read the certificate file again for every call.
+
+### Panel, tasks and running a node
+
+- The AI page shows every connected provider, your own model server too. The Events page and the model calls
+  follow the node as it works.
+- A task notice says what happened to the task, with its number, and nobody is told about their own action.
+- On a freshly installed node agents can be given the memory. It ran, but was missing from the list of tools; an
+  update adds it to a node that lacks it.
+- An update stops when the backup before it failed. `--no-backup` updates without one.
+- An agent is free again soon after a restart of the runner or core-api. It could stay busy for half an hour.
+- Changing a tool server keeps every field, and saving two agents at once no longer fails for one of them.
+- On a full node the limit of agent processes (`SN_CLI_MAX_PROCS`) holds for background work too.
+
+### Changed for integrations
+
+- Gone: `to_person` and `still_working` of the messaging tools and of `comm.sh`, `comm.sh reply --final`,
+  `to_relay` of the inbox, and `inbox_reply` in a turn for a chat.
+- `send_message` always writes a new letter. A colleague is answered with `inbox_reply` and the message number.
+- In the database `claim_agent` and `release_agent` have new arguments; `claim_wake`, `release_wake` and
+  `agent_runtime.wake_scope` are gone.
+- `POST /api/notify` delivers the words the caller gives it (`subject`, `text`, `link`, `channels`) and wakes
+  nobody; the old shape still works. `POST /api/agents/{slug}/wake` takes `task_id`, `title` and `detail`.
+
 ## [1.15.6] - 2026-12-13
 
 - Install: a new node whose domain is its own private VPN zone (the `--name mynode --node-domain mynode.sn.vpn` form from the setup guide) gets its Studio again. The route gate read "the node's name resolves, `studio.<name>` does not" as a definitive no and dropped the Studio route, so the install ended with exit 6, "the Studio does not answer on this node". The host's `/etc/hosts` carries only the bare name, and the host does not ask the node's own DNS, which answers every name in that zone but only on the VPN. A name inside a zone the node's DNS answers is now treated as reachable: every VPN client resolves it, and only they use it.

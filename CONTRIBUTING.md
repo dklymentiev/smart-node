@@ -114,8 +114,8 @@ later, `git`, `jq` and PostgreSQL's binaries (`initdb`; Debian/Ubuntu package
 python3 -m venv ~/.venvs/smart-node-pytest       # found by run-source.sh itself
 ~/.venvs/smart-node-pytest/bin/pip install -r companions/core-api/requirements-dev.txt \
   -r companions/gateway/requirements.txt -r companions/communication/requirements.txt \
-  -r companions/admin-runner/requirements.txt -r companions/voice/backend/requirements.txt \
-  requests
+  -r companions/admin-runner/requirements.txt requests
+~/.venvs/smart-node-pytest/bin/pip install -r companions/voice/backend/requirements.txt  # by itself: it pins another uvicorn
 ~/.venvs/smart-node-pytest/bin/pip install -e companions/rein
 python3 -m venv ~/.venvs/sn-brin                 # brin needs a newer pydantic than core-api
 ~/.venvs/sn-brin/bin/pip install -r companions/brin/requirements.txt httpx

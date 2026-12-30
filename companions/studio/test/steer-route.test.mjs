@@ -42,7 +42,7 @@ test('steer and live text are visible only to the desk owner', async () => {
   const child = spawn(process.execPath, [serverJs], {
     env: { ...process.env, PORT: String(studioPort), HOST: '127.0.0.1',
       AUTHUM_AUTH_URL: 'https://auth.example.com', CORE_API_URL: `http://127.0.0.1:${corePort}`,
-      BRIN_URL: `http://127.0.0.1:${brinPort}`, BRIN_API_KEY: 'test-key',
+      BRIN_URL: `http://127.0.0.1:${brinPort}`, BRIN_API_KEY: 'test-key', SN_PROXY_AUTH_SECRET: 'edge',
       DOCI_URL: 'http://127.0.0.1:1', SN_AVATAR_STATE_DIR: avatars },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -60,19 +60,19 @@ test('steer and live text are visible only to the desk owner', async () => {
     assert.ok(ready, `Studio started: ${stderr}`);
     const url = `http://127.0.0.1:${studioPort}/api/desks/desk-a`;
     const post = (user) => fetch(url + '/steer', { method: 'POST',
-      headers: { 'Remote-User': user, 'Content-Type': 'application/json' },
+      headers: { 'X-SN-Proxy-Auth': 'edge', 'Remote-User': user, 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'change course' }) });
     assert.equal((await post('bob')).status, 404);
-    assert.equal((await fetch(url + '/activity', { headers: { 'Remote-User': 'bob' } })).status, 404);
+    assert.equal((await fetch(url + '/activity', { headers: { 'X-SN-Proxy-Auth': 'edge', 'Remote-User': 'bob' } })).status, 404);
     const cancel = (user) => fetch(url + '/cancel-queued', { method: 'POST',
-      headers: { 'Remote-User': user, 'Content-Type': 'application/json' },
+      headers: { 'X-SN-Proxy-Auth': 'edge', 'Remote-User': user, 'Content-Type': 'application/json' },
       body: JSON.stringify({ client_turn_id: '123e4567-e89b-42d3-a456-426614174000' }) });
     assert.equal((await cancel('bob')).status, 404);
     assert.equal(calls.length, 0);
     const accepted = await post('alice');
     assert.equal(accepted.status, 200);
     assert.equal((await accepted.json()).status, 'accepted');
-    const activity = await fetch(url + '/activity', { headers: { 'Remote-User': 'alice' } });
+    const activity = await fetch(url + '/activity', { headers: { 'X-SN-Proxy-Auth': 'edge', 'Remote-User': 'alice' } });
     assert.equal((await activity.json()).text, 'A full live answer');
     assert.equal((await (await cancel('alice')).json()).status, 'cancelled');
     assert.equal(calls.length, 3);

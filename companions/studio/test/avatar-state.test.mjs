@@ -54,7 +54,7 @@ before(async () => {
       AUTHUM_AUTH_URL: mockUrl,
       CORE_API_URL: mockUrl,
       BRIN_URL: mockUrl,
-      BRIN_API_KEY: 'test-key',
+      BRIN_API_KEY: 'test-key', SN_PROXY_AUTH_SECRET: 'edge',
       DOCI_URL: mockUrl,
       SN_AVATAR_STATE_DIR: stateDir,
     },
@@ -88,7 +88,7 @@ test('custom avatar bytes and catalog entry are served from durable state', asyn
 test('Studio relays avatar bytes and authenticated identity to core-api', async () => {
   const response = await fetch(`${base}/api/agents/http-agent/avatar?ext=png`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream', 'Remote-User': 'owner@example.com' },
+    headers: { 'Content-Type': 'application/octet-stream', 'X-SN-Proxy-Auth': 'edge', 'Remote-User': 'owner@example.com' },
     body: Buffer.from('new-picture'),
   });
   assert.equal(response.status, 201);

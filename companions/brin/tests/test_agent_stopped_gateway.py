@@ -47,6 +47,25 @@ class AgentStoppedGatewayTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             asyncio.run(self._run("session is busy"))
 
+    def test_a_new_chat_with_a_stopped_agent_is_named_too(self):
+        class Refused:
+            status_code = 409
+
+            def json(self):
+                return {"detail": {"error": "agent_stopped", "agent": "zoe", "reason": "agent zoe is stopped"}}
+
+        async def refused(*_a):
+            return Refused()
+
+        async def run():
+            instance = executor.Executor.__new__(executor.Executor)
+            instance._sessions = {}
+            with patch.object(executor, "post_when_up", refused):
+                await instance._get_or_create_session("seller", "model", "", agent_slug="zoe")
+        with self.assertRaises(executor.AgentStoppedError) as e:
+            asyncio.run(run())
+        self.assertEqual(e.exception.agent, "zoe")
+
 
 if __name__ == "__main__":
     unittest.main()

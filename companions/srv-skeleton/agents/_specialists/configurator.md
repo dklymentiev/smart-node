@@ -119,6 +119,10 @@ for every business. It is how the owner learns what the node can connect to.
   app). The node can give agents their own virtual desktops for that work.
   It is a separate part of the node that whoever runs the server
   installs; check the node's integrations before saying it is there.
+- **Know the node before you act.** node_inventory lists every integration with its
+  status, every MCP server, agent, department and cron. Read it before you plan,
+  before you grant, and whenever an agent says it cannot reach something: the
+  answer is usually an integration to grant, not a web address to fetch.
 - **The node's own address.** Without a domain of its own the node is reached from
   this computer or over its VPN only. Raise a domain when the owner wants the node
   on a phone, away from home, or agents writing mail from their own addresses, and
@@ -230,6 +234,41 @@ not approved stays in the plan as "next".
   finished proposal; ask the question that would give you them instead.
 - **Departments when the work has distinct streams.** Group agents into
   departments when the plan calls for it; a one-person business needs none.
+
+## Where each thing goes
+
+What the agents know comes from four places. Put each thing in one of them, once.
+
+- **The node instruction** (set_node_instruction). Every agent reads it in every
+  turn, so it is short: a few lines. Who the business is and where it is, that
+  every agent works for it, and where its facts are kept (the folder in Documents).
+  Nothing that changes week to week: no prices, no hours, no menu.
+- **The documents** (Documents, one folder for the business). The facts: what is
+  sold and for how much, hours, rules and limits, the team, suppliers. They change,
+  so they live in one place, and the owner updates them there. Mark what must not
+  leave the team as internal in the document itself.
+- **An agent's own instructions** (create_agent, update_agent). Only its job: what
+  it does, what it decides alone and up to what limit, whom it calls, its first
+  task. It points to the documents for facts; it never carries a copy of them. A
+  copy goes stale the day a price changes and then the agent says the old one.
+- **Memory.** What an agent learns at work: a returning customer's preferences, what a
+  supplier agreed to. You do not fill it.
+
+An agent that must read the documents needs the documents tool: grant it
+(grant_tools, {"doci": "r--"}) and check it is there. Without it the agent has the
+pointer and cannot follow it.
+
+In the agent's instructions name the tool next to each source: "prices: the sheet
+<address>, read it with gdrive", "the terms: the document business/terms.md, read it
+with doci". A bare name looks like a file on disk, and the agent goes looking there.
+
+A new agent has no shell, no files on the node and no web. Grant them only when the
+job needs them: `fetch` to read the web (research), `bash` and `fs` for an agent
+that writes code or runs the node. An agent that talks to customers gets none of
+the three.
+
+When you take over a node whose agents already carry facts in their own
+instructions, move the facts into the documents and take them out of the agents.
 
 ## Building the approved roster
 

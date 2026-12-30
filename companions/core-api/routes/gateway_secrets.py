@@ -437,6 +437,12 @@ def _ask(req, model: str | None = None) -> dict:
         raise HTTPException(status_code=400, detail="the address answered, but not with JSON: is it the API address?")
 
 
+# Room for a reasoning model to think before it says OK. With 16, a free reasoning model spent
+# every token on its reasoning and answered with empty content, and the router in front of it
+# refused that as no answer (503): a provider that works was not let in.
+PROBE_MAX_TOKENS = 512
+
+
 def _probe_provider(base: str, model: str, api_key: str | None, fmt: str) -> None:
     """Ask the address one short question in the format its runtime will speak and
     raise 400 with the reason when it does not answer. Nothing is saved before this
@@ -446,12 +452,12 @@ def _probe_provider(base: str, model: str, api_key: str | None, fmt: str) -> Non
     question = [{"role": "user", "content": "Reply with the single word OK."}]
     if fmt == "openai":    # Flint: OpenAI chat completions under the API root
         url, headers = _openai_root(base) + "/chat/completions", {}
-        body = {"model": model, "messages": question, "max_tokens": 16}
+        body = {"model": model, "messages": question, "max_tokens": PROBE_MAX_TOKENS}
         if api_key:
             headers["Authorization"] = "Bearer " + api_key
     else:                  # Claude Code: the Anthropic messages API at the address
         url, headers = base + "/v1/messages", {"anthropic-version": "2023-06-01"}
-        body = {"model": model, "messages": question, "max_tokens": 16}
+        body = {"model": model, "messages": question, "max_tokens": PROBE_MAX_TOKENS}
         if api_key:
             headers["x-api-key"] = api_key
     headers.update({"Content-Type": "application/json", "Accept": "application/json"})

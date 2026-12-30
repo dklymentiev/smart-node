@@ -50,3 +50,67 @@ def seed_test_tenants():
                 (tid, f"test-tenant-{tid}", f"Test Tenant {tid}"),
             )
     yield
+
+
+@pytest.fixture
+def as_principal():
+    """Stand in a given Principal for the body of a test, then restore."""
+    from auth import get_principal
+    from main import app
+
+    def _set(principal):
+        app.dependency_overrides[get_principal] = lambda: principal
+
+    yield _set
+    app.dependency_overrides.pop(get_principal, None)
+
+
+@pytest.fixture
+def as_owner(as_principal):
+    """Call as the node's owner: the account whose actor holds the super-admin
+    role row. A bare TestClient presents no identity, and every route needs a
+    caller whose role holds its permission. Returns the account."""
+    from auth import Principal
+    from db import cursor
+
+    with cursor() as cur:
+        cur.execute(
+            "SELECT u.id, u.email, u.tenant_id, u.actor_id FROM sn_config.users u "
+            "JOIN sn_core.actor_roles r ON r.actor_id = u.actor_id "
+            "WHERE r.role = 'super-admin' AND u.active")
+        row = cur.fetchone()
+    assert row is not None, "this database has no owner account with a role row"
+    as_principal(Principal(
+        username=row["email"], user_id=row["id"], tenant_id=row["tenant_id"],
+        role="super-admin", actor_id=row["actor_id"], actor_kind="human"))
+    return row
+
+
+@pytest.fixture
+def tenant_admin():
+    """An admin of one tenant: a real actor with a real admin role row, not cross-tenant."""
+    from auth import Principal
+    from db import cursor
+
+    def _make(tenant_id):
+        actor = f"user:test-admin-{tenant_id}"
+        with cursor(commit=True) as cur:
+            cur.execute(
+                "INSERT INTO sn_core.actors (id, display_name, type, layer, kind, relation) "
+                "VALUES (%s, 'tenant admin', 'user', 'human', 'human', 'internal') "
+                "ON CONFLICT (id) DO NOTHING", (actor,))
+            cur.execute(
+                "INSERT INTO sn_core.actor_roles (actor_id, role, source) "
+                "VALUES (%s, 'admin', 'owner_grant') ON CONFLICT (actor_id) DO NOTHING",
+                (actor,))
+        return Principal(username=f"m{tenant_id}", user_id=-1, tenant_id=tenant_id,
+                         role="member", actor_id=actor, actor_kind="human")
+    return _make
+
+
+@pytest.fixture(scope="session")
+def seeded_policies(seed_test_tenants):
+    """The rules and the rationale column, as the service's start step makes them."""
+    import runpy
+    from pathlib import Path
+    runpy.run_path(str(Path(__file__).parents[1] / "seed-policies.py"), run_name="__main__")

@@ -1,0 +1,13 @@
+{
+  "name": "guest",
+  "title": "Guest links",
+  "provides": "people from outside talk to an agent by a link",
+  "requires": [
+    "core-api",
+    "dispatcher",
+    "studio"
+  ],
+  "works_without": {},
+  "sidecars": "guest",
+  "icon": "link"
+}

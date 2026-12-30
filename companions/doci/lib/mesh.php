@@ -40,7 +40,7 @@ function getDOCIMeshGuid(string $relativePath): string {
  */
 // Top-level DOCI folders excluded from Mesh indexing.
 // Override via env DOCI_MESH_SKIP_FOLDERS="folder1,folder2".
-const DOCI_MESH_SKIP_FOLDERS_DEFAULT = 'top-monitor';
+const DOCI_MESH_SKIP_FOLDERS_DEFAULT = '';
 
 function getMeshSkipFolders(): array {
     $env = getenv('DOCI_MESH_SKIP_FOLDERS');

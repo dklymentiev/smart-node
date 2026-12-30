@@ -1,3 +1,5 @@
 psycopg2-binary>=2.9
 requests>=2.31
 slack_sdk>=3.42
+dkimpy>=1.1
+dnspython>=2.4

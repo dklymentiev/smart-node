@@ -2,8 +2,9 @@
 #
 # A fast-channel turn that already replied through messaging has one outbound
 # row, not that reply followed by the model's internal closing summary.
-# Explicit tool metadata + a committed comm-send row are the proof; prose is
-# never classified heuristically.
+# What was sent is the proof (sn_core.turn_outcome), not the name of the
+# tool that sent it; prose is never classified heuristically. The function itself runs
+# on a real database in companions/core-api/tests/test_who_is_waiting.py.
 #
 #   tests/external-tool-reply-once.test.sh [--baseline REF]
 set -uo pipefail
@@ -26,7 +27,7 @@ bad() { printf '  FAIL %s\n' "$1"; FAILED=$((FAILED + 1)); }
 
 echo "external tool reply is delivered once${BASELINE:+ [@ $BASELINE]}"
 
-EXPECTED=9
+EXPECTED=10
 SEEN=0
 while IFS= read -r line; do
   case "$line" in
@@ -42,24 +43,26 @@ path = sys.argv[1]
 state = {"confirmed": False, "row": "comm-send", "states": [], "events": []}
 
 class FakeDB:
+    TRUST = ("minimal", "standard", "full")
+    def message_trust(self, msg_id):
+        return "standard"
     def query(self, sql, args=None, fetch=False):
         compact = " ".join(sql.split())
-        if "COALESCE(MAX(id), 0)" in compact:
-            return [(100,)]
-        if "metadata->>'source' = 'comm-send'" in compact:
-            if "reply_to_message_id" in compact:
-                return [(101,)] if state["confirmed"] else []
-            return [(101,)] if state["confirmed"] and state["row"] == "comm-send" else []
+        if "clock_timestamp" in compact:
+            return [("now",)]
+        if "sn_core.turn_outcome" in compact:
+            return [("answered" if state["confirmed"] else "open",)]
         return [] if fetch else None
     def emit_turn(self, *args):
         state["events"].append(args)
 
 common = types.ModuleType("common")
 common.contacts = types.SimpleNamespace(
-    may_wake=lambda *a: (True, "allowed"),
-    inbound_enabled=lambda: True,
+    admit=lambda *a: (True, "allowed"),
     enabled=lambda: True,
+    FAILED_TOLD_TAG="failed-told",
 )
+common.attachments = types.SimpleNamespace()
 common.db = FakeDB()
 common.mailrules = types.SimpleNamespace(is_auto_generated=lambda *a: False)
 config = types.ModuleType("common.config")
@@ -121,7 +124,7 @@ colleague = {
         "input": {"to": "analyst", "body": "Please check this"},
     }],
 }
-out, _ = run(colleague, confirmed=True)
+out, _ = run(colleague, confirmed=False)
 check(out == [colleague["content"]],
       "an internal colleague send does not suppress the person's reply")
 
@@ -154,8 +157,11 @@ check(out == [], "the HTTP tool name messages_reply is recognised the same way")
 state["row"] = "comm-send"
 
 source = open(path).read()
-check("metadata->>'source' = 'comm-send'" in source,
-      "confirmation is a committed comm-send row, not a prose heuristic")
+out, _ = run({"content": "Sent. Waiting on his pick.", "actions": [{
+    "name": "Bash", "input": {"command": "comm.sh send --channel telegram"}}]}, confirmed=True)
+check(out == [], "an answer sent from a shell suppresses the closing summary too")
+check("sn_core.turn_outcome" in source,
+      "the database says what was sent, not a prose heuristic")
 check("Answered on telegram" not in source,
       "production code does not classify closing-summary wording")
 PY

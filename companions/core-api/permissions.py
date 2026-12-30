@@ -244,16 +244,18 @@ def _role_has_permission(role: str, permission: str) -> bool:
 
 
 def _effective_role(principal: Principal) -> str:
-    """The actor role is authoritative; absence resolves to `user`."""
+    """The actor role is authoritative; absence resolves to `user`, except for a
+    guest account: a guest whose role was not written must not gain a user's rights."""
+    absent = "guest" if principal.role == "guest" else "user"
     if not principal.actor_id:
-        return "user"
+        return absent
     with cursor() as cur:
         cur.execute(
             "SELECT role FROM sn_core.actor_roles WHERE actor_id = %s",
             (principal.actor_id,),
         )
         row = cur.fetchone()
-    return row["role"] if row else "user"
+    return row["role"] if row else absent
 
 
 def _object_granted(axis: str, actor_id: str, object_id: str) -> bool:

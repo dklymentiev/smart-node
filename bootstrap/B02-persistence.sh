@@ -604,6 +604,10 @@ create_core_db() {
         log "creating role $PG_CORE_ROLE"
         psql_postgres -c "CREATE ROLE \"$PG_CORE_ROLE\" WITH LOGIN;"
     fi
+    # The account core-api works under while it serves one guest's turn: the
+    # schema's row policies hold it to that conversation. Nobody logs in as it.
+    pg_role_exists sn_turn || psql_postgres -c "CREATE ROLE sn_turn NOLOGIN;"
+    psql_postgres -c "GRANT sn_turn TO \"$PG_CORE_ROLE\";"
     # Core database. CREATE DATABASE cannot run inside a txn block, so it
     # is gated from the shell rather than a DO block.
     if pg_db_exists "$PG_CORE_DB"; then

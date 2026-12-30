@@ -52,10 +52,14 @@
     var filterActor = $('#filterActor');
     var typeSet = new Set();
     var actorSet = new Set();
+    var busy = false;
 
     function load() {
+      busy = true;
       var params = new URLSearchParams({ limit: '200' });
-      if (filterType && filterType.value) params.set('event_type', filterType.value);
+      var type = filterType ? filterType.value : '';
+      if (type.charAt(0) === '-') params.set('exclude_type', type.slice(1));   // "all but these"
+      else if (type) params.set('event_type', type);
       if (filterActor && filterActor.value) params.set('actor', filterActor.value);
       fetch('/api/events?' + params.toString(), { cache: 'no-store', headers: { 'Accept': 'application/json' } })
         .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
@@ -80,7 +84,7 @@
           }
           if ($('#rowCount')) $('#rowCount').textContent = rows.length;
           if ($('#lastRefresh')) $('#lastRefresh').textContent = fmtTs(new Date().toISOString());
-          if (filterType && filterType.options.length <= 1) {
+          if (filterType && filterType.options.length <= 2) {
             Array.from(typeSet).sort().forEach(function (t) {
               var o = document.createElement('option');
               o.value = t; o.textContent = t;
@@ -99,13 +103,14 @@
         .catch(function (err) {
           body.innerHTML = '<tr class="empty-row"><td colspan="5">Error: ' + esc(err.message) + '</td></tr>';
           liveDot(false);
-        });
+        })
+        .then(function () { busy = false; });
     }
 
     if (filterType) filterType.addEventListener('change', load);
     if (filterActor) filterActor.addEventListener('change', load);
     load();
-    setInterval(load, 30000);
+    setInterval(function () { if (!busy && !document.hidden) load(); }, 3000);
   }
 
   // ----------------------------------------------------------- /crons

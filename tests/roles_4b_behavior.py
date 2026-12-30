@@ -24,8 +24,8 @@ def query(sql, args=()):
 # reminders.read/write (super-admin, admin, user): 140 + 5, 294 + 12.
 # 147 since 1.15.0: internal.desks.tail.read (a chat's tail for its agent's
 # next turn, node service only)
-assert query("SELECT count(*) FROM sn_config.permissions") == 147
-assert query("SELECT count(*) FROM sn_config.role_permissions") == 306
+assert query("SELECT count(*) FROM sn_config.permissions") == 151      # guest_links and announcements brought two each
+assert query("SELECT count(*) FROM sn_config.role_permissions") == 315
 assert query("SELECT count(*) FROM sn_config.permissions WHERE name IN ('knowledge.read', 'knowledge.write', 'projects.read', 'projects.write', 'projects.members.write', 'projects.reprovision', 'projects.archive', 'users.read', 'messages.read', 'messages.send', 'desks.read', 'attachments.read') AND object_axis = 'none'") == 12
 assert query("SELECT count(*) FROM sn_core.actor_roles WHERE role='super-admin'") == 1
 assert query("SELECT count(*) FROM sn_config.capability_default_role") == 2

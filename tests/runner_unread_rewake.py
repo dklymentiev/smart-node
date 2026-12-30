@@ -64,7 +64,8 @@ def age(seconds=70, handed_only=False):
     sql("UPDATE sn_core.message_state SET handed_at = handed_at - make_interval(secs => %s) "
         "WHERE handed_at IS NOT NULL", (seconds,))
     if not handed_only:
-        sql("UPDATE sn_core.agent_runtime SET updated_at = updated_at - make_interval(secs => %s)", (seconds,))
+        sql("SET session_replication_role = replica; "       # past the trigger that stamps it
+            "UPDATE sn_core.agent_wakes SET updated_at = updated_at - make_interval(secs => %s)", (seconds,))
 
 
 launched, events, final_texts, wakes = [], [], [], []
@@ -98,6 +99,10 @@ async def pending(_c):
     return agents_with_pending_work()["agents"]
 
 
+async def no_chats(_c):
+    return set()
+
+
 async def nobody_busy(_c):
     return 0
 
@@ -108,11 +113,12 @@ async def fake_launch(agent, ref, _flag=None, _wake=None, _withhold=None, handed
     if done["claimed"]:
         launched.append(list(handed or []))
         agent_runtime_action(agent, RuntimeAction(action="release"))
-        mod._turn_over(agent)
+        mod._turn_over((agent, "*"))
 
 
 real_launch = mod._launch
 mod._pending, mod._busy_count, mod._launch = pending, nobody_busy, fake_launch
+mod._chats_in_progress = no_chats
 mod._http = lambda: Http()
 mod._service_headers = lambda: {}
 mod.DRY_RUN = False
@@ -183,7 +189,7 @@ answered(m4)
 # ---- The real _launch from here: what a wake's outcome does to the message.
 
 
-async def runtime(_c, agent, action, **kw):
+async def runtime(_c, agent, action, talk=None, **kw):
     return agent_runtime_action(agent, RuntimeAction(action=action, **kw))
 
 
@@ -191,15 +197,10 @@ async def inbox_state(_c, _agent):
     return set(), None
 
 
-async def owed_answers(_c, _agent):
-    return set(owed["ids"])
-
-
 async def nothing(*_a, **_k):
     return None
 
-owed = {"ids": []}
-mod._runtime, mod._inbox_state, mod._owed_answers = runtime, inbox_state, owed_answers
+mod._runtime, mod._inbox_state = runtime, inbox_state
 mod._emit_woken = mod._waking_sender = mod.refresh_turn_ceiling = nothing
 mod._close_what_woke_it = mod._check_budget_warnings = nothing
 
@@ -208,7 +209,7 @@ async def emit(_c, event_type, *_a, **_k):
     events.append(event_type)
 mod._emit = emit
 mod._agent_delegation_headers = lambda _agent: {}
-mod.runner_call_timeout = lambda: 10.0
+mod.runner_call_timeout = mod.turn_ceiling = lambda: 10.0
 mod._launch = real_launch
 
 
@@ -238,7 +239,7 @@ check(due_after == [[m5]] and "unhandled" not in tagged[0],
       "(handed_count=%s, tags=%s, due=%s)" % (tagged[1], tagged[0], due_after))
 # A failed wake is never a verdict on the agent, and its pause grows up to a ceiling.
 check(events.count("agent.broken") == 0, "failed wakes never mark the agent broken")
-check(mod._retry_after["hazel"] - mod._time.monotonic() > mod.WAKE_RETRY_BACKOFF,
+check(mod._retry_after["hazel", "*"] - mod._time.monotonic() > mod.WAKE_RETRY_BACKOFF,
       "the pause before the next try has grown")
 answered(m5)
 sql("UPDATE sn_core.agent_runtime SET status = 'free'")
@@ -270,20 +271,19 @@ mod._wake_failures.clear()
 # A turn whose CLI result was empty has no answer: brin returns its working notes
 # as content and an empty final_answer. They are not the answer to anyone.
 m6 = mail()
-owed["ids"] = [m6]
 NOTES = "I need to check an internal constraint before replying."
 gateway.update(status=200, body={"content": NOTES, "final_answer": ""})
 del final_texts[:]
 launch_due()
-check(final_texts == [], "working text is not posted as a wake's answer (posted: %r)" % (final_texts,))
+# core-api hears that the turn ended with no words of its own
+check(final_texts == [""], "working text is not posted as a wake's answer (posted: %r)" % (final_texts,))
 
 # And the real answer still is.
 answered(m6)
 m8 = mail()
-owed["ids"] = [m8]
 gateway.update(status=200, body={"content": "The answer.", "final_answer": "The answer."})
 launch_due()
-check(final_texts == ["The answer."], "a wake's final answer is posted as its answer (posted: %r)" % (final_texts,))
+check(final_texts == ["", "The answer."], "a wake's final answer is posted as its answer (posted: %r)" % (final_texts,))
 
 print()
 print("PASS" if not fails else "FAIL (%d)" % len(fails))

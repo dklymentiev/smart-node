@@ -198,15 +198,25 @@ test('an agent is named by one rule', () => {
 test('a label is worded by its state and what it is on', () => {
   const words = new Function(`
     function doingWords(s) { return 'doing ' + s; }
+    const meIdentity = { debug: false };
     ${src.match(/^const LIVE_STATE_WORDS = [\s\S]*?\};$/m)[0]}
+    ${src.match(/^const LONGER = .*$/m)[0]}
+    ${src.match(/^const LONGER_WHY = [\s\S]*?\};$/m)[0]}
     ${extract('liveLabelWords')}
-    return liveLabelWords;`)();
+    return Object.assign(liveLabelWords, { debug: (on) => { meIdentity.debug = on; } });`)();
   assert.equal(words('working'), 'Thinking');
   assert.equal(words('writing'), 'Writing the answer');
   assert.equal(words('compacting'), 'Compacting context');
   assert.equal(words('thinking: the 5th: free?'), 'Thinking: the 5th: free?');
   assert.equal(words('thinking-after: Warehouse'), 'Thinking over: doing Warehouse');
-  assert.equal(words('no-liveness: 10:20'), 'No sign of life since 10:20');
+  // whatever holds the answer up reads the same; which one it is, only in debug mode
+  for (const s of ['waiting', 'reconnecting', 'node-unavailable']) {
+    assert.equal(words(s), 'Taking a little longer than usual');
+  }
+  words.debug(true);
+  assert.match(words('waiting'), /free process/);
+  assert.match(words('node-unavailable'), /node is not answering/);
+  words.debug(false);
   assert.equal(words('working: Bash: ls'), 'doing Bash: ls');
   assert.equal(words('something new'), 'something new');
   assert.doesNotMatch(extract('liveLabelWords'), /slice\(\d+\)/);

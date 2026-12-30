@@ -105,7 +105,7 @@ def chat(db):
         agents.agent_runtime_action(agent, agents.RuntimeAction(action="release"))
 
     def history():
-        hist = desk_history(desk, SimpleNamespace(tenant_id=tenant))["messages"]
+        hist = desk_history(desk, SimpleNamespace(tenant_id=tenant, role="user", actor_id=None))["messages"]
         return [m for m in hist if m["role"] == "user"]
 
     def readers():

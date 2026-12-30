@@ -958,13 +958,14 @@ USAGE_PS
     cat > "$usage_tmp" <<'USAGE'
 ## messaging -- colleagues and your inbox
 
-Seven tools: send_message, inbox_read, inbox_reply, inbox_dismiss, chat_history, message_search, recall.
+Seven tools: send_message, inbox_read, inbox_reply, inbox_dismiss, chat_history, message_search, recall. In a turn for a chat inbox_read, inbox_reply and inbox_dismiss are not there: the messages of that turn are already in front of you, and what you write at the end of it is your answer.
 
 What the tool descriptions do not say:
 - Looking for something you do not have in front of you (a list, a decision, a promise, a person, a document): call recall(q) FIRST. It searches your tasks, your conversations and your memory at once; if more than one could be what was meant, say so and ask which. Documents it does not search.
+- Ask a colleague with send_message, also from a chat: it is internal mail, the person in the chat does not see it, and the answer wakes you. @name in a chat brings the colleague into it in front of everyone: only when your supervisor or the owner allowed it.
 - Answer a colleague's message with inbox_reply on it; the node puts your answer where whoever asked is waiting. Never write into a chat that is not yours.
 - A message from your own slug that carries an origin is a person waiting on your own line (a call): answer it with inbox_reply the same way.
-- An answer listed under to_relay is one you asked for on someone's behalf: send it to that origin in your own words, then dismiss it.
+- A colleague's answer to what you asked for somebody wakes you: write the answer for that person, the node sends it to them.
 - A request to do something is finished by doing it and saying so in the same thread.
 - Thanks and acknowledgements: dismiss them, never answer, so no courtesy loop forms.
 - Never narrate checking your inbox or name a tool to a person.

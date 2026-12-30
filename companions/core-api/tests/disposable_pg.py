@@ -9,6 +9,8 @@ removed afterwards; nothing outside that directory is touched.
 
 from __future__ import annotations
 
+import contextvars
+import dataclasses
 import glob
 import os
 import shutil
@@ -127,3 +129,26 @@ def principals(sql):
                                role="agent", actor_id="component:perminstaller",
                                actor_kind="component", strength="proved"),
     }
+
+
+_named = contextvars.ContextVar("wake", default=None)
+
+
+def signed_in(app, who):
+    """The app with who() as its caller, and the wake their turn names, as auth.py reads it.
+    By a context variable: some routes call get_principal themselves, with no request."""
+    import auth
+    import db
+    from psycopg2.errors import InsufficientPrivilege
+
+    def caller():
+        db.turn_is_of(who().username)
+        return dataclasses.replace(who(), turn_wake=_named.get())
+    app.dependency_overrides[auth.get_principal] = caller
+    app.add_exception_handler(InsufficientPrivilege, db.outside_the_turn)
+    held = db.TurnOfRequest(app)
+
+    async def turn(scope, receive, send):
+        _named.set(dict(scope.get("headers") or []).get(b"x-sn-turn-wake", b"").decode() or None)
+        await held(scope, receive, send)
+    return turn

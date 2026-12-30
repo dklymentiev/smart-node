@@ -24,9 +24,11 @@ from core.catalog_tools import CatalogTools, normalise_tool_calls
 from core.attachment_delivery import content_for_agent
 from core.chat_record import desk_of
 from core.service_proof import service_headers as _service_headers
+from core.trust import sees_all
 from services.ledger_service import build_ledger_sections
 from models.actions import DirectAgent, ReinWorkflow
 from models.memory import SmartSearchRequest, SmartSearchResult, MemoryContextResult
+from core.tls import TLS
 
 logger = logging.getLogger("brin.executor")
 
@@ -37,50 +39,21 @@ DEFAULT_MODEL = "sonnet"
 CORE_API_URL = os.environ.get("CORE_API_URL", "")
 MAX_TOOL_ROUNDS = int(os.environ.get("SN_MAX_TOOL_ROUNDS", "12") or 12)
 
-# Action-claim guard: phrases that assert a delegation/forward was or will be done.
-# If the model emits one of these but did NOT actually call send-message this turn,
-# the guard re-prompts it once to act-or-retract (kills "I'll forward it to a
-# colleague" lies).
-_SEND_CLAIM_HINTS = (
-    "i'll forward", "i will forward", "forward your request", "forwarded your request",
-    "i'll ask", "i will ask", "i'll send", "i'll check with", "i have sent", "request sent",
-)
-_SEND_GUARD_REPROMPT = (
-    "[SYSTEM CHECK] Your verified tool record for this turn shows you did NOT send "
-    "a message (send-message / messages_send). But your reply claims you forwarded / "
-    "will forward / asked a colleague. You cannot claim an action you did not perform. "
-    "Do ONE of these NOW: (a) actually send it with your message tool this turn, then "
-    "say it is sent; or "
-    "(b) rewrite your reply so it makes no such claim (ask the person what they need, "
-    "or just answer). Do it now."
-)
-
-# a background turn woken by a colleague's message must end in an answer
-# to that colleague. On 2026-09-25 HTTP-model agent read web-agent's question and answered it in
-# plain text, and later spent two whole turns hunting for
-# task comments she had no tool to read, hit the round cap, and said nothing. Both
-# times the text went into a background thread nobody reads, the messages stayed
-# new, and the asker told the owner "she is silent". Her prompt already said "if
-# you lack a capability, say so and hand it back"; the loop gave her no budget to
-# see and no way out, so the loop now does.
+# A background turn that hunts for something it cannot get used to hit the round cap and say
+# nothing (2026-09-25): it is told how much is left, and in the last round it can only answer.
+# Its last text is the answer; core-api knows whom it goes to (final_text).
 _REPLY_TOOLS = ("messages_reply", "messages_send", "send-message", "messages_dismiss")
+# What an agent writes to a colleague carries the trust of its turn.
+_TRUST_STAMPED = ("messages_reply", "messages_send", "send-message")
 _BUDGET_WARN_LEFT = 2
 _BUDGET_NOTE = (
     "[SYSTEM] %d tool rounds left in this turn. If you cannot get what you need, "
-    "answer the sender now with messages_reply: say what you could not do and why."
+    "write your answer now: say what you could not do and why."
 )
 _LAST_ROUND_NOTE = (
-    "[SYSTEM] Last round of this turn. Only answering is possible now: reply to the "
-    "message you were woken for with messages_reply, with what you have."
+    "[SYSTEM] Last round of this turn. Only answering is possible now: write your answer "
+    "with what you have."
 )
-_BACKGROUND_TEXT_REPROMPT = (
-    "[SYSTEM CHECK] This is a background turn: nobody reads the text you just wrote. "
-    "If it answers a message, send it now with messages_reply(<that message id>, "
-    "<your answer>). If nothing needs an answer, close the message with messages_dismiss."
-)
-# runner-<slug>-<highest pending message id>-<seq> (brin/runner.py); a slug may
-# itself contain dashes, so the two numbers are read from the end.
-_RUNNER_REF = re.compile(r"^runner-.+-(\d+)-(\d+)$")
 
 # Session statuses that are permanently closed and must never be restarted or reused.
 # Written as an explicit positive set so that any new terminal status must be added
@@ -95,7 +68,7 @@ def turn_withholds(conversation, asked):
     among them, came along with a person's message (2026-10-31). What waits there
     gets a wake of its own."""
     if desk_of(conversation):
-        return ["mcp__messaging__inbox_read", "mcp__messaging__inbox_dismiss"]
+        return ["mcp__messaging__inbox_read", "mcp__messaging__inbox_reply", "mcp__messaging__inbox_dismiss"]
     return asked
 
 
@@ -111,8 +84,8 @@ _BACKGROUND_CHANNELS = ("system", "internal")
 def _send_origin(tool: str, channel, conversation_id):
     """Where a question passed to a colleague came from, or None.
 
-    The origin is what lets the colleague's answer be relayed back to the
-    conversation that asked (inbox to_relay). Only background turns are named,
+    The origin is what lets the colleague's answer wake the agent for the
+    conversation that asked. Only background turns are named,
     and everything else is a turn a person waits on: the Studio posts desk
     chat to brin with NO channel at all, so requiring one (6e09a01) stamped
     nothing on the desk path, the one the owner uses; seen on sn-4680, where
@@ -125,27 +98,105 @@ def _send_origin(tool: str, channel, conversation_id):
     return {"channel": channel or "internal", "conversation": conversation_id}
 
 
-# How agents call each other in a chat (owner's decision, 2026-11-26): with
-# @name in what they write there, as people in a group chat do. The node calls
-# that colleague into the chat and its answer comes back there, so the person
-# sees the question and the answer. A question mailed with send_message is shown
-# too, but @name is the way the chat is told about. No agent is named: a node
-# names its own (code review, 2026-11-27).
+# How agents ask each other from a chat (owner's decision, 2026-12-23): by internal
+# mail, which the people in the chat do not see. @name brings a colleague into the
+# chat, where everybody reads both: with a supervisor's permission. No agent is
+# named: a node names its own (code review, 2026-11-27).
 CHAT_AT_RULE = (
-    "[In this chat, ask a colleague by writing @ and their name in your answer: "
-    "the node calls them here, and everyone in the chat sees the question and the "
-    "answer. send_message to a colleague from here does the same. Write @name only "
-    "when you call someone.]\n\n")
+    "[To ask a colleague something, use send_message: it is internal mail, nobody in "
+    "this chat sees the question or the answer, and the answer wakes you to go on here. "
+    "The person who waits is told that you are checking. "
+    "Never write to a colleague in the text of the chat. @ and a name brings that "
+    "colleague into this chat, where everyone sees all you both write: only when your "
+    "supervisor or the owner of this node allowed it, for example to settle a conflict.]\n\n")
 
 # How to show something in a Studio chat instead of describing it:
 # the Studio draws a ```sn-object``` block; a task or an approval is named by
 # its id only and the Studio reads the rest from the node.
-CHAT_OBJECT_RULE = (
-    "[To show a table, a video, a Google document, a picture, a task or an approval "
-    "here, put a block ```sn-object with one JSON object: {\"type\":\"table\",\"columns\":[...],"
-    "\"rows\":[[...]]}, {\"type\":\"video\",\"url\":...}, {\"type\":\"page\",\"url\":...}, "
-    "{\"type\":\"image\",\"url\":...}, {\"type\":\"task\",\"id\":N} or "
-    "{\"type\":\"approval\",\"request_id\":...}. The chat draws it.]\n\n")
+#
+# An approval card is drawn from sn_core.approvals, which only the HITL
+# companion's delivery worker fills. On a node without the companion every
+# card an agent put in read "Not available", so there the agent is not told
+# about the card and gives the link ask_human returned. The companion's MCP
+# server is the mark that it is installed (companions/hitl.sh, MCP_DST).
+HITL_COMPANION_MCP = "/opt/smart-node/hitl/mcp_hitl.py"
+
+
+def chat_object_rule(approvals: bool | None = None) -> str:
+    """The chat turn's rule for sn-object blocks. ``approvals`` defaults to
+    whether this node can draw an approval card."""
+    if approvals is None:
+        approvals = os.path.exists(HITL_COMPANION_MCP)
+    if approvals:
+        return (
+            "[To show a table, a video, a Google document, a picture, a task or an approval "
+            "here, put a block ```sn-object with one JSON object: {\"type\":\"table\",\"columns\":[...],"
+            "\"rows\":[[...]]}, {\"type\":\"video\",\"url\":...}, {\"type\":\"page\",\"url\":...}, "
+            "{\"type\":\"image\",\"url\":...}, {\"type\":\"task\",\"id\":N} or "
+            "{\"type\":\"approval\",\"request_id\":...}. The chat draws it. "
+            "A picture file of yours is shown with show_picture, which returns the block; "
+            "a path on disk in a block shows nothing.]\n\n")
+    return (
+        "[To show a table, a video, a Google document, a picture or a task "
+        "here, put a block ```sn-object with one JSON object: {\"type\":\"table\",\"columns\":[...],"
+        "\"rows\":[[...]]}, {\"type\":\"video\",\"url\":...}, {\"type\":\"page\",\"url\":...}, "
+        "{\"type\":\"image\",\"url\":...} or {\"type\":\"task\",\"id\":N}. The chat draws it. "
+        "A question you asked a person with ask_human is shown by the link it returned.]\n\n")
+
+
+# The gateway's rate limiter refuses in its middleware, before the message is stored, with this
+# body. That refusal is safe to send again; any other 429 is not ours to repeat.
+GATEWAY_RATE_LIMIT_DETAIL = "Rate limit exceeded"
+GATEWAY_RATE_LIMIT_RETRIES = int(os.getenv("BRIN_GATEWAY_429_RETRIES", "4"))
+
+
+def gateway_rate_limited(r) -> bool:
+    """True when the gateway's limiter refused the call (nothing was stored)."""
+    if r.status_code != 429:
+        return False
+    try:
+        return (r.json() or {}).get("detail") == GATEWAY_RATE_LIMIT_DETAIL
+    except Exception:
+        return False
+
+
+def rate_limit_delay(r, attempt: int) -> float:
+    """Seconds before the next try: the gateway's Retry-After, at least an exponential step."""
+    try:
+        after = float(r.headers.get("Retry-After") or 0)
+    except ValueError:
+        after = 0.0
+    return min(max(after, 0.5 * (2 ** attempt)), 8.0)
+
+
+class GatewayRateLimitedError(RuntimeError):
+    """The gateway kept refusing with its rate limit after every retry."""
+
+
+class TurnFailedError(RuntimeError):
+    """The turn did not produce an answer. acted: it had already called a tool, so
+    nobody may run it again by themselves."""
+
+    def __init__(self, why: str, acted: bool = False):
+        super().__init__(why)
+        self.acted = acted
+
+
+#: How long a gateway that does not accept a connection is waited for (its restart).
+GATEWAY_BACK_S = float(os.environ.get("BRIN_GATEWAY_BACK_S", "60"))
+
+
+async def post_when_up(client, url: str, json: dict):
+    """POST to the gateway; a refused connection is tried again until it is back. Nothing
+    was sent on such a connection, so nothing can run twice. Any later loss is raised."""
+    until = time.monotonic() + GATEWAY_BACK_S
+    while True:
+        try:
+            return await client.post(url, json=json)
+        except httpx.ConnectError:
+            if time.monotonic() >= until:
+                raise
+            await asyncio.sleep(1)
 
 
 class GatewayWorkingError(Exception):
@@ -282,6 +333,7 @@ class Executor:
         wake_desk: str = None,
         bus_message_id: int = None,
         chat_tail: str = None,
+        trust: str = "full",
     ) -> AsyncIterator[str]:
         """Send message to a single specialist via AI Gateway.
 
@@ -314,14 +366,17 @@ class Executor:
         # What the turn is given in a chat besides the person's words:
         # what arrived since the agent last saw it, and how to call a
         # colleague there. Every way of running the turn gets it.
-        chat_prefix = (CHAT_AT_RULE + CHAT_OBJECT_RULE if desk_of(conversation_id) else "") + (chat_tail or "")
+        # A guest sees plain text only: told how to draw a table, an agent put a broken
+        # block into a guest's chat (2026-12-24).
+        objects = chat_object_rule() if trust != "minimal" else ""
+        chat_prefix = (CHAT_AT_RULE + objects if desk_of(conversation_id) else "") + (chat_tail or "")
 
         if _default_agent:
             tool_answer = await self._maybe_run_tool_loop(
                 _default_agent, action.message, chat_prefix=chat_prefix, workspace=workspace,
                 conversation_id=conversation_id, channel=channel,
                 person_identity=person_identity,
-                artifacts=artifacts,
+                artifacts=artifacts, trust=trust,
             )
             if tool_answer is not None:
                 artifacts.ended_in_brin = True
@@ -331,13 +386,14 @@ class Executor:
         session_id = await self._get_or_create_session(
             action.specialist_id, system_prompt, model, agent_slug=_default_agent,
             conversation_id=conversation_id, channel=channel, tools=tools, answer_ids=answer_ids,
-            wake_desk=wake_desk,
+            wake_desk=wake_desk, trust=trust,
         )
 
         # Memory enrichment (if enabled)
         message_to_send = action.message
         mem_cfg = self.tools_config.get_memory()
-        if mem_cfg.enabled and mem_cfg.mode == "auto-inject" and self.memory_service:
+        # memory is one store for everybody the agent works with
+        if mem_cfg.enabled and mem_cfg.mode == "auto-inject" and self.memory_service and sees_all(trust):
             memory_ctx = await self._enrich_with_memory(action.message, workspace=workspace,
                                                       artifacts=artifacts)
             if memory_ctx and memory_ctx.context:
@@ -354,7 +410,10 @@ class Executor:
         _thread = conversation_id if desk_of(conversation_id) else None
         _thread_channel = "web-chat" if _thread else None
 
-        if principal:
+        # At minimal trust the name is only what the sender says: a letter with the
+        # owner's address in From was introduced as the owner, "authenticated", with the
+        # owner's messages under it.
+        if principal and trust != "minimal":
             _cp = await self._caller_identity_prefix(principal)
             _xc = await self._cross_channel_block(
                 principal, agent_slug=_default_agent,
@@ -373,7 +432,7 @@ class Executor:
             _ledger = await build_ledger_sections(
                 _default_agent, person_identity,
                 thread=_thread, thread_channel=_thread_channel,
-                with_mail=not tools)   # a chat wake (tools withheld) lists no other mail
+                with_mail=not tools, trust=trust)   # a chat wake (tools withheld) lists no other mail
             if _ledger:
                 message_to_send = _ledger + message_to_send
 
@@ -395,7 +454,7 @@ class Executor:
             return await self._get_or_create_session(
                 action.specialist_id, system_prompt, model, agent_slug=_default_agent,
                 conversation_id=conversation_id, channel=channel, tools=tools, answer_ids=answer_ids,
-            wake_desk=wake_desk,
+            wake_desk=wake_desk, trust=trust,
             )
 
         # The streaming twin is not covered: it posts to a session-scoped
@@ -403,7 +462,7 @@ class Executor:
         # retired session through it. Wiring a retry there would be dead code.
         if stream:
             async for chunk in self._stream_response(session_id, message_to_send,
-                                                     raw_content=_raw):
+                                                     raw_content=_raw, trust=trust):
                 yield chunk
         else:
             try:
@@ -411,14 +470,14 @@ class Executor:
                                                    raw_content=_raw, artifacts=artifacts,
                                                    client_turn_id=client_turn_id,
                                                    wait_seconds=wait_seconds,
-                                                   bus_message_id=bus_message_id)
+                                                   bus_message_id=bus_message_id, trust=trust)
             except SessionResetError:
                 session_id = await _resolve_clean_session()
                 result = await self._chat_response(session_id, message_to_send,
                                                    raw_content=_raw, artifacts=artifacts,
                                                    client_turn_id=client_turn_id,
                                                    wait_seconds=wait_seconds,
-                                                   bus_message_id=bus_message_id)
+                                                   bus_message_id=bus_message_id, trust=trust)
             # COMMAND: extraction + execution (when allowed)
             if action.allow_commands:
                 result = await self._process_commands(result)
@@ -439,7 +498,7 @@ class Executor:
         if not ident:
             return ""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
                 r = await client.get(
                     f"{CORE_API_URL}/api/users/resolve-identity",
                     headers=_service_headers(),
@@ -477,7 +536,7 @@ class Executor:
             logger.warning("cross-channel history: no agent_slug, skipping")
             return ""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
                 _params = {"identity": ident, "agent": agent_slug, "limit": 10}
                 if thread and thread_channel:
                     _params["thread"] = thread
@@ -550,7 +609,8 @@ class Executor:
                               artifacts: Optional[TurnArtifacts] = None,
                               client_turn_id: str = None,
                               wait_seconds: float = None,
-                              bus_message_id: int = None) -> str:
+                              bus_message_id: int = None,
+                              trust: str = "full") -> str:
         """Non-streaming: POST /messages (session-first v3), return full content.
 
         message is the enriched form (with caller identity, cross-channel
@@ -567,7 +627,7 @@ class Executor:
             session_id, message[:80],
             extra={"action": "gateway_chat_start"},
         )
-        body: dict = {"role": "user", "content": message}
+        body: dict = {"role": "user", "content": message, "trust": trust}
         if raw_content is not None:
             body["raw_content"] = raw_content
         if client_turn_id:
@@ -580,8 +640,24 @@ class Executor:
         if wait_seconds is not None:
             body["wait_seconds"] = wait_seconds
             timeout = max(timeout, float(wait_seconds) + 60)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            r = await client.post(url, json=body)
+        async with httpx.AsyncClient(verify=TLS, timeout=timeout) as client:
+            # A room of guests can empty the gateway's bucket for a moment. Its refusal
+            # stores nothing, so wait and send again instead of answering the guest
+            # "could not answer" (up to 71% of replies were lost that way).
+            for attempt in range(GATEWAY_RATE_LIMIT_RETRIES + 1):
+                r = await post_when_up(client, url, body)
+                if not gateway_rate_limited(r):
+                    break
+                if attempt == GATEWAY_RATE_LIMIT_RETRIES:
+                    logger.warning(
+                        "Gateway rate limit persisted after %s retries session=%s",
+                        attempt, session_id, extra={"action": "gateway_rate_limited_final"})
+                    raise GatewayRateLimitedError("gateway rate limit after %s retries" % attempt)
+                delay = rate_limit_delay(r, attempt)
+                logger.info(
+                    "Gateway rate limit session=%s: retry %s in %.1fs",
+                    session_id, attempt + 1, delay, extra={"action": "gateway_rate_limited_retry"})
+                await asyncio.sleep(delay)
             duration_ms = round((time.time() - start) * 1000, 1)
             if r.status_code == 202:
                 # 202 means the gateway's sync window expired and the turn
@@ -694,8 +770,14 @@ class Executor:
                 # with the reason and writes NO outbound row. It was never
                 # reached. The detail stays in the exception (log and row), not in
                 # anything a customer can receive.
-                raise RuntimeError(
-                    "gateway returned %s on chat" % r.status_code)
+                try:
+                    detail = r.json().get("detail")
+                except Exception:
+                    detail = None
+                detail = detail if isinstance(detail, dict) else {}
+                raise TurnFailedError("gateway returned %s on chat: %s"
+                                      % (r.status_code, str(detail.get("reason") or "")[:200]),
+                                      acted=bool(detail.get("acted")))
             data = r.json()
             if data.get("cancelled"):
                 raise QueuedTurnCancelledError()
@@ -724,7 +806,8 @@ class Executor:
                     str(data.get("failed"))[:300],
                     extra={"action": "gateway_chat_failed", "duration_ms": duration_ms},
                 )
-                raise RuntimeError("gateway turn failed: %s" % str(data.get("failed"))[:300])
+                raise TurnFailedError("gateway turn failed: %s" % str(data.get("failed"))[:300],
+                                      acted=bool(response.get("tool_calls")))
             artifacts.actions = response.get("tool_calls") or []
             # Missing final-answer metadata is not permission to expose the
             # full CLI turn. External dispatch requires this explicit field.
@@ -749,7 +832,8 @@ class Executor:
             return content
 
     async def _stream_response(self, session_id: str, message: str,
-                               raw_content: str = None) -> AsyncIterator[str]:
+                               raw_content: str = None,
+                               trust: str = "full") -> AsyncIterator[str]:
         """Streaming: POST /chat/stream, yield SSE chunks.
 
         Gateway CLI provider sends SSE events in Python dict format (single quotes).
@@ -759,10 +843,10 @@ class Executor:
         """
         import ast
 
-        body: dict = {"content": message}
+        body: dict = {"content": message, "trust": trust}
         if raw_content is not None:
             body["raw_content"] = raw_content
-        async with httpx.AsyncClient(timeout=gateway_call_timeout()) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=gateway_call_timeout()) as client:
             async with client.stream(
                 "POST",
                 f"{GATEWAY_URL}/api/v1/sessions/{session_id}/chat/stream",
@@ -884,7 +968,7 @@ class Executor:
         self, specialist_id: str, system_prompt: str, model: str,
         agent_slug: str = None, conversation_id: str = None,
         channel: str = None, tools: list = None, answer_ids: list = None,
-        wake_desk: str = None,
+        wake_desk: str = None, trust: str = "full",
     ) -> str:
         """Get an existing Gateway session or create a new one.
 
@@ -911,7 +995,7 @@ class Executor:
         agent_model = (await self._agent_runtime(agent_slug))[0] if agent_slug else None
         if cache_key in self._sessions:
             sid = self._sessions[cache_key]
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
                 try:
                     r = await client.get(
                         f"{GATEWAY_URL}/api/v1/sessions/{sid}/info"
@@ -978,7 +1062,7 @@ class Executor:
         # conversation's existing session up in the gateway DB and reuse/resume it.
         if convo_key:
             try:
-                async with httpx.AsyncClient(timeout=30.0) as client:
+                async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
                     lr = await client.get(
                         f"{GATEWAY_URL}/api/v1/sessions/v2",
                         params={"tenant_id": 1, "conversation": convo_key, "limit": 10},
@@ -1028,7 +1112,7 @@ class Executor:
                 "agent_slug": agent_slug,
                 "metadata": {
                     "caller": "brin", "specialist": specialist_id,
-                    "conversation": convo_key, "session_type": _session_type,
+                    "conversation": convo_key, "session_type": _session_type, "trust": trust,
                     # Tools this one session goes without (a chat wake withholds
                     # the inbox); the gateway passes them as --disallowedTools.
                     **({"withhold_tools": list(tools)} if tools else {}),
@@ -1050,7 +1134,7 @@ class Executor:
                 "system_prompt": system_prompt,
                 "metadata": {
                     "caller": "brin", "specialist": specialist_id,
-                    "conversation": convo_key, "session_type": _session_type,
+                    "conversation": convo_key, "session_type": _session_type, "trust": trust,
                 },
             }
             logger.info(
@@ -1058,8 +1142,12 @@ class Executor:
                 specialist_id, model, _session_type,
                 extra={"action": "session_create"},
             )
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(f"{GATEWAY_URL}/api/v1/sessions/v2", json=payload)
+        async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
+            r = await post_when_up(client, f"{GATEWAY_URL}/api/v1/sessions/v2", payload)
+            if r.status_code == 409:
+                detail = r.json().get("detail")
+                if isinstance(detail, dict) and detail.get("error") == "agent_stopped":
+                    raise AgentStoppedError(detail.get("agent"), detail.get("reason"))
             r.raise_for_status()
             session_id = r.json()["session_id"]
             self._sessions[cache_key] = session_id
@@ -1071,7 +1159,7 @@ class Executor:
         self, agent_slug: str, message: str, chat_prefix: str = "", workspace: str = None,
         conversation_id: str = None, channel: str = None,
         person_identity: str = None,
-        artifacts: Optional[TurnArtifacts] = None,
+        artifacts: Optional[TurnArtifacts] = None, trust: str = "full",
     ) -> Optional[str]:
         """Run the in-brin catalog tool loop for a bound agent.
 
@@ -1082,7 +1170,7 @@ class Executor:
         """
         artifacts = artifacts if artifacts is not None else TurnArtifacts()
         try:
-            ct = await CatalogTools.load(agent_slug)
+            ct = await CatalogTools.load(agent_slug, trust=trust, conversation=conversation_id)
         except Exception as e:
             logger.warning("catalog tools load failed for %s: %s; normal path",
                            agent_slug, e)
@@ -1115,7 +1203,7 @@ class Executor:
         # Memory and dispatched actions belong to this turn's response.
         user_text = message
         mem_cfg = self.tools_config.get_memory()
-        if mem_cfg.enabled and mem_cfg.mode == "auto-inject" and self.memory_service:
+        if mem_cfg.enabled and mem_cfg.mode == "auto-inject" and self.memory_service and sees_all(trust):
             mem = await self._enrich_with_memory(message, workspace=workspace,
                                                  artifacts=artifacts)
             if mem and mem.context:
@@ -1128,19 +1216,29 @@ class Executor:
         # this orchestrated path brin owns the loop, so the snapshot is fresh per
         # turn; it lets the model act on pending colleague mail / see recent tool
         # state without a separate fetch tool call. Best-effort (empty on error).
-        _ledger = await build_ledger_sections(agent_slug, person_identity)
+        _ledger = await build_ledger_sections(agent_slug, person_identity, trust=trust)
         if _ledger:
             user_text = _ledger + user_text
 
         # Conversation history loaded fresh from the gateway persisted store
         # (single source of truth; survives brin restarts).
         history = await self._load_persisted_history(conversation_id) if conversation_id else []
-        history.append({"role": "user", "content": user_text})
+
+        # An HTTP multimodal provider (Gemini today) cannot run a bash tool
+        # mid-turn to fetch an attachment: it has to receive the bytes in the
+        # request body. Resolve trailing [attachment: ...] handles here --
+        # content_for_agent returns an OpenAI-shape list of parts when there
+        # is something to inline, otherwise the enriched string as-is. The
+        # claude-cli path keeps its text-only retrieval instruction, see the
+        # _chat_response branch.
+        provider = (model or "").split("/", 1)[0].lower() if model else ""
+        user_content = await content_for_agent(
+            user_text, provider=provider, agent_slug=agent_slug,
+        )
+        history.append({"role": "user", "content": user_content})
 
         turn_tools = []  # ground-truth record of tools actually dispatched this turn
-        guard_fired = False  # action-claim guard fires at most once
         background = channel in _BACKGROUND_CHANNELS
-        text_guard_fired = False  # background-text guard fires at most once
         for round_num in range(MAX_TOOL_ROUNDS + 1):
             round_specs = specs
             if background and round_num == MAX_TOOL_ROUNDS:
@@ -1167,22 +1265,6 @@ class Executor:
             calls = normalise_tool_calls(raw_calls)
             if not calls:
                 answer = (data.get("content") or "").strip()
-                if not guard_fired and self._claims_unbacked_send(answer, turn_tools):
-                    guard_fired = True
-                    logger.info("action-claim guard fired for %s (claimed send, ran none)", agent_slug)
-                    history.append({"role": "user", "content": _SEND_GUARD_REPROMPT})
-                    continue
-                if background and not any(t[0] in _REPLY_TOOLS for t in turn_tools):
-                    pending = await self._unanswered(ct, agent_slug, conversation_id)
-                    if pending and not text_guard_fired and round_num < MAX_TOOL_ROUNDS:
-                        text_guard_fired = True
-                        logger.info("background-text guard fired for %s (answered in text, "
-                                    "%d message(s) unanswered)", agent_slug, len(pending))
-                        history.append({"role": "user", "content": _BACKGROUND_TEXT_REPROMPT})
-                        continue
-                    if pending:
-                        await self._answer_for_agent(ct, agent_slug, conversation_id, pending,
-                                                     "text_answer_not_sent", answer)
                 await self._persist_tool_truth(conversation_id, turn_tools)
                 # HTTP tools execute here: only the terminal, tool-free round
                 # is an answer, regardless of text in earlier rounds.
@@ -1193,13 +1275,17 @@ class Executor:
                 logger.info("tool call [round %d] %s(%s)", round_num, tc["name"],
                             json.dumps(tc["params"], ensure_ascii=False)[:200])
                 # A question passed to a colleague carries where it came from, so
-                # the answer is relayed back to that conversation (inbox to_relay).
+                # the answer wakes the agent for that conversation.
                 # messages_send is the api form of the messaging tool. A
                 # background turn stamps none: it would send the answer back into
                 # that background turn.
                 origin = _send_origin(tc["name"], channel, conversation_id)
                 if origin and isinstance(tc.get("params"), dict):
                     tc["params"].setdefault("origin", origin)
+                if tc["name"] in _TRUST_STAMPED and isinstance(tc.get("params"), dict):
+                    # the colleague may do no more than the one who asked (the
+                    # model's own word for it is not taken)
+                    tc["params"]["trust"] = trust
                 result = await ct.dispatch(tc["name"], tc["params"])
                 artifacts.actions.append({
                     "id": tc["id"], "name": tc["name"], "input": tc.get("params") or {},
@@ -1217,16 +1303,6 @@ class Executor:
                        MAX_TOOL_ROUNDS, agent_slug)
         await self._persist_tool_truth(conversation_id, turn_tools)
         used = ", ".join(dict.fromkeys(name for name, _p, _r in turn_tools)) or "none"
-        if background and not any(t[0] in _REPLY_TOOLS for t in turn_tools):
-            pending = await self._unanswered(ct, agent_slug, conversation_id)
-            if pending:
-                await self._answer_for_agent(
-                    ct, agent_slug, conversation_id, pending, "tool_rounds_exhausted",
-                    "[automatic note from the node] %s could not answer this in one turn: "
-                    "it used all %d tool rounds (tools: %s) without replying. If the answer "
-                    "depends on something outside this message, such as a task comment or a "
-                    "document, put that content into the message itself."
-                    % (agent_slug, MAX_TOOL_ROUNDS, used))
         answer = (
             "I used up this turn on tools without getting to an answer "
             f"({MAX_TOOL_ROUNDS} rounds, tools used: {used}). Ask me again and "
@@ -1239,78 +1315,9 @@ class Executor:
         # the empty bubble on its next read and the whole exchange vanished from
         # the chat while sitting intact on the message bus.
         await self._persist_answer(conversation_id, answer)
+        if background:      # a colleague is told; a person's channel tries once more
+            artifacts.final_answer = answer
         return answer
-
-    async def _unanswered(self, ct, agent_slug, conversation_id):
-        """Messages from colleagues this runner turn was woken for that are still
-        waiting: internal, inbound, status new, id up to the one in the turn's ref.
-        Empty for any turn that is not a runner wake, and on any error (the guard
-        must never break a turn)."""
-        m = _RUNNER_REF.match(conversation_id or "")
-        if not m:
-            return []
-        max_id = int(m.group(1))
-        try:
-            # An api tool answers "[HTTP <code>] <body>" (catalog_tools._dispatch_api).
-            raw = await ct.dispatch("messages_inbox", {"view": "new"})
-            if not str(raw).startswith("[HTTP 200]"):
-                logger.warning("unanswered check for %s: inbox answered %s",
-                               agent_slug, str(raw)[:120])
-                return []
-            inbox = json.loads(str(raw)[len("[HTTP 200]"):])
-        except Exception as e:
-            logger.warning("unanswered check failed for %s: %s", agent_slug, e)
-            return []
-        rows = inbox.get("conversation") if isinstance(inbox, dict) else None
-        return [(r["id"], r.get("sender")) for r in (rows or [])
-                if isinstance(r, dict) and r.get("channel_type") == "internal"
-                and r.get("direction") == "inbound" and r.get("status") == "new"
-                and r.get("sender") != agent_slug
-                and isinstance(r.get("id"), int) and r["id"] <= max_id]
-
-    async def _answer_for_agent(self, ct, agent_slug, conversation_id, pending,
-                                reason, body):
-        """the turn ended without answering; answer each waiting message
-        as the agent, through its own reply tool (so origin and relay work as for
-        any reply), and write down that the node had to."""
-        delivered = []
-        for mid, _sender in pending:
-            try:
-                res = await ct.dispatch("messages_reply",
-                                        {"to_message_id": mid, "body": body})
-                if str(res).startswith("[HTTP 2"):
-                    delivered.append(mid)
-                else:
-                    logger.warning("auto-reply to %s for %s refused: %s",
-                                   mid, agent_slug, str(res)[:200])
-            except Exception as e:
-                logger.warning("auto-reply to %s for %s failed: %s", mid, agent_slug, e)
-        logger.warning("turn %s of %s ended unanswered (%s); auto-replied to %s of %s",
-                       conversation_id, agent_slug, reason, delivered,
-                       [p[0] for p in pending])
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as c:
-                await c.post(f"{CORE_API_URL}/api/events", headers=_service_headers(), json={
-                    "actor": "component:brin", "event_type": "agent.turn_unanswered",
-                    "entity_type": "agent", "entity_id": agent_slug,
-                    "payload": {"conversation": conversation_id, "reason": reason,
-                                "message_ids": [p[0] for p in pending],
-                                "auto_replied": delivered}})
-        except Exception as e:
-            logger.warning("turn_unanswered event failed for %s: %s", agent_slug, e)
-
-    def _claims_unbacked_send(self, answer, turn_tools):
-        """True when the reply asserts a delegation/forward but no message tool
-        was actually dispatched this turn.
-
-        Both forms of sending count (_SEND_TOOLS). Checking only the CLI name
-        made the guard fire on an HTTP agent that HAD sent with messages_send:
-        on sn-4680 it told HTTP-model agent she had not sent, and she sent foreman the same
-        question a second time in the same turn (messages 65 and 66)."""
-        if any(t[0] in _SEND_TOOLS for t in turn_tools):
-            return False
-        a = (answer or "").lower()
-        return any(h in a for h in _SEND_CLAIM_HINTS)
 
     async def _persist_tool_truth(self, conversation_id, turn_tools):
         """Record what tools were ACTUALLY dispatched this turn into the persisted
@@ -1327,7 +1334,7 @@ class Executor:
         else:
             summary = "Tools you actually ran this turn: NONE. You called no tool, so claim no action you did not take."
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 await client.post(
                     "%s/api/v1/conversations/%s/note" % (GATEWAY_URL, conversation_id),
                     json={"role": "tool", "content": summary})
@@ -1344,7 +1351,7 @@ class Executor:
         if not conversation_id or not (text or "").strip():
             return
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 await client.post(
                     "%s/api/v1/conversations/%s/note" % (GATEWAY_URL, conversation_id),
                     json={"role": "assistant", "content": text})
@@ -1357,7 +1364,7 @@ class Executor:
         (None, None) on error: the caller then takes the normal gateway turn.
         """
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
                 r = await client.get(f"{CORE_API_URL}/api/agents/{agent_slug}",
                                      headers=_service_headers())
                 if r.status_code == 200:
@@ -1370,7 +1377,7 @@ class Executor:
     async def _assembled_prompt(self, agent_slug: str) -> Optional[str]:
         """Fetch the assembled system prompt (role + policies + tool contracts)."""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=5.0) as client:
                 r = await client.get(
                     f"{CORE_API_URL}/api/agents/{agent_slug}/system-prompt",
                     headers=_service_headers(),
@@ -1425,7 +1432,7 @@ class Executor:
             # The gateway stored the person's message with the first round.
             body["continues_turn"] = True
         try:
-            async with httpx.AsyncClient(timeout=gateway_call_timeout()) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=gateway_call_timeout()) as client:
                 r = await client.post(f"{GATEWAY_URL}/api/v1/chat", json=body)
                 if r.status_code != 200:
                     logger.error("stateless chat %d: %s", r.status_code, r.text[:300])
@@ -1439,7 +1446,7 @@ class Executor:
         """This conversation user/assistant history from the gateway persisted
         store, so the tool loop has memory across restarts. [] on error."""
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 r = await client.get(
                     "%s/api/v1/conversations/%s/messages" % (GATEWAY_URL, conversation_id))
                 if r.status_code == 200:
@@ -1516,7 +1523,7 @@ class Executor:
         if specialist_id not in self._sessions:
             return
         session_id = self._sessions.pop(specialist_id)
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
             try:
                 await client.delete(f"{GATEWAY_URL}/api/v1/sessions/{session_id}")
             except httpx.RequestError:

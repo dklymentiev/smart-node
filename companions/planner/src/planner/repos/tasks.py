@@ -389,6 +389,7 @@ class TasksRepo:
                 summary=task.status,
                 workflow_id=task.workflow_id,
                 task_status=task.status,
+                actor=actor_id,
             )
         return task
 
@@ -413,7 +414,7 @@ class TasksRepo:
         if notify and to_actor != from_actor:
             fire_assignee_notify(
                 assignee=to_actor, task_id=task.id, title=task.title,
-                summary=task.status,
+                summary=task.status, actor=from_actor,
             )
         return task
 
@@ -727,6 +728,7 @@ class TasksRepo:
                 summary=task.status,
                 workflow_id=task.workflow_id,
                 task_status=task.status,
+                actor=actor_id,
             )
         # Reviewer change wakes the new reviewer, symmetric to the assignee
         # path. Prior behaviour: a reviewer swap on a task already in

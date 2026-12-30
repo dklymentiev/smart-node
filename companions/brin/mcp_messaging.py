@@ -79,7 +79,7 @@ def _me() -> str:
 def _send_payload(to: str, body: str, channel: Optional[str] = None,
                   subject: Optional[str] = None,
                   cc: Optional[list[str]] = None,
-                  needs_reply: bool = True) -> dict:
+                  needs_reply: bool = True, urgent: bool = False) -> dict:
     """Build a send request, including the person-facing origin when inherited.
 
     Claude owns the opaque tool loop, so Brin cannot decorate this call as it
@@ -94,8 +94,10 @@ def _send_payload(to: str, body: str, channel: Optional[str] = None,
     if cc is not None:
         payload["cc"] = cc
     # Only a colleague can be held to an answer; a person, a chat or a relay cannot.
-    if needs_reply and not channel and "@" not in to and not to.startswith("desk:"):
-        payload["needs_reply"] = True
+    if not channel and "@" not in to and not to.startswith("desk:"):
+        payload["needs_reply"] = needs_reply
+    if urgent:
+        payload["urgent"] = True
     if channel:
         payload["channel"] = channel
         return payload
@@ -139,7 +141,17 @@ async def _call(method: str, path: str, body: Optional[dict] = None) -> str:
         r = await client.request(
             method,
             f"{base}/api/messages{path}",
-            headers={"Remote-User": _me(), "Content-Type": "application/json"},
+            headers={"Remote-User": _me(), "Content-Type": "application/json",
+                     # Whose request this turn serves and in which conversation, set by
+                     # the gateway: what is sent carries it, and a turn for anybody but
+                     # an administrator reads that conversation alone. Not told: the
+                     # lowest trust.
+                     "X-SN-Turn-Trust": os.environ.get("SN_MESSAGE_ORIGIN_TRUST") or "minimal",
+                     **({"X-SN-Turn-Conversation": os.environ["SN_MESSAGE_TURN_CONVERSATION"]}
+                        if os.environ.get("SN_MESSAGE_TURN_CONVERSATION") else {}),
+                     # the wake it is, when it is one: the agent may be in several
+                     **({"X-SN-Turn-Wake": os.environ["SN_MESSAGE_TURN_WAKE"]}
+                        if os.environ.get("SN_MESSAGE_TURN_WAKE") else {})},
             json=body,
         )
         if r.status_code >= 400:
@@ -154,17 +166,19 @@ async def _call(method: str, path: str, body: Optional[dict] = None) -> str:
 async def send_message(to: str, body: str, channel: Optional[str] = None,
                        subject: Optional[str] = None,
                        cc: Optional[list[str]] = None,
-                       needs_reply: bool = True) -> str:
+                       needs_reply: bool = True,
+                       urgent: bool = False) -> str:
     """Start a new colleague message or email, or relay an answer to your requester.
+
+    A letter to a colleague is always a new one: it answers nothing, and their question
+    stays open. To answer a colleague, use inbox_reply with the number of their message.
 
     Email is queued for outbound delivery; every To and Cc address must be a
     granted contact for this agent on email. A missing grant blocks delivery.
 
     Args:
         to: a colleague's agent slug, or an email address containing '@'. For a
-            relay listed in to_relay, use that item's origin conversation (your
-            own chat), never another agent's chat. To answer an existing message
-            or email thread, use inbox_reply instead.
+            chat, only your own ("desk:<id>"), never another agent's.
         body: what you are telling or asking them. Asking for something, say what
             result you expect and what to do with it: who gets it and how.
         channel: for a relay only -- the origin channel (e.g. 'telegram').
@@ -175,11 +189,14 @@ async def send_message(to: str, body: str, channel: Optional[str] = None,
             answer. The node keeps your message open until they reply or dismiss it,
             reminds them, and tells you if they stay silent. After sending, do not
             wait or poll for the answer: end your turn. The reply, or the node's
-            notice that there was none, arrives in your inbox and wakes you. Turn
+            notice that there was none, wakes you. What you were asked stays open until
+            then, and a person who waits in a chat is told that you are checking. Turn
             it off (false) only for information that needs no answer.
+        urgent: colleague messages only: read before their other mail. For what cannot
+            wait minutes; when everything is urgent, nothing is.
     """
     return await _call("POST", "/send",
-                       _send_payload(to, body, channel, subject, cc, needs_reply))
+                       _send_payload(to, body, channel, subject, cc, needs_reply, urgent))
 
 
 @mcp.tool()
@@ -213,7 +230,9 @@ async def inbox_read(thread_id: Optional[str] = None, limit: int = 10) -> str:
 async def inbox_reply(to_message_id: int, body: str,
                       cc: Optional[list[str]] = None,
                       only_sender: bool = False) -> str:
-    """Answer one message, including email, in its existing thread and close it.
+    """Answer one message by its number, including email, in its existing thread and close it.
+    It closes that message only. While a colleague you asked for it has not answered,
+    nothing is sent and the message stays open: you are woken with their answer.
 
     Email replies keep the thread headers and the original audience by default.
     Every external recipient, including Cc, must be a granted contact. An

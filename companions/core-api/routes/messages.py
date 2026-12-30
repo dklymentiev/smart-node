@@ -21,19 +21,24 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from psycopg2.extras import Json
 
 from auth import Principal, get_principal
-from db import cursor
+from db import as_node, begin_talk, cursor, turn_talks
 from events_emit import emit
+from lib import turn_failures
 from lib.system_chat import tell_owner
 from lib import chat_reads
 from lib.channel_routing import channel_receivers, block_ambiguous_inbound
+from lib.guests import NO_MAIL
+from lib.silence import is_silence, without_silence
 from message_identity import stamp as stamp_identity
 from permissions import requires
+from routes.contacts import may_write_to
 from routes.desks import NOT_TAKEN_BACK as _NOT_TAKEN_BACK
 
 log = logging.getLogger("core-api.messages")
@@ -47,45 +52,94 @@ _QUEUE_STATES = ("new", "routed", "processed", "failed", "blocked", "history",
                  "awaiting_reply")
 
 
-def _reply_obligation_config():
-    """(wake window in seconds, max attempts) for reply obligations, or None.
-
-    Both come from the node's environment and neither has a default: a node
-    that has not set them has the feature off, and a send that asks for a
-    reply is refused with the reason rather than accepted and never enforced.
-    """
-    window = os.environ.get("SN_REPLY_WAKE_WINDOW_SECONDS", "").strip()
-    attempts = os.environ.get("SN_REPLY_MAX_ATTEMPTS", "").strip()
-    if not window or not attempts:
-        return None
-    return int(window), int(attempts)
+def _reminder_setting() -> tuple:
+    """How long a question waits before its agent is reminded, and how many wakes it gets.
+    The installer writes both (core-api.sh), with the same defaults."""
+    return (int(os.environ.get("SN_REPLY_WAKE_WINDOW_SECONDS") or 600),
+            int(os.environ.get("SN_REPLY_MAX_ATTEMPTS") or 3))
 
 
 def _keep_reply_obligation(cur, message_ids):
     """Hold open the still-unanswered messages whose sender asked for a reply.
 
     Called where a message would otherwise be closed without an answer: the
-    Runner's mechanical closure after a wake, and read_thread. Such a message
-    goes to 'awaiting_reply' instead of 'processed' and is closed only by a
-    reply, by a message back to the asker, or by the agent's own dismiss. The
-    wake that just ended counts as the first attempt. Returns the ids held.
+    Runner's mechanical closure after a wake, and read_thread. It is closed only by a
+    reply, by a message back to the asker, or by the agent's own dismiss. Returns the ids held.
     """
-    cfg = _reply_obligation_config()
-    if cfg is None or not message_ids:
-        return []
     cur.execute(
-        "UPDATE sn_core.message_state ms SET status = 'awaiting_reply', "
-        "       wake_next_at = now() + make_interval(secs => %s), "
-        "       wake_attempts = 1, updated_at = now() "
-        "FROM sn_core.messages m "
-        "WHERE ms.message_id = m.id AND m.id = ANY(%s) "
-        "  AND m.channel_type = 'internal' AND m.direction = 'inbound' "
-        "  AND m.metadata->>'needs_reply' = 'true' "
-        "  AND ms.status IN ('new', 'routed') "
-        "RETURNING ms.message_id",
-        (cfg[0], list(message_ids)),
-    )
-    return [r["message_id"] for r in cur.fetchall()]
+        "SELECT m.id FROM sn_core.messages m JOIN sn_core.message_state ms ON ms.message_id = m.id "
+        "WHERE m.id = ANY(%s) AND m.channel_type = 'internal' AND m.direction = 'inbound' "
+        "  AND m.metadata->>'needs_reply' = 'true' AND ms.status IN ('new', 'routed')", (list(message_ids),))
+    held = [r["id"] for r in cur.fetchall()]
+    _hold_wait(cur, held)
+    return held
+
+
+def _hold_wait(cur, message_ids) -> None:
+    """These were not answered yet and whoever wrote them goes on waiting."""
+    cur.execute("SELECT sn_core.hold_wait(%s::bigint[])", (list(message_ids),))
+
+
+def _end_wait(cur, message_ids, tag=None) -> None:
+    """Nobody waits for an answer to these any more."""
+    cur.execute("SELECT sn_core.end_wait(%s::bigint[], %s)", (list(message_ids), tag))
+
+
+def _settle(cur, message_id, agent, conversation=None, asked=None, wake=None) -> None:
+    """`agent` has just written this message: whoever it answers waits no more, and a question
+    is kept with what it was asked for (sn_core.settle)."""
+    cur.execute("SELECT sn_core.settle(%s, %s, %s, %s, %s)", (message_id, agent, conversation, asked, wake))
+
+
+def _person_waiting(cur, conversation, agent, wake=None):
+    """The person's newest message in this conversation when it still waits for `agent`,
+    else None; for a wake, the newest that was there when it began. A chat turn's message counts until its answer is written."""
+    cur.execute(
+        "SELECT m.id, m.channel_type, m.sender, m.recipient, m.thread_id, m.external_id, m.metadata, m.tenant_id, "
+        "       (ms.status IN ('new', 'routed', 'awaiting_reply') "
+        "        OR (m.channel_type = 'web-chat' AND m.metadata ? 'at_send' AND NOT EXISTS ("
+        "              SELECT 1 FROM sn_core.messages a WHERE a.thread_id = m.thread_id "
+        "                 AND a.direction = 'outbound' AND a.metadata->>'answering' = m.id::text))) AS waits, "
+        "       sn_core.told_to_wait(%(me)s, m.id) AS told "
+        "  FROM sn_core.messages m JOIN sn_core.message_state ms ON ms.message_id = m.id "
+        " WHERE m.conversation = %(c)s AND m.direction = 'inbound' "
+        "   AND m.received_at <= (SELECT sn_core.wake_began(%(wake)s)) "
+        "   AND ((m.channel_type NOT IN ('internal', 'system', 'email', 'voice') "
+        "         AND (m.recipient = %(me)s OR EXISTS (SELECT 1 FROM sn_config.agent_channels ac "
+        "              JOIN sn_config.agents a ON a.id = ac.agent_id JOIN sn_config.channels c ON c.id = ac.channel_id "
+        "              WHERE ac.instance_ref = m.recipient AND c.slug = m.channel_type AND ac.enabled AND a.slug = %(me)s))) "
+        "        OR (m.recipient = %(me)s AND m.metadata->>'kind' = 'chat' AND m.metadata->>'reason' = 'mentioned' "
+        "            AND m.metadata->>'by_agent' IS DISTINCT FROM 'true')) "
+        " ORDER BY m.id DESC LIMIT 1", {"c": conversation, "me": agent, "wake": wake})
+    row = cur.fetchone()
+    if not row or not row["waits"]:
+        return None
+    cur.execute(    # answered in this very turn, with a tool
+        "SELECT 1 FROM sn_core.messages o WHERE o.conversation = %s AND o.id > %s "
+        "  AND (o.recipient = %s OR o.direction = 'outbound') AND sn_core.written_by(o, %s) "
+        "  AND o.metadata->>'still_working' IS DISTINCT FROM 'true' LIMIT 1",
+        (conversation, row["id"], conversation, agent))
+    return None if cur.fetchone() else row
+
+
+#: What a person reads, from the node, while their agent asks a colleague.
+CHECKING = "One moment, I am checking."
+
+
+def _tell_to_wait(cur, conversation, agent, asked, text=CHECKING) -> None:
+    """Told to the person who wrote `asked`: they go on waiting."""
+    if conversation.startswith("desk:"):
+        _system_relay(cur, conversation, asked["id"], agent, {"channel": "internal", "conversation": conversation},
+                      text, asked["tenant_id"], calls=False, meta={"still_working": True})
+        return
+    cur.execute(
+        "INSERT INTO sn_core.messages (channel_type, channel_id, external_id, thread_id, direction, "
+        "   sender, recipient, content, content_type, metadata, tenant_id) "
+        "VALUES (%s, %s, %s, %s, 'outbound', %s, %s, %s, 'text/plain', %s, %s)",
+        (asked["channel_type"], asked["recipient"], email.utils.make_msgid(domain=_NODE_DOMAIN), asked["thread_id"],
+         asked["recipient"], asked["sender"], text,
+         Json({"source": "comm-send", "still_working": True, "turn_conversation": conversation}), asked["tenant_id"]))
+
 
 # Terminal/transitional states a consumer may SET on an inbound message.
 # 'new' is the seed state only and is never set via the API. 'blocked' and
@@ -199,26 +253,90 @@ def _refused_hidden(principal, mine=None, ph: str = "%s", *, allow_own_outbound:
             + ph + ")))", [me])
 
 
+# Whose request the calling agent's turn serves (sn_core.message_trust). The messaging
+# tool sends it from the environment the gateway gave the turn; none is a caller that
+# is not an agent's turn.
+_TurnTrust = Annotated[str | None, Header(alias="X-SN-Turn-Trust")]
+# The conversation that turn is in (messages.conversation); a wake names none.
+_TurnConversation = Annotated[str | None, Header(alias="X-SN-Turn-Conversation")]
+
+
+def _known_trust(trust):
+    """None for no word, the lowest level for a word the node does not know."""
+    return trust if trust in (None, "full", "trusted", "standard", "minimal") else "minimal"
+
+
+def _wake_messages(cur, principal) -> list:
+    """The messages of the wake this call was made in, [] when it is in none. A wake is known
+    by its ref, which the turn carries: another may run beside it. A chat
+    turn names its conversation instead. It holds only while its claim stands."""
+    cur.execute("SELECT messages FROM sn_core.agent_wakes WHERE agent_slug = %s AND ref = %s AND lease_until > now()",
+                (principal.username, getattr(principal, "turn_wake", None)))
+    row = cur.fetchone()
+    return list(row["messages"]) if row else []
+
+
+def _turn_talk(cur, principal, conversation) -> str | None:
+    """The one conversation this turn works in, whatever its trust: what it sends belongs
+    there. None for a wake of several conversations and for a caller that is no turn."""
+    if (conversation or "").strip():
+        return conversation.strip()
+    if (principal.role or "") != "agent":
+        return None
+    cur.execute("SELECT DISTINCT conversation AS c FROM sn_core.messages WHERE id = ANY(%s::bigint[])",
+                (_wake_messages(cur, principal),))
+    found = [r["c"] for r in cur.fetchall()]
+    return found[0] if len(found) == 1 else None
+
+
+def _guests_chats(cur, conversation) -> list:
+    """This chat and the same guest's other chats with the same agent (sn_core.guests_chats)."""
+    cur.execute("SELECT sn_core.guests_chats(%s) AS chats", (conversation,))
+    return cur.fetchone()["chats"]
+
+
+def _trust_hidden(trust, waiting_only: bool = True):
+    """SQL that leaves out mail this turn must not work on. Text of a less trusted
+    person read in a more trusted turn would be done with that turn's tools, and a
+    guest's turn has no business in anybody else's mail. Such mail gets a wake of its
+    own. What is already handled stays readable in a full or standard turn."""
+    if trust is None:
+        return "TRUE", []
+    waiting = "ms.status NOT IN ('new', 'routed', 'awaiting_reply') OR " if (
+        waiting_only and trust != "minimal") else ""
+    levels = {"full": ["full"], "trusted": ["full", "trusted"],
+              "standard": ["full", "trusted", "standard"], "minimal": ["minimal"]}[trust]
+    return "(%ssn_core.wake_trust(m.id) = ANY(%%s))" % waiting, [levels]
+
+
 def _refuse_outside_wake(cur, principal, message_id: int) -> None:
-    """409 when the calling agent is in a wake for one chat (agent_runtime.wake_scope,
-    written by the Runner's claim) and this message is not one of that wake's.
+    """409 when the calling agent is in a wake for one chat (_wake_messages, written by
+    the Runner's claim) and this message is not one of that wake's.
     Each chat is worked in its own context: in one wake an agent read and
     answered nine other chats by their ids, all in the same session (2026-10-29).
     The scope holds only while that claim stands: same ref, busy, lease valid."""
     if (principal.role or "") != "agent":
         return
-    cur.execute(
-        "SELECT wake_scope FROM sn_core.agent_runtime WHERE agent_slug = %s "
-        "  AND status = 'busy' AND lease_until > now() "
-        "  AND wake_scope->>'ref' = current_ref",
-        (principal.username,),
-    )
-    row = cur.fetchone()
-    ids = ((row or {}).get("wake_scope") or {}).get("ids") or []
+    ids = _wake_messages(cur, principal)
     if ids and int(message_id) not in ids:
+        # what the same conversation still waits for is this wake's work too
+        cur.execute("SELECT 1 FROM sn_core.messages m JOIN sn_core.message_state ms ON ms.message_id = m.id "
+                    "WHERE m.id = %s AND ms.status = 'awaiting_reply' AND m.conversation IN "
+                    "  (SELECT conversation FROM sn_core.messages WHERE id = ANY(%s::bigint[]))", (message_id, ids))
+        if cur.fetchone():
+            return
         raise HTTPException(409, "message %s belongs to another chat and gets a turn of its "
                                  "own; in this turn answer only the messages you were woken "
                                  "for (%s)" % (message_id, ", ".join("#%s" % i for i in ids)))
+
+
+def _no_such_message(cur, principal) -> str:
+    """Why nothing was done, with the numbers this wake was given. "Message not found"
+    alone left an agent guessing 6006 and 6008 beside its 6007, and it asked the guest
+    for "the correct message ID" (2026-12-25)."""
+    ids = _wake_messages(cur, principal) if (principal.role or "") == "agent" else []
+    return "message not found" + (". In this turn you were given %s: use that number"
+                                  % ", ".join("#%s" % i for i in ids) if ids else "")
 
 
 def _visible_message(cur, principal, message_id: int, direction: str | None = None):
@@ -248,6 +366,24 @@ def _visible_message(cur, principal, message_id: int, direction: str | None = No
     return cur.fetchone()
 
 
+def _require_addressed(cur, principal, message_id: int, direction: str | None = None) -> None:
+    """Refuse unless the message was sent TO the caller. Both ends of a letter may read
+    it; answering and closing it belong to the end it was sent to. The answer is signed
+    with that end's name, so an agent that "answered" its own letter spoke as its
+    colleague: Victor's report on cups went into a supplier's chat as Theo's words, and
+    Theo's copy of the letter was closed unread (2026-12-25)."""
+    row = _visible_message(cur, principal, message_id, direction)
+    if row is None:
+        raise HTTPException(404, _no_such_message(cur, principal))
+    if (principal.role or "") in _READS_WHOLE_NODE:
+        return
+    mine, params = _inbox_clause(principal.username)
+    cur.execute("SELECT 1 FROM sn_core.messages m WHERE m.id = %s AND " + mine, [message_id, *params])
+    if cur.fetchone() is None:
+        raise HTTPException(409, "you wrote message %s yourself: only the one it was sent to can answer or "
+                                 "close it. To add something, send a new message." % message_id)
+
+
 @router.get("", response_model=dict)
 def list_messages(
     limit: int = 200,
@@ -257,6 +393,7 @@ def list_messages(
     thread_id: str | None = None,
     mine: bool = False,
     principal: Principal = Depends(requires("messages.read")),
+    turn_trust: _TurnTrust = None,
 ):
     if limit < 1 or limit > 1000:
         raise HTTPException(400, "limit must be 1..1000")
@@ -306,12 +443,14 @@ def list_messages(
     if refused != "TRUE":
         where.append(refused)
         params.extend(refused_params)
-    if where:
-        sql += "WHERE " + " AND ".join(where) + " "
-    sql += "ORDER BY m.received_at DESC, m.id DESC LIMIT %s"
-    params.append(limit)
+    allowed, allowed_params = _trust_hidden(_known_trust(turn_trust))
+    where.append(allowed)
+    params.extend(allowed_params)
 
     with cursor() as cur:
+        sql += "WHERE " + " AND ".join(where) + " "
+        sql += "ORDER BY m.received_at DESC, m.id DESC LIMIT %s"
+        params.append(limit)
         cur.execute(sql, params)
         rows = cur.fetchall()
 
@@ -322,6 +461,19 @@ def list_messages(
 _MSG_HIST_BUCKETS = {1: 120, 6: 900, 24: 3600, 168: 6 * 3600}
 # Channels drawn as their own colour; anything else is "other".
 _MSG_HIST_CHANNELS = ("web-chat", "telegram", "email", "voice", "internal")
+
+
+@router.get("/person-trust", response_model=dict)
+def person_trust(identity: str, principal: Principal = Depends(requires("messages.read"))):
+    """What an agent may do at this person's request, from their role. For the voice
+    line, which is behind the same login as the Studio. A name nobody has: minimal."""
+    ident = identity.strip()
+    with cursor() as cur:
+        cur.execute("SELECT id FROM sn_config.users WHERE active AND archived_at IS NULL "
+                    "AND (handle = %s OR email = %s) ORDER BY id LIMIT 1", (ident.lower(), ident))
+        row = cur.fetchone()
+        cur.execute("SELECT sn_core.role_trust(%s) AS trust", (row["id"] if row else None,))
+        return {"trust": cur.fetchone()["trust"]}
 
 
 @router.get("/histogram", response_model=dict)
@@ -441,17 +593,12 @@ def message_held(message_id: int):
                         "AND enabled AND archived_at IS NULL", (m["sender"],))
             if cur.fetchone():
                 told_agent = m["sender"]
-                cur.execute(
-                    "INSERT INTO sn_core.messages (channel_type, channel_id, external_id, "
-                    "  direction, sender, recipient, content, content_type, metadata, tenant_id) "
-                    "VALUES ('internal', %s, %s, 'inbound', 'system', %s, %s, 'text/plain', %s, %s)",
-                    (told_agent, "<held-%s@smart-node.local>" % message_id, told_agent,
-                     "Your message %s to %s is waiting: %s is stopped. It will be "
-                     "delivered when %s is started again. If it cannot wait, tell "
-                     "whoever is waiting, or ask someone else."
-                     % (message_id, stopped, stopped, stopped),
-                     Json({"source": "recipient-stopped", "about_message_id": message_id}),
-                     m["tenant_id"]))
+                _tell_agent(cur, told_agent,
+                            "Your message %s to %s is waiting: %s is stopped. It will be "
+                            "delivered when %s is started again. If it cannot wait, tell "
+                            "whoever is waiting, or ask someone else."
+                            % (message_id, stopped, stopped, stopped),
+                            message_id, m["tenant_id"], "recipient-stopped")
     return {"ok": True, "told": True, "agent": stopped, "told_agent": told_agent}
 
 
@@ -525,7 +672,8 @@ _INBOX_VIEWS = ("full", "new", "thread")
 
 @router.get("/inbox", response_model=dict)
 def my_inbox(limit: int = 20, view: str = "full", thread_id: str | None = None,
-             principal: Principal = Depends(requires("messages.inbox.read"))):
+             principal: Principal = Depends(requires("messages.inbox.read")),
+             turn_trust: _TurnTrust = None):
     """The calling agent's recent CONVERSATION -- every message it sent or
     received, newest-first capped at `limit`, returned oldest-first with state.
     This is the agent's context: it sees the whole back-and-forth (both sides),
@@ -579,9 +727,11 @@ def my_inbox(limit: int = 20, view: str = "full", thread_id: str | None = None,
         )
         mine = [me] + [r["instance_ref"] for r in cur.fetchall() if r["instance_ref"]]
         refused, refused_params = _refused_hidden(principal, mine)
+        allowed, allowed_params = _trust_hidden(_known_trust(turn_trust))
         where = ["(m.sender = ANY(%s) OR m.recipient = ANY(%s))",
-                 "(%s OR m.tenant_id = %s)", refused]
-        params = [mine, mine, principal.cross_tenant, principal.tenant_id, *refused_params]
+                 "(%s OR m.tenant_id = %s)", refused, allowed]
+        params = [mine, mine, principal.cross_tenant, principal.tenant_id, *refused_params,
+                  *allowed_params]
         if view == "new":
             # Addressed TO me and still waiting. The recipient end only: an
             # internal message I send is stored as an inbound row with me as the
@@ -615,7 +765,6 @@ def my_inbox(limit: int = 20, view: str = "full", thread_id: str | None = None,
     owed_ids = [r["id"] for r in rows
                 if r["status"] == "awaiting_reply" and r["direction"] == "inbound"
                 and r["recipient"] == me]
-    to_relay = []
     voice_answers = []
     for r in rows:
         if r["status"] == "new" and r["direction"] == "inbound":
@@ -628,9 +777,6 @@ def my_inbox(limit: int = 20, view: str = "full", thread_id: str | None = None,
             # woke, failed, and left everything at 'new'. Reported from a live
             # node where it blocked all message-driven work.
             #
-            # Say it rather than swallow it: a non-conforming origin means a
-            # relay that will silently never happen, and that is worth a line in
-            # the log even though it is no longer worth a 500.
             if org is not None and not isinstance(org, dict):
                 log.warning("message %s has a non-dict metadata.origin (%s); "
                             "it cannot be relayed back to its conversation",
@@ -648,33 +794,11 @@ def my_inbox(limit: int = 20, view: str = "full", thread_id: str | None = None,
                             and not _rm.get("reply_to_message_id"))
             if org and org.get("channel") == "voice" and not _own_request:
                 voice_answers.append(r["id"])
-            # Only an ANSWER is relayed: a reply to something this agent sent. A
-            # colleague's question carries the colleague's origin too, and listed
-            # here it told the agent to send the question itself into that chat
-            # as "here is the answer" (2026-10-29, nora).
-            _answer_to_me = bool(_rm.get("reply_to_message_id")) and r["recipient"] == me
-            if (org and org.get("conversation") and not _rm.get("relayed_by_system")
-                    and _answer_to_me
-                    and not _own_request and org.get("channel") != "voice"):
-                to_relay.append({
-                    "message_id": r["id"],
-                    "from": r["sender"],
-                    "answer": r["content"],
-                    "origin": org,
-                    "do_now": ("Relay this answer to the person who asked: call "
-                               "send-message with to=%s, channel=%s, and a framed "
-                               "body (e.g. 'You asked X; I checked with %s, here is "
-                               "the answer: ...'). Then call inbox-dismiss with "
-                               "message_id=%s so it does not come back."
-                               % (org.get("conversation"), org.get("channel"),
-                                  r["sender"], r["id"]))})
     if view == "full":
         guidance = ("Read the conversation for context. Reply only to a new id that "
                     "needs an answer or action; a pure thanks or acknowledgment -- "
                     "dismiss it.")
     else:
-        # Computed above from the full rows (relays read metadata.origin); only
-        # what the model is handed is trimmed.
         rows = [_lean_row(r) for r in rows]
         guidance = (("These are the messages waiting for you, nothing older. "
                      "Reply only to one that needs an answer or action; a pure thanks "
@@ -691,12 +815,8 @@ def my_inbox(limit: int = 20, view: str = "full", thread_id: str | None = None,
         guidance = ("Messages %s asked you for a reply and have none yet; the sender "
                     "is waiting. Answer each with inbox_reply, or inbox_dismiss it if "
                     "no answer is owed. " % ", ".join(str(i) for i in owed_ids)) + guidance
-    if to_relay:
-        guidance = ("YOU HAVE ANSWERS TO RELAY. For EACH item in to_relay you MUST "
-                    "now do its do_now: send-message to its origin, then "
-                    "inbox-dismiss it. Do this before ending your turn. " + guidance)
     return {"conversation": rows, "new_message_ids": new_ids,
-            "to_relay": to_relay, "guidance": guidance}
+            "guidance": guidance}
 
 
 def _lean_row(r):
@@ -841,8 +961,7 @@ def dismiss_message(body: MessageDismiss,
         cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
         # Same answer for "no such message" and "not yours to close", so the id
         # space of other agents' and refused mail cannot be probed.
-        if _visible_message(cur, principal, body.message_id) is None:
-            raise HTTPException(404, "message not found")
+        _require_addressed(cur, principal, body.message_id)
         # The Runner closes whatever a finished wake left open. For a message
         # that asked for a reply that closure is exactly how the request was
         # lost, so it is held open instead. The agent's own dismiss still
@@ -851,14 +970,12 @@ def dismiss_message(body: MessageDismiss,
             return {"ok": True, "message_id": body.message_id, "dismissed": False,
                     "awaiting_reply": True}
         cur.execute(
-            "UPDATE sn_core.message_state SET status = 'processed', "
-            "processed_at = now(), updated_at = now() "
-            "WHERE message_id = %s AND status IN ('new', 'routed', 'awaiting_reply') "
-            "RETURNING message_id",
-            (body.message_id,))
+            "SELECT message_id FROM sn_core.message_state "
+            "WHERE message_id = %s AND status IN ('new', 'routed', 'awaiting_reply') FOR UPDATE", (body.message_id,))
+        ended = [r["message_id"] for r in cur.fetchall()]
+        _end_wait(cur, ended)
         # a chat's @call closed by the agent it called: read (lib/chat_reads.py)
-        chat_reads.calls_taken(cur, principal.username,
-                               [r["message_id"] for r in cur.fetchall()], None)
+        chat_reads.calls_taken(cur, principal.username, ended, None)
     return {"ok": True, "message_id": body.message_id, "dismissed": True}
 
 
@@ -895,10 +1012,9 @@ def mark_message_state(
     with cursor(commit=True) as cur:
         # State changes are actions too: tenant scope alone let one agent alter
         # another agent's blocked inbound row and erase release evidence. Use
-        # the same party/blocked guard as dismiss and reply; whole-node seats
-        # retain their evidence-management access.
-        if _visible_message(cur, principal, message_id) is None:
-            raise HTTPException(404, "message not found")
+        # the same guard as dismiss and reply; whole-node seats retain their
+        # evidence-management access.
+        _require_addressed(cur, principal, message_id)
         cur.execute(sql, params)
         row = cur.fetchone()
         # a chat's @call its agent marked done: read (lib/chat_reads.py; only
@@ -1006,35 +1122,79 @@ class MessageReply(BaseModel):
                                   # rest of the room: the deliberate private
                                   # reply. The default keeps the room, see
                                   # _audience_of.
+    trust: str | None = None      # the turn's trust, as in MessageOriginate
+    final: bool = False           # a service that decides by rule answers for its agent, also
+                                  # while the agent waits for a colleague. No agent tool has it.
 
 
 class FinalText(BaseModel):
-    message_ids: list[int]    # what the turn owed an answer when it began
+    message_ids: list[int]    # the messages the wake was given
     body: str                 # what the agent said at the end of it
 
 
 @router.post("/final-text", response_model=dict)
 def final_text(body: FinalText, principal: Principal = Depends(requires("messages.send"))):
-    """The agent's final text after a wake: its answer to the newest message it owed
-    one, unless it replied with its tool during the turn, when the text is only a
-    summary (dispatch.py does the same on a chat turn). Whether the message is still
-    open does not matter: an agent that wrote its answer and dismissed the message
-    has still answered, and the text is all the person would get."""
+    """The end of a wake. The agent only writes; what its last text is, the node knows from the
+    question the wake was for (sn_core.wake_questions, turn_outcome):
+
+      no question        a report on the agent's own work, sent to nobody
+      it waits           a colleague was asked for it: it stays open, nothing is sent
+      already answered   with a tool: a report
+      open               the last text is the answer and is sent; chosen silence closes it
+
+    What the same person or colleague asked besides is answered with it. Who else asked
+    something in this wake goes on waiting and is reminded about."""
+    text = without_silence(body.body.strip())
+    # a choice, unlike a turn that ended without a word: that one is reminded
+    silent = bool(text) and is_silence(text)
     if not body.message_ids:
         raise HTTPException(400, "no messages")
-    with cursor() as cur:
-        cur.execute("SELECT 1 FROM sn_core.messages WHERE metadata->>'reply_to_message_id' = ANY(%s) LIMIT 1",
-                    ([str(i) for i in body.message_ids],))
-        if cur.fetchone():
+    me = principal.username
+    with cursor(commit=True) as cur:
+        cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
+        cur.execute("SELECT id, party FROM sn_core.wake_questions(%s, %s::bigint[])", (me, body.message_ids))
+        asked = cur.fetchall()
+        if not asked:
             return {"ok": True, "sent": False}
-    out = reply_to_message(MessageReply(to_message_id=max(body.message_ids), body=body.body), principal)
-    return dict(out, sent=True)
+        same = [q["id"] for q in asked if q["party"] == asked[-1]["party"]]
+        # the turn began when it was handed its newest message
+        cur.execute("SELECT sn_core.turn_outcome(%s, %s, coalesce((SELECT max(handed_at) FROM sn_core.message_state "
+                    "         WHERE message_id = ANY(%s)), (SELECT received_at FROM sn_core.messages WHERE id = %s))) AS did",
+                    (me, same[-1], body.message_ids, same[-1]))
+        did = cur.fetchone()["did"]
+        # what waits for a colleague stays open, whatever else this text answers
+        cur.execute("SELECT id FROM unnest(%s::bigint[]) AS id WHERE %s OR sn_core.waits(id)",
+                    (same, did == "waiting"))
+        held = [r["id"] for r in cur.fetchall()]
+        _hold_wait(cur, held)
+        same = [mid for mid in same if mid not in held]
+    if did != "open" or not text:
+        return {"ok": True, "sent": False}
+    if silent:      # the agent's own dismiss, which closes even a request
+        for mid in same:
+            dismiss_message(MessageDismiss(message_id=mid), principal)
+        return {"ok": True, "sent": False}
+    sent = reply_to_message(MessageReply(to_message_id=same[-1], body=text), principal)
+    with cursor(commit=True) as cur:
+        cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
+        _end_wait(cur, same)
+    return dict(sent, sent=True)
+
+
+def _letter(text: str) -> str:
+    """The text as it goes out. NO_REPLY written as a letter reached the colleague as an answer, woke them and
+    left them with nothing (2026-12-24); by mail it would have reached a person."""
+    if is_silence(text):
+        raise HTTPException(400, "NO_REPLY is not a letter: nothing was sent. Somebody asked you: write "
+                                 "the answer. Nobody needs one: inbox_dismiss closes the message without a word.")
+    return without_silence(text)
 
 
 @router.post("/reply", response_model=dict)
 def reply_to_message(
     body: MessageReply,
     principal: Principal = Depends(requires("messages.send")),
+    turn_trust: _TurnTrust = None,
 ):
     """Record a threaded reply to an inbound message as an OUTBOUND row, and
     mark the inbound message processed.
@@ -1047,6 +1207,7 @@ def reply_to_message(
     """
     if not body.body.strip():
         raise HTTPException(400, "reply body is empty")
+    body.body = _letter(body.body)
 
     with cursor(commit=True) as cur:
         # The seed-state trigger on sn_core.messages INSERTs into message_state
@@ -1062,16 +1223,30 @@ def reply_to_message(
         )
         src = cur.fetchone()
         if src is None:
-            raise HTTPException(404, "inbound message not found")
+            raise HTTPException(404, _no_such_message(cur, principal))
         if not principal.cross_tenant and src["tenant_id"] != principal.tenant_id:
             raise HTTPException(403, "message belongs to another tenant")
         # Answering a letter the gate refused is answering the stranger it was
         # refused from; answering someone else's is speaking for them.
-        if _visible_message(cur, principal, body.to_message_id, "inbound") is None:
-            raise HTTPException(404, "inbound message not found")
+        _require_addressed(cur, principal, body.to_message_id, "inbound")
         _refuse_outside_wake(cur, principal, body.to_message_id)
 
         meta = src["metadata"] or {}
+
+        # "I am asking a colleague" closed the question, and their decision answered nothing.
+        # Whether the message waits is on record; the agent does not have to say it.
+        cur.execute("SELECT q.message_id AS id, m.recipient FROM sn_core.message_state q "
+                    "  JOIN sn_core.messages m ON m.id = q.message_id "
+                    " WHERE q.asked_for @> ARRAY[%s::bigint] AND sn_core.waits(%s) ORDER BY q.message_id DESC LIMIT 1",
+                    (src["id"], src["id"]))
+        waits = cur.fetchone()
+        if body.final:
+            _end_wait(cur, [src["id"]])
+        elif waits:
+            _hold_wait(cur, [src["id"]])
+            return {"ok": True, "sent": False,
+                    "note": "nothing was sent: message #%d waits for the answer of %s to your #%d. You are woken with "
+                            "it, and answer then." % (src["id"], waits["recipient"], waits["id"])}
 
         # Internal agent-to-agent mail has no outbound transport: a reply is simply
         # a new internal message back to the original sender. Keep comm reply
@@ -1090,18 +1265,13 @@ def reply_to_message(
             in_reply_to = parent_ext if (parent_ext and not parent_ext.startswith("uid:")) else None
             refs = (meta.get("references") or "").strip()
             references = ((refs + " " + in_reply_to).strip() if in_reply_to else (refs or ""))
-            r_meta = {"source": "comm-send", "reply_to_message_id": src["id"],
-                      "in_reply_to": in_reply_to or "", "references": references}
-            org = (src["metadata"] or {}).get("origin")
-            if org:
-                r_meta["origin"] = org
-            _relay_to, _deep, _own = _answer_route(cur, src["id"], meta, src["sender"],
-                                                   src["recipient"])
-            if _own:
-                # the runner wakes it to go on, not with the work wake
-                r_meta["answers_your_chat_question"] = True
-            if _relay_to:
-                r_meta["relayed_by_system"] = True
+            org = meta.get("origin")
+            _relay_to, _own = _answer_route(cur, src["id"], meta, src["sender"], src["recipient"])
+            # answers_your_chat_question: the runner wakes it to go on, not with the work wake
+            r_meta = {"in_reply_to": in_reply_to or "", "references": references,
+                      **_filled(source="comm-send", reply_to_message_id=src["id"], origin=org,
+                                trust=_known_trust(turn_trust or body.trust), answers_your_chat_question=_own,
+                                answered_by_mail=_own and not _relay_to, relayed_by_system=bool(_relay_to))}
             cur.execute(
                 "INSERT INTO sn_core.messages "
                 "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
@@ -1125,7 +1295,7 @@ def reply_to_message(
             if _relay_to:
                 _system_relay(cur, _relay_to, rid, src["recipient"], org,
                               body.body, src["tenant_id"],
-                              skip=(src["sender"],) if _deep else ())
+                              skip=(src["sender"],) if _own else ())
                 # The chat is the answer's delivery, whoever asked. For a person
                 # who mentioned the agent there is no agent inbox (left 'new',
                 # the watcher dead-lettered it as no-agent on every answer). For
@@ -1133,18 +1303,14 @@ def reply_to_message(
                 # left 'new' it woke that agent, which told the chat again what
                 # the colleague had just said there (2026-10-29). The colleague
                 # answers in the chat; the asker stays out of it.
-                if not _deep:
+                if not _own:
                     cur.execute(
                         "UPDATE sn_core.message_state SET status = 'processed', "
                         "processed_at = now(), updated_at = now() WHERE message_id = %s",
                         (rid,),
                     )
             _after_voice_answer(cur, rid, org)
-            cur.execute(
-                "UPDATE sn_core.message_state SET status = 'processed', "
-                "processed_at = now(), updated_at = now() WHERE message_id = %s",
-                (src["id"],),
-            )
+            _settle(cur, rid, src["recipient"])
             # answering a chat's @call: its agent had it, also when it found it
             # within a wake already running (lib/chat_reads.py)
             chat_reads.calls_taken(cur, src["recipient"], [src["id"]], None)
@@ -1223,12 +1389,7 @@ def reply_to_message(
 
         # The secretary has answered: close the inbound work item. The outbound
         # row's own 'new' state (seeded by trigger) tracks delivery separately.
-        cur.execute(
-            "UPDATE sn_core.message_state "
-            "SET status = 'processed', processed_at = now(), updated_at = now() "
-            "WHERE message_id = %s",
-            (src["id"],),
-        )
+        _settle(cur, out_id, principal.username)
 
     return {
         "ok": True,
@@ -1341,11 +1502,17 @@ class MessageOriginate(BaseModel):
     cc: list[str] | None = None   # copies, email only. Every address is
                                   # gated exactly like `to`, and one refusal
                                   # refuses the whole message.
-    needs_reply: bool = False     # colleague messages only: the sender must get
+    needs_reply: bool | None = None  # colleague messages only: the sender must get
                                   # an answer back. The node keeps the message
                                   # open until it is answered or dismissed,
                                   # reminds the recipient, and tells the sender
-                                  # if it stays unanswered.
+                                  # if it stays unanswered. False: news, said so.
+    trust: str | None = None      # whose request the sender's turn serves; stamped by
+                                  # brin for the models it runs, by header otherwise.
+                                  # The colleague is woken with no more than this.
+    urgent: bool = False          # colleague messages only: taken before ordinary mail.
+                                  # Counts only when the sender's turn serves an administrator
+                                  # or the node: a guest must not push others back.
 
 
 def gateway_warning_allowed(body: MessageOriginate) -> bool:
@@ -1473,43 +1640,45 @@ def _goes_on_in_chat(cur, meta, origin):
     return conv if conv.startswith("desk:") and _desk_owner(cur, conv)[0] else None
 
 
-def _answer_route(cur, asked_id, asked_meta, asker, answerer):
-    """Where an answer to message `asked_id` goes, however it was written
-    (/reply, or /send taken as the reply it is): (chat, wakes_asker, own_question).
+def _filled(**marks) -> dict:
+    """The marks of a letter that are set. A mark that is not set is not written: readers ask whether it is there."""
+    return {name: value for name, value in marks.items() if value}
 
-    chat: the 'desk:<id>' the answer is posted into, or None. wakes_asker: the
-    agent that asked is woken by it too, not only shown it in the chat.
-    own_question: it answers the asker's own @question there. One
-    rule for both ways of answering: they had hand-written copies, and an answer
-    by send_message to a colleague's @call never reached the chat (code review,
-    2026-11-27)."""
+
+def _answer_route(cur, asked_id, asked_meta, asker, answerer):
+    """Where an answer to message `asked_id` goes:
+    (chat, own_question).
+
+    chat: the 'desk:<id>' the answer is posted into, or None. own_question: it answers the
+    asker's own question from there, so it wakes the asker too, not only shows it in the chat."""
     origin = asked_meta.get("origin")
     goes_on = _goes_on_in_chat(cur, asked_meta, origin)
     if goes_on:
-        return goes_on, False, False
+        return goes_on, False
     relayed = _already_relayed(cur, asked_id)
+    # What was asked by mail is answered by mail, never into the chat it is about,
+    # however deep in the work (owner, 2026-12-23). An asker that speaks in that chat
+    # goes on there; anybody else passes the result on to whoever asked it.
+    if (asked_meta.get("source") == "comm-send" and isinstance(origin, dict)
+            and str(origin.get("conversation") or "").startswith("desk:")):
+        own = (not _answers_an_answer(asked_meta) and not relayed
+               and _speaks_in_chat(cur, origin, asker) is not None)
+        return None, own
     chat = None if (_answers_an_answer(asked_meta) or relayed) else _relay_desk_for(
         cur, origin, asker, asked_meta, answering=answerer)
-    # An answer to a request deep in work from a chat: the person sees it, the
-    # work itself, whatever the asker then says; and the asker is still woken.
-    wakes = False
-    if (not chat and asked_meta.get("needs_reply") and not relayed
-            and isinstance(origin, dict) and str(origin.get("conversation") or "").startswith("desk:")
-            and _desk_owner(cur, origin["conversation"])[0]):
-        chat, wakes = origin["conversation"], True
     # An agent's own @question in a chat: the answer is shown there and wakes the
     # agent that asked, which goes on with the person's request. Its next call of
     # the same colleague before the person writes again wakes nobody.
     own = bool(chat and asked_meta.get("by_agent") is True)
-    return chat, wakes or own, own
+    return chat, own
+
 
 def _speaks_in_chat(cur, origin, sender):
     """'desk:<id>' when a send is made from a chat its sender is in, else None.
 
-    An agent in a chat talks in the chat (owner, 2026-11-26): its mail to a
-    colleague from there is its @call in that chat, not a second channel with
-    rules of its own (the demo of that day: Milo asked Theo by mail, the answer
-    came into the chat, and Milo was never woken to go on). The origin is what
+    Its mail to a colleague from there stays mail, and the answer wakes it to go on
+    in the chat (the demo of 2026-11-26: Milo asked Theo by mail and was never woken
+    to go on). The origin is what
     the caller says, so it counts only for an agent that is in the chat: the
     person wrote to it there, the chat is recorded as its, or it was called in."""
     if not isinstance(origin, dict):
@@ -1544,13 +1713,12 @@ def _answers_an_answer(meta):
 
 def _already_relayed(cur, question_id) -> bool:
     """True when an answer to this question was relayed into a chat already.
-    One question, one answer in the chat: an agent that answered twice (a send
-    taken as the reply, then inbox_reply on the same question) put both in the
+    One question, one answer in the chat: an agent that answered twice put both in the
     person's chat, the second one invented (2026-10-29). The second still
     reaches the agent that asked."""
     cur.execute(
         "SELECT 1 FROM sn_core.messages WHERE metadata->>'reply_to_message_id' = %s "
-        "AND metadata->>'relayed_by_system' = 'true' LIMIT 1",
+        "AND 'true' IN (metadata->>'relayed_by_system', metadata->>'answered_by_mail') LIMIT 1",
         (str(question_id),),
     )
     return cur.fetchone() is not None
@@ -1575,45 +1743,6 @@ def _desk_owned_by(cur, desk_addr, username):
         (str(desk_addr)[len("desk:"):], username),
     )
     return cur.fetchone() is not None
-
-
-def _open_question_from(cur, me, peer, tenant_id):
-    """The newest question `peer` sent `me` that is still open and carries an
-    origin. A /send from `me` to `peer` while this exists is an answer to it: the
-    prompt used to teach `send` for answers, and a send drops the origin, so the
-    answer never reached the person who was waiting (2026-09-23, max -> integration-agent)."""
-    cur.execute(
-        "SELECT m.id, m.external_id, m.thread_id, m.metadata "
-        "FROM sn_core.messages m JOIN sn_core.message_state ms ON ms.message_id = m.id "
-        "WHERE m.channel_type = 'internal' AND m.direction = 'inbound' "
-        "  AND m.sender = %s AND m.recipient = %s AND m.tenant_id = %s "
-        "  AND ms.status IN ('new', 'routed', 'awaiting_reply') AND m.metadata ? 'origin' "
-        "  AND m.received_at > now() - interval '7 days' "
-        "ORDER BY m.id DESC LIMIT 1",
-        (peer, me, tenant_id),
-    )
-    return cur.fetchone()
-
-
-def _open_question_for_desk(cur, me, desk, owner, tenant_id):
-    """The newest open question the desk's own agent `owner` sent `me` from that
-    desk. A send from `me` to `desk` while this exists is the answer to it:
-    agents were taught to write to origin.conversation, so they addressed the
-    asker's desk instead of the asker, the delivery gate blocked the row after it
-    was written, and the sender was told ok. Seen 2026-09-25: max -> agent-b x2,
-    max -> web-agent x2, http-agent -> web-agent."""
-    cur.execute(
-        "SELECT m.id, m.external_id, m.thread_id, m.metadata "
-        "FROM sn_core.messages m JOIN sn_core.message_state ms ON ms.message_id = m.id "
-        "WHERE m.channel_type = 'internal' AND m.direction = 'inbound' "
-        "  AND m.sender = %s AND m.recipient = %s AND m.tenant_id = %s "
-        "  AND ms.status IN ('new', 'routed', 'awaiting_reply') "
-        "  AND m.metadata->'origin'->>'conversation' = %s "
-        "  AND m.received_at > now() - interval '7 days' "
-        "ORDER BY m.id DESC LIMIT 1",
-        (owner, me, tenant_id, desk),
-    )
-    return cur.fetchone()
 
 
 _NOTIFY_SENDER = os.environ.get("SN_NOTIFY_SENDER") or None
@@ -1665,15 +1794,29 @@ def _tell_agent(cur, agent, text, about_id, tenant_id, source):
 
     Used when something the agent believes was delivered was not: the note is
     what lets it say so instead of assuming the message went out.
+
+    It belongs to the conversation of the message it is about, with that message's trust.
+    When a person waits there for this agent, the note names the chat as its
+    origin: what the agent says then goes to them.
     """
     ext = email.utils.make_msgid(domain=_NODE_DOMAIN)
+    cur.execute("SELECT sender, conversation, sn_core.wake_trust(id) AS trust, sn_core.waiting_party(id) AS party "
+                "FROM sn_core.messages WHERE id = %s", (about_id,))
+    about = cur.fetchone()
+    where = {}
+    if about:
+        where = {"turn_conversation": about["conversation"], "trust": about["trust"]}
+        origin = {"channel": "internal", "conversation": about["conversation"]}
+        if about["party"] == about["conversation"] and about["party"].startswith("desk:") or (
+                about["sender"] == agent and _speaks_in_chat(cur, origin, agent)):
+            where["origin"] = origin
     cur.execute(
         "INSERT INTO sn_core.messages "
         "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
         "   recipient, content, content_type, metadata, tenant_id) "
         "VALUES ('internal', 'system', %s, %s, 'inbound', 'system', %s, %s, "
         "        'text/plain', %s, %s) RETURNING id",
-        (ext, ext, agent, text, Json({"source": source, "about_message_id": about_id}),
+        (ext, ext, agent, text, Json({"source": source, "about_message_id": about_id, **where}),
          tenant_id),
     )
     return cur.fetchone()["id"]
@@ -1854,6 +1997,7 @@ def _system_relay(cur, desk, answer_id, answered_by, origin, text, tenant_id, *,
          tenant_id),
     )
     rid = cur.fetchone()["id"]
+    _settle(cur, rid, answered_by)
     # @name in the answer calls that agent in the chat. Not from a
     # reminder (calls=False): it speaks in the agent's name, not as the agent.
     # Not whoever this answer already wakes (skip): its "@asker" called the
@@ -1876,6 +2020,8 @@ def _system_relay(cur, desk, answer_id, answered_by, origin, text, tenant_id, *,
 def send_message(
     body: MessageOriginate,
     principal: Principal = Depends(requires("messages.send")),
+    turn_trust: _TurnTrust = None,
+    turn_conversation: _TurnConversation = None,
 ):
     """Originate a NEW message (start a thread) -- the agent-initiated counterpart
     of /reply. One verb, routed by recipient:
@@ -1899,6 +2045,7 @@ def send_message(
         raise HTTPException(400, "recipient (to) is required")
     if not body.body.strip():
         raise HTTPException(400, "message body is empty")
+    body.body = _letter(body.body)
 
     channel = (body.channel or "").strip().lower()
     # Person-recipient resolution: 'owner' or a users.handle -> that person's
@@ -1913,11 +2060,6 @@ def send_message(
             raise HTTPException(
                 400, "needs_reply is for a message to a colleague agent; a person "
                      "or a chat cannot be reminded by the node")
-        if _reply_obligation_config() is None:
-            raise HTTPException(
-                503, "reply obligations are not configured on this node "
-                     "(SN_REPLY_WAKE_WINDOW_SECONDS, SN_REPLY_MAX_ATTEMPTS): "
-                     "nothing was sent. Send without needs_reply, or ask the operator.")
 
     result = None
     with cursor(commit=True) as cur:
@@ -1926,6 +2068,27 @@ def send_message(
         cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
         body.origin = _voice_live_origin(cur, body.origin)
 
+        # A program that writes for the agent (a register telling its decision) does not say
+        # whether it asks or answers. In a wake that is known: what goes to whoever asked is the
+        # answer to their question, and no model has to name the number.
+        asked = None
+        if body.needs_reply is None and not is_external and (principal.role or "") == "agent":
+            cur.execute("SELECT max(id) AS id FROM sn_core.wake_questions(%s, %s::bigint[]) WHERE party = %s",
+                        (principal.username, _wake_messages(cur, principal), "agent:" + body.to))
+            asked = cur.fetchone()["id"]
+    if asked:
+        got = reply_to_message(MessageReply(to_message_id=asked, body=body.body, trust=body.trust, final=True),
+                               principal, turn_trust)
+        return dict(got, id=got["outbound_id"])
+
+    with cursor(commit=True) as cur:
+        cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
+        # A guest's login looks like an address and is none: an answer mailed to it reached
+        # nobody, and the note about it went to the guest instead.
+        if is_external and body.to.strip().lower().endswith(NO_MAIL):
+            raise HTTPException(400, "nothing was sent: this person has no mail, only their chat with you. What they "
+                                     "should read is your last text in the turn that serves that chat.")
+
         # A desk is a real internal destination with a real reader, and it has no
         # agent process by design: desk_history folds internal messages addressed
         # to `desk:<id>` into the conversation as assistant turns,
@@ -1933,39 +2096,29 @@ def send_message(
         # to it -- refusing a desk broke the relay path and the acceptance run
         # caught it as A2 and A6 (HTTP 400, "no active agent 'desk:...'").
         _to_a_desk = body.to.startswith("desk:")
+        _here = _turn_talk(cur, principal, turn_conversation)
 
         # An agent may write into its OWN desk through the authenticated relay path and
         # nowhere else. Refuse a foreign desk HERE, before a row exists, so the
         # agent reads the refusal in its tool result; the delivery gate alone
         # blocked the row afterwards and the sender believed it had answered.
-        # Except when it is plainly an answer: the desk's own agent asked this
-        # agent something from that desk and is still waiting. Then the send is
-        # re-addressed to the asker and becomes the reply below, which the system
-        # relays into the desk.
         # The same holds on a chat channel (channel=web-chat, to=desk:<id>): the
         # outbound compose path renders into that desk too (architect review
         # the prior write path). There the refusal is unconditional: an answer to a
         # colleague is internal mail, never a chat line written as someone else.
-        _desk_question = None
+        # An answer to a colleague goes by the number of their message.
         if _to_a_desk and (principal.role or "") == "agent":
             _desk_exists, _desk_agent = _desk_owner(cur, body.to)
             if _desk_agent != principal.username:
-                if _desk_exists and _desk_agent and not is_external:
-                    _desk_question = _open_question_for_desk(
-                        cur, principal.username, body.to, _desk_agent,
-                        principal.tenant_id)
-                if _desk_question is None:
-                    raise HTTPException(
-                        403,
-                        f"'{principal.username}' may not write into {body.to}: "
-                        + (f"that chat belongs to '{_desk_agent}'. "
-                           if _desk_exists else "no such chat. ")
-                        + "To answer a colleague, reply to their message: "
-                        "inbox_reply(<their message id>, <answer>) or comm.sh reply "
-                        "--to <their message id>. The system puts your answer into "
-                        "the chat of whoever is waiting.")
-                body.to = _desk_agent
-                _to_a_desk = False
+                raise HTTPException(
+                    403,
+                    f"'{principal.username}' may not write into {body.to}: "
+                    + (f"that chat belongs to '{_desk_agent}'. "
+                       if _desk_exists else "no such chat. ")
+                    + "To answer a colleague, reply to their message: "
+                    "inbox_reply(<their message id>, <answer>) or comm.sh reply "
+                    "--to <their message id>. The system puts your answer into "
+                    "the chat of whoever is waiting.")
 
         if not is_external:
             # Verify the recipient is a live agent BEFORE inserting. A row that is
@@ -2029,136 +2182,86 @@ def send_message(
             # when one did, and the ORIGIN the request arrived on. Without the
             # first, "alex sent this" and "the voice line sent this as alex
             # because a person was on a call" are the same row.
-            _prov = {}
-            if getattr(principal, "acting_service", None):
-                _prov["acting_service"] = principal.acting_service
-            if body.origin:
-                _prov["origin"] = body.origin
-            _meta = {"source": "comm-send", **({"origin": body.origin} if body.origin else {})}
-            if body.needs_reply:
-                _meta["needs_reply"] = True
+            _prov = _filled(acting_service=getattr(principal, "acting_service", None), origin=body.origin)
+            _trust = _known_trust(turn_trust or body.trust)
+            _hurry = body.urgent and not _to_a_desk
+            _urgent = _hurry and ((principal.role or "") != "agent" or _trust in ("trusted", "full"))
+            _meta = _filled(source="comm-send", origin=body.origin, trust=_trust, turn_conversation=_here,
+                            needs_reply=body.needs_reply, news=body.needs_reply is False, urgent=_urgent)
             _thread = ext
-            _question = None
-            _relay_to = None
-            if _desk_question is not None:
-                _question = _desk_question
-            elif (not _to_a_desk and (principal.role or "") == "agent"
-                  and body.to != principal.username):
-                # Never to itself (#9): the voice line hands work to the agent's own
-                # back office with to=self, so a second hand-off on the same call
-                # found the first still open, was taken as its answer, and the line
-                # read the new request back to the caller as the result.
-                _question = _open_question_from(cur, principal.username, body.to,
-                                                principal.tenant_id)
-            # An agent in a chat talks in the chat (owner, 2026-11-26): a new
-            # question from a chat turn is the sender's @call there, written as
-            # its message in the chat; the chat's rules (everyone sees it, the
-            # asker goes on after the answer, one wake per direction) follow.
+            begin_talk(cur, ext)
+            # A letter without a number is a new letter, whatever is open between the two:
+            # an answer names what it answers (/reply).
+            # Whom it may begin to write to: the same grants as for people outside
+            # (routes/contacts.py). A service that carries the agent's identity is
+            # the node itself: the voice line hands work to the agent this way.
+            if (not _to_a_desk and (principal.role or "") == "agent"
+                    and not getattr(principal, "acting_service", None)):
+                _peers = may_write_to(cur, principal.username)
+                if _peers is not None and body.to.lower() not in _peers:
+                    raise HTTPException(
+                        403, f"nothing was sent: you may write to {', '.join(_peers) or 'nobody'}, not to {body.to}. "
+                             "To answer a letter, use inbox_reply with its number. "
+                             "What a person in a chat should read goes into your own answer there.")
+            # A question to a colleague is internal mail, from a chat too (owner,
+            # 2026-12-23): the person in the chat reads neither it nor the answer
+            # (a guest read how large a discount the crew was ready to give). A
+            # colleague is brought into the chat with @name only. The asker is woken
+            # by the answer and goes on in its chat (_answer_route).
             _in_chat = None
-            if (not _question and not _to_a_desk and (principal.role or "") == "agent"
+            if (not _to_a_desk and (principal.role or "") == "agent"
                     and body.to != principal.username):
                 _in_chat = _speaks_in_chat(cur, body.origin, principal.username)
+            # The person must not sit in silence while the agent waits for a colleague.
+            _talking = _in_chat or _here
+            asked = None
+            if _talking and body.needs_reply and not _to_a_desk:
+                asked = _person_waiting(cur, _talking, principal.username, principal.turn_wake)
+                if asked and not asked["told"]:
+                    _tell_to_wait(cur, _talking, principal.username, asked)
+            cur.execute(
+                "INSERT INTO sn_core.messages "
+                "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
+                "   recipient, content, content_type, metadata, provenance_chain, tenant_id) "
+                "VALUES ('internal', %s, %s, %s, 'inbound', %s, %s, %s, 'text/plain', %s, %s, %s) "
+                "RETURNING id",
+                (body.to, ext, _thread, principal.username, body.to, body.body,
+                 Json(_meta), Json(_prov), principal.tenant_id),
+            )
+            new_id = cur.fetchone()["id"]
+            _settle(cur, new_id, principal.username, _talking or (body.origin or {}).get("conversation"),
+                    asked and asked["id"], principal.turn_wake)
+            # An agent-to-agent send is inbound FOR THE RECIPIENT, so it is
+            # recorded exactly as /inbound records one. Without this the
+            # internal bus was the one message path leaving no trace at all --
+            # a handoff between two agents was invisible everywhere -- and the
+            # note at /inbound claiming these "emit from comm.sh" was untrue:
+            # the communication component only ever sees channel messages,
+            # never a row core-api writes.
+            emit(cur, actor=f"agent:{principal.username}",
+                 event_type="message.inbound",
+                 entity_type="message", entity_id=str(new_id),
+                 payload={"from": principal.username, "to": body.to,
+                          "channel": "internal",
+                          "preview": (body.body or "")[:120]})
+            result = {"ok": True, "id": new_id, "channel_type": "internal",
+                      "direction": "inbound", "sender": principal.username,
+                      "to": body.to, "external_id": ext}
             if _in_chat:
-                _said = body.body.strip()
-                if not re.match(r"@%s\b" % re.escape(body.to), _said, re.I):
-                    _said = "@%s %s" % (body.to, _said)
-                _rid, _calls = _system_relay(cur, _in_chat, None, principal.username,
-                                             body.origin, _said, principal.tenant_id)
-                _mine = [c for c in _calls if c["agent"].lower() == body.to.lower()]
-                _woken = any(c["woken"] for c in _mine)
-                # What happened, said plainly (D4, docs/chat-contract.md): the old note
-                # promised the colleague would see a call that woke nobody, and
-                # gave "already called" as the reason for a disabled colleague.
-                if _woken:
-                    _note = ("asked in the chat as @%s; the answer comes into the chat, "
-                             "and you are woken with it" % body.to)
-                elif not _mine:
-                    _note = ("written in the chat, but @%s is not an active agent here "
-                             "(disabled or unknown): nobody was called" % body.to)
-                else:
-                    _note = ("written in the chat, but it did not reach @%s: you already "
-                             "called @%s since the person last wrote, and one call per "
-                             "colleague is allowed until the person writes again. Wait "
-                             "for its answer, or tell the person what you still need"
-                             % (body.to, body.to))
-                result = {"ok": True, "id": _rid, "channel_type": "internal",
-                          "direction": "inbound", "sender": principal.username,
-                          "to": body.to, "in_chat": _in_chat, "called": _woken,
-                          "note": _note}
-            else:
-                if _question:
-                    # treated as the reply it is. Same fields /reply writes.
-                    q_meta = _question["metadata"] or {}
-                    q_ext = _question["external_id"] or ""
-                    _thread = _question["thread_id"] or q_ext or ext
-                    _meta.update({"reply_to_message_id": _question["id"],
-                                  "in_reply_to": q_ext, "references": q_ext,
-                                  "origin": q_meta.get("origin"), "coerced_reply": True})
-                    _relay_to, _wakes, _own = _answer_route(cur, _question["id"], q_meta,
-                                                            body.to, principal.username)
-                    if _relay_to:
-                        _meta["relayed_by_system"] = True
-                    if _own:
-                        _meta["answers_your_chat_question"] = True
-                cur.execute(
-                    "INSERT INTO sn_core.messages "
-                    "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
-                    "   recipient, content, content_type, metadata, provenance_chain, tenant_id) "
-                    "VALUES ('internal', %s, %s, %s, 'inbound', %s, %s, %s, 'text/plain', %s, %s, %s) "
-                    "RETURNING id",
-                    (body.to, ext, _thread, principal.username, body.to, body.body,
-                     Json(_meta), Json(_prov), principal.tenant_id),
-                )
-                new_id = cur.fetchone()["id"]
-                if _question:
-                    cur.execute(
-                        "UPDATE sn_core.message_state SET status = 'processed', "
-                        "processed_at = now(), updated_at = now() WHERE message_id = %s",
-                        (_question["id"],),
-                    )
-                # A message back to the asker answers what it asked. Agents answer
-                # with send as often as with reply, and a request left open after
-                # that would remind an agent that has already answered and then
-                # report it to the asker as silent.
-                cur.execute(
-                    "UPDATE sn_core.message_state ms SET status = 'processed', "
-                    "       processed_at = now(), updated_at = now() "
-                    "FROM sn_core.messages m "
-                    "WHERE ms.message_id = m.id AND m.channel_type = 'internal' "
-                    "  AND m.direction = 'inbound' AND m.sender = %s AND m.recipient = %s "
-                    "  AND m.tenant_id = %s AND ms.status = 'awaiting_reply'",
-                    (body.to, principal.username, principal.tenant_id),
-                )
-                if _relay_to:
-                    _system_relay(cur, _relay_to, new_id, principal.username,
-                                  _meta.get("origin"), body.body, principal.tenant_id,
-                                  skip=(body.to,) if (_question and _wakes) else ())
-                    # Delivered in the chat: not news for the agent that asked (see
-                    # /reply), unless the route says the answer wakes it.
-                    if not (_question and _wakes):
-                        cur.execute(
-                            "UPDATE sn_core.message_state SET status = 'processed', "
-                            "processed_at = now(), updated_at = now() WHERE message_id = %s",
-                            (new_id,),
-                        )
-                if _question:
-                    _after_voice_answer(cur, new_id, _meta.get("origin"))
-                # An agent-to-agent send is inbound FOR THE RECIPIENT, so it is
-                # recorded exactly as /inbound records one. Without this the
-                # internal bus was the one message path leaving no trace at all --
-                # a handoff between two agents was invisible everywhere -- and the
-                # note at /inbound claiming these "emit from comm.sh" was untrue:
-                # the communication component only ever sees channel messages,
-                # never a row core-api writes.
-                emit(cur, actor=f"agent:{principal.username}",
-                     event_type="message.inbound",
-                     entity_type="message", entity_id=str(new_id),
-                     payload={"from": principal.username, "to": body.to,
-                              "channel": "internal",
-                              "preview": (body.body or "")[:120]})
-                result = {"ok": True, "id": new_id, "channel_type": "internal",
-                          "direction": "inbound", "sender": principal.username,
-                          "to": body.to, "external_id": ext}
+                result["note"] = (
+                    "sent as internal mail: nobody in the chat sees it. You are woken "
+                    "with the answer and go on in the chat then"
+                    if body.needs_reply else "sent as internal mail: nobody in the chat sees it")
+                cur.execute("SELECT 1 FROM sn_config.agents WHERE slug = %s AND enabled", (body.to,))
+                if cur.fetchone() is None:
+                    result["note"] = ("%s is disabled and will not read this: tell the person, or "
+                                      "ask somebody else" % body.to)
+                    # told here, so /held says nothing more, and nobody waits for the answer
+                    cur.execute("UPDATE sn_core.message_state SET tags = array_append(tags, %s) "
+                                "WHERE message_id = %s", (HELD_TAG, new_id))
+            if _hurry and not _urgent:
+                result["note"] = " ".join(filter(None, (
+                    result.get("note"), "Sent as ordinary mail, not as urgent: this turn does not serve an administrator.")))
         else:
             # External outbound: resolve the originating agent's mailbox on this
             # channel; the outbound-pass transmits the queued row.
@@ -2196,8 +2299,11 @@ def send_message(
             domain = mailbox.split("@")[-1] if "@" in mailbox else _NODE_DOMAIN
             out_msgid = email.utils.make_msgid(domain=domain)
             subject = (body.subject or "").strip() or "Message from smart-node"
+            # Whose request it serves and where: a letter that is not delivered comes
+            # back to the agent in that conversation and with that trust.
             out_meta = {"subject": subject, "in_reply_to": "", "references": "",
-                        "source": "comm-send", "agent": principal.username}
+                        **_filled(source="comm-send", agent=principal.username, turn_conversation=_here,
+                                  trust=_known_trust(turn_trust or body.trust))}
             # Web chat is addressed by DESK, and the desk lives in thread_id.
             # A mail or telegram row needs no thread to be delivered -- the
             # address carries it -- but the browser fetches history per desk,
@@ -2206,6 +2312,8 @@ def send_message(
             # only answering inside one; leaving it null produced a row
             # that looked sent and reached nobody.
             out_thread = body.to if str(body.to).startswith("desk:") else None
+            if chan == "web-chat" and turn_talks() is not None:
+                out_thread = _here if str(_here).startswith("desk:") else None
             if chan == "web-chat" and out_thread is None:
                 # The person was named by handle, so `to` is their chat address
                 # and not a desk. Answer "which desk" the only way that cannot
@@ -2238,17 +2346,19 @@ def send_message(
                         f"agent '{principal.username}' has no chat desk with "
                         f"'{body.to}' yet, so there is nowhere to put this "
                         f"message; the person has to open a chat with them first")
-            cur.execute(
-                "INSERT INTO sn_core.messages "
-                "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
-                "   recipient, recipients, content, content_type, metadata, tenant_id) "
-                "VALUES (%s, %s, %s, %s, 'outbound', %s, %s, %s, %s, 'text/plain', %s, %s) "
-                "RETURNING id",
-                (chan, mailbox, out_msgid, out_thread, mailbox, body.to,
-                 Json(_recipient_rows(body.to, body.cc)) if body.cc else None,
-                 body.body, Json(out_meta), principal.tenant_id),
-            )
-            out_id = cur.fetchone()["id"]
+            with as_node(cur, chan != "web-chat"):
+                cur.execute(
+                    "INSERT INTO sn_core.messages "
+                    "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
+                    "   recipient, recipients, content, content_type, metadata, tenant_id) "
+                    "VALUES (%s, %s, %s, %s, 'outbound', %s, %s, %s, %s, 'text/plain', %s, %s) "
+                    "RETURNING id",
+                    (chan, mailbox, out_msgid, out_thread, mailbox, body.to,
+                     Json(_recipient_rows(body.to, body.cc)) if body.cc else None,
+                     body.body, Json(out_meta), principal.tenant_id),
+                )
+                out_id = cur.fetchone()["id"]
+            _settle(cur, out_id, principal.username)
             # Composed and queued -- message.sent, the same event the
             # communication component records when it queues a reply, carrying
             # the same fields. Transmission is a separate fact and belongs to
@@ -2512,6 +2622,11 @@ class _WebchatRecord(BaseModel):
     # The tools the turn called, by name: the chat's line under the answer is
     # read from the bus row (step 2 of the chat on the bus).
     tools: list[str] | None = None
+    # Why no answer came ({code, reason, until}): the words are lib/turn_failures.py's.
+    failure: dict | None = None
+    # What the turn went through before it answered (a wait for a free process, a second
+    # try): shown to a node manager in debug mode only.
+    trouble: str | None = None
     # On a person's message recorded when sent: the newest chat row the agent
     # was shown with it (the chat tail). The next turn's tail
     # starts after it.
@@ -2539,6 +2654,8 @@ def _record_answer(cur, body: "_WebchatRecord", agent: str, turns, extra=None) -
         return {"ok": False, "recorded": 0, "ids": [], "reason": f"unknown turn_state {state!r}"}
     if any((t.role or "").lower().startswith("u") for t in turns):
         return {"ok": False, "recorded": 0, "ids": [], "reason": "an answer has no person turns"}
+    for t in turns:
+        t.text = without_silence(t.text)
     cur.execute(
         "SELECT id, sender, thread_id, tenant_id FROM sn_core.messages "
         "WHERE id = %s AND channel_type = 'web-chat' AND direction = 'inbound'",
@@ -2560,7 +2677,27 @@ def _record_answer(cur, body: "_WebchatRecord", agent: str, turns, extra=None) -
         found = [r for r in found if not (r["metadata"] or {}).get("not_delivered")]
     already = [r["id"] for r in found]
     if already:
-        return {"ok": True, "recorded": 0, "ids": already, "thread_id": asked["thread_id"]}
+        return {"ok": True, "recorded": 0, "ids": already, "thread_id": asked["thread_id"],
+                "report": any((r["metadata"] or {}).get("report") for r in found)}
+    # A last text that is not the answer stays on record as the agent's report, and the
+    # chat does not draw it.
+    report = False
+    did = None
+    if state in ("completed", "errored") and not (extra or {}).get("not_delivered"):
+        cur.execute(
+            "SELECT sn_core.turn_outcome(%s, m.id, coalesce((SELECT min(r.read_at) FROM sn_core.message_reads r "
+            "         WHERE r.message_id = m.id AND r.agent = %s), m.received_at)) AS did "
+            "FROM sn_core.messages m WHERE m.id = %s", (agent, agent, body.answering))
+        did = cur.fetchone()["did"]
+        silent = all(is_silence(t.text) for t in turns)
+        # A turn that failed after its answer had gone out did not fail for the person.
+        report = did in ("answered", "waiting") and (not silent or state == "errored")
+        if report:
+            state = "completed"
+        elif state == "completed" and body.failure and silent and did == "open":
+            state = "errored"   # it worked and ended without a word: the person has no answer
+        if did == "waiting":
+            _hold_wait(cur, [body.answering])
     ids = []
     for t in turns:
         ext = email.utils.make_msgid(domain=f"web.{_NODE_DOMAIN}")
@@ -2571,9 +2708,12 @@ def _record_answer(cur, body: "_WebchatRecord", agent: str, turns, extra=None) -
             "VALUES ('web-chat', %s, %s, %s, 'outbound', %s, %s, %s, 'text/plain', %s, %s) "
             "RETURNING id",
             (asked["sender"], ext, asked["thread_id"], agent, asked["sender"],
-             _stored_turn(t.text),
+             turn_failures.PLAIN if state == "errored" else _stored_turn(t.text),
              Json({**(extra or {}), "source": "web-chat", "desk": body.session_id,
                    "answering": body.answering, "turn_state": state,
+                   **({"failure": turn_failures.stored(body.failure)} if state == "errored" else {}),
+                   **({"trouble": body.trouble[:turn_failures.REASON_CHARS]} if body.trouble else {}),
+                   **({"report": True} if report else {}),
                    **({"tools": [str(n)[:128] for n in body.tools[:50]]}
                       if body.tools is not None else {})}),
              asked["tenant_id"]),
@@ -2593,11 +2733,11 @@ def _record_answer(cur, body: "_WebchatRecord", agent: str, turns, extra=None) -
     elif state == "errored" or (extra or {}).get("not_delivered"):
         chat_reads.chat_agent_never_saw(cur, body.answering, agent, actor=f"agent:{agent}")
     # @name in a completed answer calls that agent in the chat
-    if state == "completed" and str(asked["thread_id"] or "").startswith("desk:"):
+    if state == "completed" and not report and str(asked["thread_id"] or "").startswith("desk:"):
         from routes.desks import mention_from_chat
         for t in turns:
             mention_from_chat(cur, str(asked["thread_id"])[len("desk:"):], agent, t.text)
-    return {"ok": True, "recorded": len(ids), "ids": ids, "thread_id": asked["thread_id"]}
+    return {"ok": True, "recorded": len(ids), "ids": ids, "thread_id": asked["thread_id"], "report": report}
 
 
 class _ReadRecord(BaseModel):
@@ -2632,7 +2772,7 @@ def record_webchat(body: _WebchatRecord):
     ident = (body.identity or "").strip()
     agent = (body.agent or "").strip()
     turns = [t for t in (body.turns or []) if (t.text or "").strip()]
-    if not turns and body.answering is not None and (body.turn_state or "completed") in ("completed", "stopped"):
+    if not turns and body.answering is not None and (body.turn_state or "completed") in ("completed", "stopped", "errored"):
         # An answer with no words is still the turn's outcome: a completed turn
         # that answered through its tools is the agent's silence, a stop before
         # any word is a stop. Dropped, the person's message had none (D2).
@@ -2652,13 +2792,9 @@ def record_webchat(body: _WebchatRecord):
             agent = row0["slug"]
         if body.answering is not None:
             return _record_answer(cur, body, agent, turns)
-        # Resolve the person address. Prefer the web-chat user_channel keyed by
-        # the identity brin passed; fall back to the node owner's web-chat
-        # channel; last, a synthetic address so the row still lands rather than
-        # being dropped (single-owner reality -- the browser operator IS the
-        # owner). Never silently discard: an unrecorded turn is the bug.
+        # The person's own web-chat address, by the identity brin passed.
         cur.execute(
-            "SELECT uc.address, uc.tenant_id FROM sn_config.user_channels uc "
+            "SELECT uc.address, uc.tenant_id, u.role FROM sn_config.user_channels uc "
             "JOIN sn_config.users u ON u.id = uc.user_id "
             "WHERE uc.channel_slug = 'web-chat' AND uc.enabled "
             "AND (uc.address = %s OR u.email = %s OR u.handle = %s "
@@ -2667,46 +2803,30 @@ def record_webchat(body: _WebchatRecord):
             (ident, ident, ident.lower(), ident),
         )
         row = cur.fetchone()
-        if row is None:
-            cur.execute(
-                "SELECT uc.address, uc.tenant_id FROM sn_config.user_channels uc "
-                "JOIN sn_config.users u ON u.id = uc.user_id "
-                "WHERE uc.channel_slug = 'web-chat' AND uc.enabled "
-                "AND u.active AND u.archived_at IS NULL ORDER BY uc.user_id LIMIT 1",
-                (),
-            )
-            row = cur.fetchone()
         if row is not None:
-            addr, tenant = row["address"], row["tenant_id"]
+            addr, tenant, guest = row["address"], row["tenant_id"], row["role"] == "guest"
         else:
-            addr, tenant = ("web:%s" % (ident or "owner")), 1
-            # Self-heal: register this synthetic address so cross-channel-history
-            # can find messages written here. Idempotent via ON CONFLICT.
-            # user_channels has UNIQUE (user_id, channel_slug), so this is safe.
-            if ident.lower() == "owner":
-                cur.execute(
-                    "SELECT id, tenant_id FROM sn_config.users "
-                    "WHERE role = 'super-admin' AND active AND archived_at IS NULL "
-                    "ORDER BY id LIMIT 1"
-                )
-            else:
-                cur.execute(
-                    "SELECT id, tenant_id FROM sn_config.users "
-                    "WHERE (email = %s OR handle = %s) AND active AND archived_at IS NULL "
-                    "LIMIT 1",
-                    (ident, ident.lower()),
-                )
-            heal_row = cur.fetchone()
-            if heal_row:
-                heal_tid = heal_row["tenant_id"] or 1
-                cur.execute(
-                    "INSERT INTO sn_config.user_channels "
-                    "(tenant_id, user_id, channel_slug, address, enabled) "
-                    "VALUES (%s, %s, 'web-chat', %s, true) "
-                    "ON CONFLICT (user_id, channel_slug) DO NOTHING",
-                    (heal_tid, heal_row["id"], addr),
-                )
-                tenant = heal_tid
+            # A person without a web-chat address gets one, so cross-channel-history
+            # finds what is written here. Nobody the node knows: nothing is written.
+            # It was written under the first person's address before, the owner's.
+            cur.execute(
+                "SELECT id, COALESCE(tenant_id, 1) AS tenant_id, role FROM sn_config.users "
+                "WHERE (email = %s OR handle = %s OR (role = 'super-admin' AND %s = 'owner')) "
+                "AND active AND archived_at IS NULL ORDER BY id LIMIT 1",
+                (ident, ident.lower(), ident),
+            )
+            who = cur.fetchone()
+            if who is None:
+                log.warning("record-webchat: nobody here is %r, not recorded", ident)
+                return {"ok": False, "recorded": 0, "ids": [], "reason": "unknown writer"}
+            addr, tenant, guest = "web:%s" % ident, who["tenant_id"], who["role"] == "guest"
+            cur.execute(
+                "INSERT INTO sn_config.user_channels "
+                "(tenant_id, user_id, channel_slug, address, enabled) "
+                "VALUES (%s, %s, 'web-chat', %s, true) "
+                "ON CONFLICT (user_id, channel_slug) DO NOTHING",
+                (tenant, who["id"], addr),
+            )
         # One thread per conversation so a desk's turns chain together and
         # read_thread can walk them; fall back to the person when brin sends no
         # session id.
@@ -2762,10 +2882,11 @@ def record_webchat(body: _WebchatRecord):
             mid = cur.fetchone()["id"]
             if is_user:
                 # Same door, same reasoning as the voice line: brin only reaches
-                # here for a desk turn a signed-in person produced.
+                # here for a desk turn a signed-in person produced. A guest came by a
+                # link: their key proves the phone, not the person.
                 try:
-                    stamp_identity(cur, mid, "web-chat", addr, proof="session",
-                                   evidence={"desk": body.session_id})
+                    stamp_identity(cur, mid, "web-chat", addr, proof=None if guest else "session",
+                                   evidence={"desk": body.session_id, **({"came_by": "guest link"} if guest else {})})
                 except Exception as _ie:  # pragma: no cover -- diagnostics only
                     log.warning("identity not stamped for web-chat %s: %s", mid, _ie)
             cur.execute(
@@ -2925,6 +3046,30 @@ def messages_by_contact(identity: str = None, contact_id: int = None, limit: int
             "messages": rows}
 
 
+@router.get("/earlier-chats", response_model=dict)
+def earlier_chats(conversation: str, limit: int = 12,
+                  principal: Principal = Depends(requires("messages.read"))):
+    """What a returning guest and this agent said in their earlier chats, oldest first,
+    in the shape of /by-contact: brin puts it into the guest's turn. The caller names the
+    chat, not the person; who that is, the chat's owner says (_guests_chats)."""
+    party, params = "TRUE", []
+    if _must_scope(principal, False):
+        party, params = _party_clause(principal.username)
+    refused, refused_params = _refused_hidden(principal)
+    with cursor() as cur:
+        cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
+        chats = [c for c in _guests_chats(cur, conversation) if c != conversation]
+        if not chats:
+            return {"messages": []}
+        cur.execute(
+            "SELECT m.channel_type, m.direction, m.sender, m.recipient, m.content, m.received_at "
+            "  FROM sn_core.messages m JOIN sn_core.message_state ms ON ms.message_id = m.id "
+            " WHERE m.conversation = ANY(%s) AND m.channel_type = 'web-chat' AND " + party +
+            "   AND " + refused + _NOT_TAKEN_BACK + " ORDER BY m.id DESC LIMIT %s",
+            (chats, *params, *refused_params, max(1, min(limit, 30))))
+        return {"display_name": "this guest", "messages": list(reversed(cur.fetchall()))}
+
+
 # A search of a dozen words is a pasted paragraph; the rest would only slow the query.
 _SEARCH_MAX_WORDS = 8
 
@@ -3009,6 +3154,13 @@ def messages_search(body: _MessageSearch,
         cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
         where = []
         args = {"lim": max(1, min(body.limit, 100))}
+        own = turn_talks()
+        if own is not None:
+            if len(own) == 1:       # a returning guest: their earlier chats too, for this search
+                cur.execute("SELECT set_config('sn.talks', sn_core.guests_chats(%s)::text, true)", (own[0],))
+            ident = ""      # whose messages exist elsewhere is not this turn's to learn
+            if not words:
+                return {"contact": None, "messages": []}
         if ident:
             cur.execute(
                 "SELECT contact_id FROM sn_config.contact_channels "
@@ -3252,20 +3404,28 @@ def messages_recall(body: _Recall, principal: Principal = Depends(requires("mess
             return 10 ** 6
         return (now - (t if t.tzinfo else t.replace(tzinfo=timezone.utc))).total_seconds() / 86400.0
 
+    # A turn for anybody but an administrator: this conversation, and neither the
+    # agent's memory nor everybody's tasks.
+    with cursor():
+        narrow = turn_talks() is not None
+    _not_here = {"status": "not_searched", "note": "only this conversation is searched in this turn", "hits": []}
     sources = {}
     # memory goes out first and runs beside the other two: it waits on an embedding,
     # the slowest of the three, and the call as a whole should cost the slowest
     from concurrent.futures import ThreadPoolExecutor
     pool = ThreadPoolExecutor(max_workers=1)
     mem_future = None
-    if getattr(principal, "actor_kind", None) == "agent":
+    if getattr(principal, "actor_kind", None) == "agent" and not narrow:
         with cursor() as cur:
             cur.execute("SET LOCAL search_path TO sn_core, sn_config, public")
             stems = [re.sub(r"\\(.)", r"\1", p[1:-1]) for p in _stem_patterns(cur, q)]
         mem_future = pool.submit(_recall_memory, principal.username, q, limit, words, stems)
     # tasks
-    rows = _ps._planner_get("api/v1/tasks/search?" + urllib.parse.urlencode({"q": q, "limit": 50}))
-    if rows is None:
+    rows = None if narrow else _ps._planner_get(
+        "api/v1/tasks/search?" + urllib.parse.urlencode({"q": q, "limit": 50}))
+    if narrow:
+        sources["tasks"], task_hits = dict(_not_here), []
+    elif rows is None:
         sources["tasks"] = {"status": "not_read", "reason": "the planner did not answer", "hits": []}
         task_hits = []
     else:
@@ -3301,7 +3461,9 @@ def messages_recall(body: _Recall, principal: Principal = Depends(requires("mess
     else:
         sources["messages"] = {"status": "not_read", "reason": "the conversation search failed", "hits": []}
 
-    if mem_future is not None:
+    if narrow:
+        sources["memory"] = dict(_not_here)
+    elif mem_future is not None:
         try:
             sources["memory"] = mem_future.result(timeout=20)
         except Exception as ex:  # a failed source is reported, not hidden
@@ -3373,6 +3535,10 @@ def chat_history_for_message(
         raise HTTPException(400, "limit must be 1..100")
     with cursor() as cur:
         if _visible_message(cur, principal, message_id, "inbound") is None:
+            if turn_talks() is not None:
+                # Another conversation reads as an empty one: a refusal that names it
+                # tells the turn that it exists.
+                return {"total": 0, "turns": [], "older": None}
             raise HTTPException(404, "message not found")
         _refuse_outside_wake(cur, principal, message_id)
         cur.execute(
@@ -3469,9 +3635,8 @@ def sweep_reply_obligations(cur):
 
     Runs inside the Runner's poll (agents_with_pending_work), in its transaction,
     because that is the one place that already decides who is woken. It does not
-    wake anyone itself: a reminder is an ordinary internal message, and the poll
-    that follows wakes the agent for it the way it wakes it for any other, with
-    the reason in its inbox.
+    wake anyone itself: a reminder is the question, new again, and the poll that
+    follows wakes the agent for it the way it wakes it for any other.
 
     An agent in the middle of a run is left alone and the attempt is not spent:
     it may be writing the answer. The reminder goes out once it is free and the
@@ -3479,44 +3644,55 @@ def sweep_reply_obligations(cur):
     longer exists as an agent, the sender is told and the request is closed with
     the tag obligation:unanswered.
     """
-    cfg = _reply_obligation_config()
-    if cfg is None:
-        return
-    window, max_attempts = cfg
+    window, max_attempts = _reminder_setting()
+    # Held since the last look: the window starts here. What waits for a colleague is not
+    # reminded about: the colleague is.
     cur.execute(
-        "SELECT m.id, m.sender, m.recipient, m.content, m.tenant_id, m.received_at, m.metadata, ms.wake_attempts, "
+        "UPDATE sn_core.message_state SET wake_attempts = GREATEST(wake_attempts, 1), "
+        "       wake_next_at = now() + make_interval(secs => %s) "
+        "WHERE status = 'awaiting_reply' AND (wake_next_at IS NULL OR (wake_next_at <= now() AND sn_core.waits(message_id)))",
+        (window,))
+    cur.execute(
+        "SELECT m.id, m.sender, m.content, m.tenant_id, m.received_at, m.metadata, ms.wake_attempts, "
+        "       COALESCE(a.slug, m.recipient) AS recipient, m.channel_type, m.recipient AS mailbox, m.thread_id, "
+        "       sn_core.waiting_party(m.id) AS party, "
         "       (a.slug IS NOT NULL) AS reachable, COALESCE(a.title, m.recipient) AS recipient_name "
         "FROM sn_core.message_state ms "
         "JOIN sn_core.messages m ON m.id = ms.message_id "
-        "LEFT JOIN sn_config.agents a ON a.slug = m.recipient AND a.enabled "
-        "                            AND a.archived_at IS NULL "
-        "LEFT JOIN sn_core.agent_runtime r ON r.agent_slug = m.recipient "
+        "LEFT JOIN LATERAL (SELECT g.slug, g.title FROM sn_config.agents g "
+        "     WHERE g.enabled AND g.archived_at IS NULL AND (g.slug = m.recipient "
+        "        OR (m.channel_type NOT IN ('internal', 'system') AND EXISTS (SELECT 1 FROM sn_config.agent_channels ac "
+        "            JOIN sn_config.channels c ON c.id = ac.channel_id WHERE ac.agent_id = g.id AND ac.enabled "
+        "             AND ac.instance_ref = m.recipient AND c.slug = m.channel_type))) LIMIT 1) a ON true "
         "WHERE ms.status = 'awaiting_reply' AND ms.wake_next_at <= now() "
-        "  AND (a.slug IS NULL OR NOT (COALESCE(r.status, 'free') = 'busy' "
-        "       AND (r.lease_until IS NULL OR r.lease_until >= now()))) "
+        # not while it works on this conversation
+        "  AND NOT EXISTS (SELECT 1 FROM sn_core.agent_wakes w WHERE w.agent_slug = a.slug "
+        "                    AND w.conversation IN (m.conversation, '*') AND w.lease_until >= now()) "
         "ORDER BY m.id FOR UPDATE OF ms SKIP LOCKED")
     for row in cur.fetchall():
         mid = row["id"]
+        to_person = not row["party"].startswith("agent:") and row["sender"] != "system"
         if row["reachable"] and row["wake_attempts"] < max_attempts:
-            attempt = row["wake_attempts"] + 1
-            _tell_agent(
-                cur, row["recipient"],
-                "Reminder from the node (attempt %d of %d): message #%d from %s asked "
-                "you for a reply and has none yet. Answer it with inbox_reply("
-                "to_message_id=%d), or close it with inbox_dismiss(message_id=%d) if no "
-                "answer is owed." % (attempt, max_attempts, mid, row["sender"], mid, mid),
-                mid, row["tenant_id"], "reply-obligation")
+            # The question itself is handed over once more, under its own number. A person's
+            # message on a channel is no letter to the agent: about it the node writes one.
+            internal = row["channel_type"] in ("internal", "system")
             cur.execute(
-                "UPDATE sn_core.message_state SET wake_attempts = %s, "
-                "       wake_next_at = now() + make_interval(secs => %s), updated_at = now() "
-                "WHERE message_id = %s AND status = 'awaiting_reply'",
-                (attempt, window, mid))
+                "UPDATE sn_core.message_state SET wake_attempts = wake_attempts + 1, updated_at = now(), "
+                "       status = CASE WHEN %s THEN 'new' ELSE status END, "
+                "       handed_at = CASE WHEN %s THEN NULL ELSE handed_at END, "
+                "       handed_count = CASE WHEN %s THEN 0 ELSE handed_count END, "
+                "       wake_next_at = CASE WHEN %s THEN NULL ELSE now() + make_interval(secs => %s) END "
+                "WHERE message_id = %s", (internal, internal, internal, internal, window, mid))
+            if not internal:
+                _tell_agent(
+                    cur, row["recipient"],
+                    "Reminder from the node (attempt %d of %d): a person still waits for your answer to message "
+                    "#%d: \"%s\". What you write now goes to them: the "
+                    "result, or that it could not be done and why."
+                    % (row["wake_attempts"] + 1, max_attempts, mid, " ".join(row["content"].split())[:300]),
+                    mid, row["tenant_id"], "reply-obligation")
             continue
-        cur.execute(
-            "UPDATE sn_core.message_state SET status = 'processed', processed_at = now(), "
-            "       updated_at = now(), tags = array_append(tags, 'obligation:unanswered') "
-            "WHERE message_id = %s AND status = 'awaiting_reply'",
-            (mid,))
+        _end_wait(cur, [mid], "obligation:unanswered")
         cur.execute(
             "SELECT 1 FROM sn_config.agents WHERE slug = %s AND enabled "
             "AND archived_at IS NULL", (row["sender"],))
@@ -3526,7 +3702,23 @@ def sweep_reply_obligations(cur):
         meta = row["metadata"] or {}
         chat = _relay_desk_for(cur, meta.get("origin"), row["sender"], meta, answering=row["recipient"]) \
             if row["sender"] == "system" else None
-        if chat:
+        if to_person:
+            # Honest and once: they were told somebody was working on it.
+            said = "There is no answer to your message: \"%s\". Please ask again." % (
+                " ".join(row["content"].split())[:200])
+            if row["party"].startswith("desk:"):
+                _system_relay(cur, row["party"], mid, row["recipient"],
+                              {"channel": "internal", "conversation": row["party"]}, said, row["tenant_id"], calls=False)
+            else:
+                cur.execute(
+                    "INSERT INTO sn_core.messages (channel_type, channel_id, external_id, thread_id, direction, "
+                    "   sender, recipient, content, content_type, metadata, tenant_id) "
+                    "VALUES (%s, %s, %s, %s, 'outbound', %s, %s, %s, 'text/plain', %s, %s)",
+                    (row["channel_type"], row["mailbox"], email.utils.make_msgid(domain=_NODE_DOMAIN), row["thread_id"],
+                     row["mailbox"], row["sender"], said,
+                     Json({"source": "reply-obligation", "reply_to_message_id": mid,
+                           "subject": meta.get("subject") or "Your message"}), row["tenant_id"]))
+        elif chat:
             # The system asked on a person's behalf: they are the one left waiting.
             _system_relay(cur, chat, mid, row["recipient"], meta.get("origin"),
                           "Not done, no answer came: %s" % (meta.get("reminder_text") or "message #%d" % mid),

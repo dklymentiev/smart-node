@@ -11,6 +11,7 @@ import httpx
 from models.memory import (
     SmartSearchRequest, MemoryDocument, SmartSearchResult, MemoryContextResult,
 )
+from core.tls import TLS
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class MemoryService:
     def __init__(self, mesh_url: str = MESH_URL, timeout: int = TIMEOUT):
         self.mesh_url = mesh_url
         self.timeout = timeout
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = httpx.AsyncClient(verify=TLS, timeout=timeout)
         # Circuit breaker state
         self._failure_count = 0
         self._failure_threshold = 3

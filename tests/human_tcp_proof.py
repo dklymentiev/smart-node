@@ -171,8 +171,12 @@ def planner():
         q("SELECT count(*) FROM sn_core.messages WHERE recipient = 'testagent' "
           "AND channel_type = 'internal' AND sender = 'system' "
           "AND metadata->>'source' = 'planner' AND metadata->>'task_id' = '1'") == 1)
-    res("planner: the call is recorded as the planner acting for the owner",
-        events("identity.delegated_owner", service="planner", path="/api/notify") == 1)
+    # The assignee is an agent: it is woken by its own call, not mailed.
+    res("planner: the wake is recorded as the planner acting for the owner",
+        events("identity.delegated_owner", service="planner",
+               path="/api/agents/testagent/wake") == 1)
+    res("planner: an agent is not sent a person's notice",
+        events("identity.delegated_owner", service="planner", path="/api/notify") == 0)
 
 
 # ---- brin: the real watcher and runner ----------------------------------------
@@ -194,7 +198,7 @@ def brin():
         watcher = message_watcher.MessageWatcher()
         delivered = await watcher._deliver_desk(desk_msg)
         await watcher._mark_processed(doorbell)
-        await runner._notify_owner(7, "A task was paused", "check it", "circuit_tripped")
+        await runner._notify_owner(7, "was paused", "check it")
         try:
             reply = await runner._release_reply(inbound, "approved answer")
         except httpx.HTTPStatusError as e:

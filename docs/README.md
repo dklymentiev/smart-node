@@ -54,6 +54,7 @@ been asked of it yet. In order:
 | [public-domain.md](public-domain.md) | Putting a node on a domain the world can reach |
 | [runbook-backup.md](runbook-backup.md) | Backing it up |
 | [runbook-restore.md](runbook-restore.md) | Getting it back |
+| [guest-links.md](guest-links.md) | Letting people from outside talk to an agent, and closing that door |
 | [runbook-update.md](runbook-update.md) | Updating it |
 | [upgrade/](upgrade/) | What each version needs of you, one note per release |
 | [../SECURITY.md](../SECURITY.md) | What an agent can and cannot do to its node |

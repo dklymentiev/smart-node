@@ -25,7 +25,7 @@ class Message(BaseModel):
 # ============== Session Models (CLI) ==============
 
 class CreateSessionRequest(BaseModel):
-    service: str  # calling service identifier (e.g. "entis", "top-monitor", "rein") - REQUIRED
+    service: str  # calling service identifier (e.g. "rein", "my-service") - REQUIRED
     model: str = "haiku"
     system_prompt: Optional[str] = None
     timeout: int = 3600
@@ -79,7 +79,7 @@ class SessionCloseResponse(BaseModel):
 # ============== Cloud Provider Models ==============
 
 class ChatRequest(BaseModel):
-    service: str  # calling service identifier (e.g. "entis", "top-monitor", "rein") - REQUIRED
+    service: str  # calling service identifier (e.g. "rein", "my-service") - REQUIRED
     provider: Optional[Provider] = None  # if omitted, derived from model (bare name -> cli, slug -> openrouter)
     model: str
     messages: List[Message]

@@ -1,16 +1,20 @@
 """Notification chain -- POST /api/notify, POST /api/owner-alert.
 
-Resolves a planner assignee (= sn_config.users.email) to that user's enabled
+Resolves a person (= sn_config.users.email) to that user's enabled
 notification channels and writes ONE outbound sn_core.messages row per channel.
 The communication outbound-pass drains those rows and transmits them; this
 endpoint never sends.
 
-An AGENT assignee is not skipped: it gets its wake flag raised on
-sn_core.agent_runtime, which is how a planner task reaches the Runner at all --
-the planner is a separate database and nothing on this node can query it. That
-step is independent of channels, so it also holds for an agent that has them.
-Agents typically send no notification message (no user_channels rows), so the
-reply still reads {"sent": [], "woke": "<slug>"}.
+The caller words the notice (agnostic): subject, text, an optional
+short text for messengers, and an optional link given as kind and id. This
+endpoint knows nothing of tasks, statuses or mentions. It resolves the person,
+takes the channels the person has on (a caller may narrow them, never widen
+them), builds the link from SN_CONSOLE_URL and queues. A worded notice wakes
+nobody: an agent is woken by POST /api/agents/{slug}/wake.
+
+The old shape (task_id, event, title, summary) is still accepted while callers
+move over: core-api words it as before and, for an AGENT assignee, writes the
+task wake message (lib/task_wake.py). Remove it once no caller sends it.
 
 Mirrors the outbound-row pattern in routes/messages.py: SET LOCAL search_path
 so the seed-state trigger fires, and mint external_id via email.utils.make_msgid.
@@ -30,14 +34,16 @@ import os
 import urllib.request
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
 from psycopg2.extras import Json
 
 from auth import Principal
 from permissions import requires
 from db import cursor
 from events_emit import emit
-from lib import owner_alert
+from lib import owner_alert, task_wake
 
 log = logging.getLogger("core-api.notifications")
 
@@ -148,6 +154,31 @@ def _render_notification_html(title: str, task_id: int, template: str = "notific
             .replace("{{business_name}}", _htmlmod.escape(_BUSINESS_NAME)))
 
 
+def _render_html(recipient_name, text: str, url: str | None, label: str):
+    """A worded notice in the shared brand shell: greeting, the caller's text,
+    a button to the link when there is one, the front-desk signature. None on
+    any failure, so the email still goes out as plain text."""
+    try:
+        req = urllib.request.Request(
+            _DOCI_URL + "/api/documents.php?path=" + _SHELL_TEMPLATE_PATH + "&content=1",
+            headers={"Remote-User": "admin"})
+        tpl = json.loads(urllib.request.urlopen(req, timeout=6).read())["document"]["content"]
+    except Exception as e:
+        log.warning("notification template fetch failed: %s", e)
+        return None
+    body = (f"Hi {_htmlmod.escape(recipient_name or 'there')},<br><br>"
+            + _htmlmod.escape(text).replace("\n", "<br>"))
+    button = (_BUTTON_ROW.format(task_url=_htmlmod.escape(url, quote=True))
+              .replace("Open and review", _htmlmod.escape(label)) if url else "")
+    _sig_name, _sig_role = _front_desk()
+    return (tpl
+            .replace("{{body}}", body)
+            .replace("{{button_block}}", button)
+            .replace("{{signature_name}}", _htmlmod.escape(_sig_name))
+            .replace("{{signature_role}}", _htmlmod.escape(_sig_role))
+            .replace("{{business_name}}", _htmlmod.escape(_BUSINESS_NAME)))
+
+
 def _notification_text(task_id: int, title: str, summary: str, event: str = "") -> str:
     # Compose the link line only when we have a real URL. Python renders None as
     # the string "None", so an unguarded f-string ships "None/4190" -- exactly
@@ -180,19 +211,46 @@ It's waiting for you to review and approve.
 {action_line}"""
 
 
+class NoticeLink(BaseModel):
+    """What the notice is about. core-api turns it into a URL, so a caller
+    never needs to know where the console lives."""
+    kind: Literal["task"]
+    id: int
+    label: str | None = Field(default=None, max_length=40)
+
+
 class NotifyRequest(BaseModel):
     assignee: str
-    task_id: int
-    event: str
-    title: str
-    summary: str
+    # The worded notice: the caller says what the person reads.
+    subject: str | None = Field(default=None, max_length=200)
+    text: str | None = Field(default=None, max_length=20_000)
+    short_text: str | None = Field(default=None, max_length=1_000)
+    link: NoticeLink | None = None
+    source: str | None = Field(default=None, max_length=64)
+    # Narrows the person's enabled channels; never adds one they turned off.
+    channels: list[str] | None = None
+    # The old shape, worded here. Accepted while callers move over.
+    task_id: int | None = None
+    event: str | None = None
+    title: str = ""
+    summary: str = ""
     template: str = "notification"
     recipient_name: str | None = None
-    subject: str | None = None
-    # Raise the agent's wake flag and stop: no person is messaged. For a clock
-    # that repeats (the planner's stale-task pass), where the person path would
-    # send the same notice on every scan.
+    # Raise the agent's wake and stop: no person is messaged (old shape only).
     wake_only: bool = False
+
+    @model_validator(mode="after")
+    def _one_shape(self):
+        if self.text is not None:
+            if not (self.subject or "").strip() or not self.text.strip():
+                raise ValueError("a worded notice needs both subject and text")
+        elif self.task_id is None or not self.event:
+            raise ValueError("send subject and text (or the old task_id and event)")
+        return self
+
+    @property
+    def worded(self) -> bool:
+        return self.text is not None
 
 
 @router.post("/notify", response_model=dict)
@@ -229,13 +287,18 @@ def notify(
         # per-agent cron, which is why the cron could not be retired. The gap was
         # invisible because nothing failed: the hook fired, the call succeeded,
         # and the answer said "sent nothing", which was true and useless.
-        cur.execute("SELECT slug, tenant_id FROM sn_config.agents "
-                    "WHERE slug=%s AND enabled AND archived_at IS NULL", (assignee,))
-        agent_row = cur.fetchone()
+        # A worded notice wakes nobody: POST /api/agents/{slug}/wake does.
+        agent_row = None
+        if not body.worded:
+            cur.execute("SELECT slug, tenant_id FROM sn_config.agents "
+                        "WHERE slug=%s AND enabled AND archived_at IS NULL", (assignee,))
+            agent_row = cur.fetchone()
         if agent_row is not None:
             # The agent is woken by a message that names the task, not by a bare
             # flag: see _task_wake_message below for why.
-            wake_mid, wake_new = _task_wake_message(cur, assignee, agent_row["tenant_id"], body)
+            wake_mid, wake_new = task_wake.task_wake_message(
+                cur, assignee, agent_row["tenant_id"], task_id=body.task_id, reason=body.event,
+                title=body.title, detail=body.summary)
             emit(cur, actor="component:planner", event_type="agent.wake_requested",
                  entity_type="agent", entity_id=assignee,
                  payload={"source": "planner", "reason": body.event, "task_id": body.task_id,
@@ -274,19 +337,35 @@ def notify(
             (user["id"],),
         )
         channels = cur.fetchall()
+        if body.channels is not None:
+            channels = [c for c in channels if c["channel_slug"] in body.channels]
         if not channels:
             return {"sent": [], "refused": refused, "user_id": user["id"], "woke": woke}
 
         _nm = (user["name"] or "").split()
         rname = body.recipient_name or (_nm[0] if _nm else "there")
-        text = _notification_text(body.task_id, body.title, body.summary, body.event)
+        if body.worded:
+            url = (f"{_TASK_URL_BASE}/{body.link.id}"
+                   if body.link is not None and _TASK_URL_BASE else None)
+            tail = f"\n\nOpen it here: {url}" if url else ""
+            subject = body.subject.strip()
+            text = body.text.strip() + tail
+            short = (body.short_text or body.text).strip() + tail
+            needs_link = body.link is not None
+        else:
+            subject = body.subject or (
+                ("You were mentioned: " if body.event == "mentioned"
+                 else "Recurring task due: " if body.event == "recurring_due"
+                 else "New task assigned: ") + body.title)
+            text = short = _notification_text(body.task_id, body.title, body.summary, body.event)
+            needs_link = True
         # If the task link could not be composed (SN_CONSOLE_URL unset), make
         # that visible to the caller in the refused list rather than only in the
         # log. Channels that can still send a useful notification (telegram,
         # slack) do so without the link. The email path has its own guard that
         # refuses the whole channel when SN_CONSOLE_URL is absent; this entry
         # covers the remaining channels.
-        if not _TASK_URL_BASE:
+        if needs_link and not _TASK_URL_BASE:
             refused.append({
                 "channel": "link",
                 "reason": ("SN_CONSOLE_URL is unset: notifications sent without a task link; "
@@ -303,7 +382,8 @@ def notify(
                 # looking; a dead link is discovered by the person who trusted
                 # it. Both are better said here, to the caller, now.
                 _missing = [n for n, v in (("SN_NOTIFY_SENDER", _EMAIL_SENDER),
-                                           ("SN_CONSOLE_URL", _TASK_URL_BASE)) if not v]
+                                           ("SN_CONSOLE_URL", _TASK_URL_BASE if needs_link else "-"))
+                            if not v]
                 if _missing:
                     reason = ("not configured: " + " and ".join(_missing)
                               + " must be set for this node to notify by email")
@@ -316,15 +396,15 @@ def notify(
                 cur.execute(
                     "SELECT nextval(pg_get_serial_sequence('sn_core.messages', 'id')) AS nid")
                 mid = cur.fetchone()["nid"]
-                meta = {"subject": body.subject or (
-                            ("You were mentioned: " if body.event == "mentioned"
-                             else "Recurring task due: " if body.event == "recurring_due"
-                             else "New task assigned: ") + body.title),
-                        "source": "notify"}
-                _html = _render_notification_html(
-                    body.title, body.task_id, body.template, rname,
-                    lead=("You were mentioned in a comment on this task:"
-                          if body.event == "mentioned" else None))
+                meta = {"subject": subject, "source": body.source or "notify"}
+                if body.worded:
+                    _html = _render_html(rname, body.text.strip(), url,
+                                         (body.link.label if body.link else None) or "Open task")
+                else:
+                    _html = _render_notification_html(
+                        body.title, body.task_id, body.template, rname,
+                        lead=("You were mentioned in a comment on this task:"
+                              if body.event == "mentioned" else None))
                 if _html:
                     meta["html"] = _html.replace("{{message_ref}}", str(mid))
                 cur.execute(
@@ -345,7 +425,7 @@ def notify(
                 sent.append(slug)
 
             elif slug == "telegram":
-                queue_telegram(cur, address, text, user["tenant_id"])
+                queue_telegram(cur, address, short, user["tenant_id"])
                 sent.append(slug)
 
             elif slug == "slack":
@@ -359,7 +439,7 @@ def notify(
                     "   sender, recipient, content, content_type, metadata, tenant_id) "
                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     ("slack", address, ext, "outbound", "system",
-                     address, text, "text/plain", Json(meta), user["tenant_id"]),
+                     address, short, "text/plain", Json(meta), user["tenant_id"]),
                 )
                 sent.append(slug)
 
@@ -387,81 +467,6 @@ def queue_telegram(cur, address: str, text: str, tenant_id: int,
         "VALUES ('telegram', %s, %s, %s, 'outbound', %s, %s, %s, 'text/plain', %s, %s)",
         (sender, ext, address, sender, address, text, Json(meta), tenant_id),
     )
-
-
-_TASK_WAKE_REASONS = {
-    "assigned": "it was assigned to you",
-    "reviewer_assigned": "you were made its reviewer",
-    "status_changed": "its status changed",
-    "stale_pending_review": "it has been waiting for review for a long time",
-    "mentioned": "a comment on it is addressed to you",
-    "recurring_due": "it is a recurring task and its next cycle came due",
-}
-
-
-def _task_wake_message(cur, agent, tenant_id, body):
-    """Tell an agent, in its inbox, which task it is being woken for.
-
-    Returns (message id, True when a new message was written).
-
-    WHY. A task used to reach an agent as one timestamp, agent_runtime
-    .wake_requested_at. The planner sent the task id, and it was dropped here:
-    the agent woke to a fixed sentence, had to guess which task was meant, and
-    several requests raised while it was busy collapsed into one mark. On
-    2026-10-10 an agent woken for a task looked for its open tasks, found
-    none because the task was already in progress, and went back to sleep with
-    the work untouched.
-
-    The owner's decision: the reason for a wake is a record with
-    content, and the record is an internal message from the node. Nothing else
-    changes. The Runner already wakes a free agent for a new message and leaves
-    a busy one alone, and its wake sentence already says: a waiting message that
-    names a task is the task to work on. So the inbox becomes the agent's queue
-    of work and the answer to "why was it woken".
-
-    One open message per (agent, task): the planner sends two notifies for one
-    write that changes both status and assignee, and a second message for the
-    same task would only be a second thing to close.
-    """
-    # Two notifies for one write arrive together, each in its own transaction,
-    # and each used to look before the other had committed: both found nothing
-    # and both wrote, two messages for one task. The lock makes the
-    # second wait for the first to commit, so it sees the message and stops.
-    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
-                ("task-wake:%s:%s" % (agent, body.task_id),))
-    cur.execute(
-        "SELECT m.id FROM sn_core.messages m "
-        "JOIN sn_core.message_state ms ON ms.message_id = m.id "
-        "WHERE m.channel_type = 'internal' AND m.sender = 'system' AND m.recipient = %s "
-        "  AND m.metadata->>'source' = 'planner' AND m.metadata->>'task_id' = %s "
-        "  AND ms.status IN ('new', 'routed') "
-        "ORDER BY m.id DESC LIMIT 1",
-        (agent, str(body.task_id)))
-    waiting = cur.fetchone()
-    if waiting is not None:
-        return waiting["id"], False
-    why = _TASK_WAKE_REASONS.get(body.event, body.event)
-    if body.event == "mentioned" and (body.summary or "").strip():
-        # Which comment, and whose: the planner sends it as the summary.
-        why += " (%s)" % body.summary.strip()
-    title = (body.title or "").strip()
-    text = (
-        "The node woke you for task #%d%s, because %s. Work on THAT task: open task #%d, "
-        "read its description and its comments (if a workflow runs the task, your "
-        "instructions are the latest work order in the comments), and do what it asks. "
-        "Close this message when you have taken the task; it needs no reply."
-        % (body.task_id, (" (%s)" % title) if title else "", why, body.task_id))
-    ext = email.utils.make_msgid(domain=os.environ.get("SMART_NODE_DOMAIN") or "smart-node.local")
-    cur.execute(
-        "INSERT INTO sn_core.messages "
-        "  (channel_type, channel_id, external_id, thread_id, direction, sender, "
-        "   recipient, content, content_type, metadata, tenant_id) "
-        "VALUES ('internal', 'system', %s, %s, 'inbound', 'system', %s, %s, "
-        "        'text/plain', %s, %s) RETURNING id",
-        (ext, ext, agent, text,
-         Json({"source": "planner", "kind": "task", "task_id": body.task_id, "reason": body.event}),
-         tenant_id))
-    return cur.fetchone()["id"], True
 
 
 class OwnerAlertRequest(BaseModel):

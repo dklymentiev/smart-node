@@ -147,6 +147,12 @@ check_stage_states() {
     done
 }
 
+check_memory_registered() {
+    # Memory that runs but is not in the registry cannot be given to an agent.
+    [[ ! -f "$SMART_NODE_STATE_DIR/memory.state" ]] || verify_check "memory is registered as a tool server" bash -c \
+        "curl -sf -m 10 --unix-socket /run/smart-node/api/core-api.sock http://x/api/mcp/servers | jq -e '.servers[] | select(.slug == \"mesh\")'"
+}
+
 # ---------- check group 2: artifact liveness ----------
 
 # check_one_artifact TYPE VALUE STAGE -- one verify_check for one
@@ -869,6 +875,7 @@ run_validate() {
         echo "[COVERAGE] optional companions not installed and not checked: ${VALIDATION_OMITTED_STAGES[*]}" >&2
     fi
     check_stage_states
+    check_memory_registered
     check_artifacts
     check_no_bridge_literals
     check_bridge_literals

@@ -26,6 +26,8 @@ Base URL for every call below: `http://127.0.0.1:8030`. Identity travels in the
 | **Department** | group agents | `/api/departments` | no | | `sn_config.departments` |
 | **Tool** | register a capability | `POST /api/tools` {name,kind,title,description,usage_md} | no | it lists in `GET /api/tools` | `sn_core.tools` |
 | | give an agent a capability | `PUT /api/agents/{slug}/grants` {grants:{tool:mode}} | yes | the agent's prompt contains the tool contract, and it can run the tool | `sn_config.agent_tools` |
+| | the same from a conversation: add tools to an agent and keep the ones it has | `grant_tools` (agents tool server: slug, {tool:mode}) | yes | the tool, and the secret it needs, are on the agent | `sn_config.agent_tools` |
+| | see which tools, integrations and agents the node has before giving one | `node_inventory` (agents tool server, no arguments) | none | integrations, MCP servers, agents, departments and crons are listed | read only |
 | **Channel** | let people reach an agent this way | `PUT /api/agents/{slug}/channels/{channel_slug}` {instance_ref,enabled} | no if the channel already works; yes if it needs a new mailbox or bot credentials | a real message in and a real reply out | `sn_config.channels` + `sn_config.agent_channels` |
 | **Integration** | connect an outside service or a channel provider | `POST/PUT/DELETE /api/integrations/{slug}` | yes | the provider answers | `sn_config.integrations` |
 | **Knowledge** | let this agent know this | `POST /api/agents/{slug}/knowledge` (kinds: text, doci, url, gdrive_file) | no | it appears in the agent's context | `sn_config.agent_knowledge` |

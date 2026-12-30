@@ -13,7 +13,7 @@
 # Three identity planes; B05 owns exactly one:
 #   - OS isolation (smart-node-* / per-agent Linux users)  -- NOT B05
 #   - internal staff (operators: super-admin + roles)      -- THIS stage
-#   - external email/call/chat contacts                    -- Phase 2 (Entis)
+#   - external email/call/chat contacts                    -- Phase 2
 #
 # AuthN / AuthZ split:
 #   - AuthN = Authum. Proves WHO an operator is; file-backed users.json +

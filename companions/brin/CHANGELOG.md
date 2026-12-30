@@ -8,6 +8,10 @@ Versions are semver. Tags on `main` correspond to the `VERSION` file.
 ## [Unreleased]
 
 ### Changed
+- An agent asks a colleague from a chat by internal mail: neither the question nor the
+  answer is shown in the chat, the answer wakes the asker and it goes on there. A colleague
+  is brought into the chat with @name only, and agents are told to do that only with a
+  supervisor's or the owner's permission (reverses the rule of 2026-11-26).
 - The Runner reads and writes the planner's three statuses. It asks for them
   (`X-Status-Vocabulary: new`) and decides which flow tasks to start or step on
   status and wait_reason: queued with nobody on it starts, in_progress with

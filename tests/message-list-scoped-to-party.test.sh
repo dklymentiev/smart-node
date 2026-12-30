@@ -76,10 +76,10 @@ else
 fi
 
 state_route=$(awk 'f && /^(def|class|@)/{exit} /^def mark_message_state\(/{f=1} f' "$D/messages.py")
-if grep -q '_visible_message(cur, principal, message_id)' <<<"$state_route"; then
-    ok "state changes use the party/blocked visibility guard"
+if grep -q '_require_addressed(cur, principal, message_id)' <<<"$state_route"; then
+    ok "only the one it was sent to changes its state"
 else
-    bad "state changes use the party/blocked visibility guard"
+    bad "only the one it was sent to changes its state"
 fi
 
 while IFS= read -r line; do

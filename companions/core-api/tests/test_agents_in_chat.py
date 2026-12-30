@@ -19,6 +19,7 @@ import json
 import uuid
 
 import pytest
+from fastapi import HTTPException
 
 from disposable_pg import disposable_database
 
@@ -94,7 +95,7 @@ def test_a_colleagues_answer_is_its_own_message_without_a_prefix(chat):
     from types import SimpleNamespace
     desk, person, answer, relay, _ = chat
     relay("free on the 5th", answered_by="jess")
-    tenant = SimpleNamespace(tenant_id=None)
+    tenant = SimpleNamespace(tenant_id=None, role="user", actor_id=None)
     import db as dbmod
     with dbmod.cursor() as cur:
         cur.execute("SELECT tenant_id FROM sn_core.desks WHERE id = %s::uuid", (desk,))
@@ -277,57 +278,29 @@ def test_the_agent_goes_on_in_the_chat_not_in_the_colleagues_mail(chat):
     assert to_theo == "processed", "and Theo is not woken by them"
 
 
-def test_going_on_by_send_message_is_posted_in_the_chat_too(chat):
-    """Agents answer with send_message as often as with reply (a send to the
-    asker is taken as the reply); the going-on rule holds there too (demo)."""
-    import db as dbmod
-    from routes.messages import reply_to_message, send_message, MessageReply, MessageOriginate
-    from auth import Principal
-    import routes.messages as msgs
+def test_a_letter_back_is_not_posted_in_the_chat(chat):
+    """Going on in the chat is an answer by number. A letter to the colleague is a letter."""
+    from routes.messages import send_message, MessageOriginate
     desk, person, answer, relay, mentions = chat
     answer("@theo how much oat?")
-    m = mentions()[-1]
-    with dbmod.cursor() as cur:
-        cur.execute("SELECT min(id) AS t FROM sn_config.tenants")
-        tenant = cur.fetchone()["t"]
-    who = lambda s: Principal(username=s, user_id=-7, tenant_id=tenant, role="agent",
-                              actor_id="agent:" + s, actor_kind="agent")
-    orig = msgs._refuse_outside_wake
-    msgs._refuse_outside_wake = lambda *a, **k: None
-    try:
-        reply_to_message(MessageReply(to_message_id=m["id"], body="974 bottles."), principal=who("theo"))
-        send_message(MessageOriginate(to="theo", body="Oat is enough for 12 guests."), principal=who("milo"))
-    finally:
-        msgs._refuse_outside_wake = orig
-    with dbmod.cursor() as cur:
-        cur.execute("SELECT provenance_chain->>'answered_by' AS by FROM sn_core.messages "
-                    "WHERE recipient = %s AND content = 'Oat is enough for 12 guests.'", (f"desk:{desk}",))
-        assert [r["by"] for r in cur.fetchall()] == ["milo"]
+    _reply("theo", mentions()[-1]["id"], "974 bottles.")
+    send_message(MessageOriginate(to="theo", body="Oat is enough for 12 guests."), principal=_who("milo"))
+    assert "Oat is enough for 12 guests." not in _in_the_chat(desk)
+    assert _rows("m.recipient = 'theo' AND m.content = 'Oat is enough for 12 guests.'")[-1]["status"] == "new"
 
 
-def test_an_answer_by_send_message_wakes_the_asker_too(chat):
-    """Theo answered Milo's @question with send_message, which closed the answer
-    at once: Milo was never woken to go on (demo, 2026-11-25)."""
-    import db as dbmod
+def test_a_letter_to_the_asker_wakes_it_and_leaves_the_question_open(chat):
+    """Theo writes a new letter instead of answering by number: Milo has it, the question is still Theo's."""
     from routes.messages import send_message, MessageOriginate
-    from auth import Principal
     desk, person, answer, relay, mentions = chat
     answer("@theo how much millet?")
-    with dbmod.cursor() as cur:
-        cur.execute("SELECT min(id) AS t FROM sn_config.tenants")
-        tenant = cur.fetchone()["t"]
-    theo = Principal(username="theo", user_id=-7, tenant_id=tenant, role="agent",
-                     actor_id="agent:theo", actor_kind="agent")
-    out = send_message(MessageOriginate(to="milo", body="2,113 bottles."), principal=theo)
-    mid = out.get("message_id") or out.get("id")
-    with dbmod.cursor() as cur:
-        cur.execute("SELECT ms.status FROM sn_core.messages m JOIN sn_core.message_state ms "
-                    "ON ms.message_id = m.id WHERE m.sender = 'theo' AND m.recipient = 'milo' "
-                    "AND m.content = '2,113 bottles.'")
-        assert cur.fetchone()["status"] == "new", "Milo is woken by the answer"
-        cur.execute("SELECT count(*) AS n FROM sn_core.messages WHERE recipient = %s "
-                    "AND content = '2,113 bottles.'", (f"desk:{desk}",))
-        assert cur.fetchone()["n"] == 1, "and the answer is in the chat"
+    asked = mentions()[-1]["id"]
+    send_message(MessageOriginate(to="milo", body="2,113 bottles."), principal=_who("theo"))
+    assert _rows("m.sender = 'theo' AND m.content = '2,113 bottles.'")[-1]["status"] == "new", "Milo is woken by it"
+    assert "2,113 bottles." not in _in_the_chat(desk)
+    assert _rows("m.id = %s", asked)[0]["status"] != "processed"
+    _reply("theo", asked, "2,113 bottles.")
+    assert _in_the_chat(desk).count("2,113 bottles.") == 1, "the answer by number is in the chat"
 
 
 def test_whoever_asked_with_at_goes_on_in_the_chat(chat):
@@ -365,23 +338,20 @@ def test_whoever_asked_with_at_goes_on_in_the_chat(chat):
 
 
 def test_the_answer_to_an_agents_own_question_says_so_for_the_wake():
-    """The runner words the wake by it (answers_your_chat_question, one name on
-    the row and in the wake batch): the answer row is marked,
-    and the wake batch carries the mark."""
+    """The runner words the wake by it (answers_your_chat_question): the wake batch carries the mark. That
+    the answer row has it: test_mail_from_a_chat_is_not_seen_in_the_chat."""
     import inspect
-    from routes import messages, agents
-    assert 'r_meta["answers_your_chat_question"] = True' in inspect.getsource(messages.reply_to_message)
-    assert '_meta["answers_your_chat_question"] = True' in inspect.getsource(messages.send_message)
+    from routes import agents
     assert "'answers_your_chat_question', answers_your_chat_question" in inspect.getsource(agents)
 
 
-def test_a_colleague_called_into_the_chat_is_told_to_use_at(chat):
-    """Owner's decision (2026-11-26): agents call each other with @ in a chat."""
+def test_a_colleague_called_into_the_chat_is_told_to_ask_by_mail(chat):
+    """Owner's decision (2026-12-23): colleagues are asked by mail, @ needs permission."""
     from routes.desks import AT_RULE
     desk, person, answer, relay, mentions = chat
     answer("@theo how much rye?")
     assert AT_RULE in mentions()[-1]["content"]
-    assert "@ and their name" in AT_RULE and "everyone" in AT_RULE
+    assert "send_message" in AT_RULE and "supervisor" in AT_RULE and "everyone" in AT_RULE
     assert "@theo" not in AT_RULE, "a node names its own agents (review pass 3)"
 
 
@@ -396,12 +366,11 @@ def test_a_person_mention_tells_the_colleague_too():
     assert "_write_chat_call(" in src[src.index("def mention_in_desk("):]
 
 
-# --- one path (owner, 2026-11-26): an agent in a chat talks in the chat ------
+# --- mail from a chat stays mail (owner, 2026-12-23) --------------------------
 #
-# Mail from a chat turn (send_message to a colleague) is the agent's @call in
-# that chat, not a second channel with its own rules: the demo of 2026-11-26
-# had Milo ask Theo by mail; the answer came into the chat and Milo was never
-# woken to go on.
+# From 2026-11-26 send_message in a chat was the agent's @call there. A guest who
+# bargained with a seller then read the seller's question to her head of sales and
+# how far he was ready to go. The person sees neither; the asker still goes on.
 
 def _who(slug):
     import db as dbmod
@@ -414,8 +383,7 @@ def _who(slug):
 
 
 def _quiet():
-    # what earlier tests left open between these agents would make the send an
-    # answer to it (a send back to the asker is taken as the reply)
+    # what earlier tests left open between these agents is not this test's
     import db as dbmod
     with dbmod.cursor(commit=True) as cur:
         cur.execute("UPDATE sn_core.message_state SET status = 'processed' "
@@ -439,55 +407,214 @@ def _rows(sql_where, *args):
         return cur.fetchall()
 
 
-def test_mail_from_a_chat_is_the_agents_call_in_that_chat(chat):
-    desk, person, answer, relay, mentions = chat
-    out = _from_chat(desk, "milo", "theo", "how much rye is left?")
-    said = _rows("m.recipient = %s AND m.content = %s", f"desk:{desk}", "@theo how much rye is left?")
-    assert [r["provenance_chain"]["answered_by"] for r in said] == ["milo"], \
-        "the question is Milo's message in the chat"
-    m = mentions()[-1]
-    assert (m["sender"], m["recipient"], m["metadata"].get("by_agent"), m["status"]) == \
-        ("milo", "theo", True, "new"), "and it calls Theo there, as @theo does"
-    assert not _rows("m.sender = 'milo' AND m.recipient = 'theo' AND m.metadata->>'source' = 'comm-send' "
-                     "AND m.content = %s", "how much rye is left?"), "no second, private copy"
-    assert out["ok"] and out["in_chat"] == f"desk:{desk}"
+def _in_the_chat(desk):
+    return [r["content"] for r in _rows("m.recipient = %s", f"desk:{desk}")]
 
 
-def test_the_answer_comes_into_the_chat_and_the_asker_goes_on(chat):
+def _reply(who, mid, text, **more):
     import routes.messages as msgs
     from routes.messages import reply_to_message, MessageReply
-    desk, person, answer, relay, mentions = chat
-    _from_chat(desk, "milo", "theo", "how much millet?")
-    m = mentions()[-1]
     orig = msgs._refuse_outside_wake
     msgs._refuse_outside_wake = lambda *a, **k: None
     try:
-        reply_to_message(MessageReply(to_message_id=m["id"], body="1,717 bottles of millet."), principal=_who("theo"))
+        reply_to_message(MessageReply(to_message_id=mid, body=text, **more), principal=_who(who))
     finally:
         msgs._refuse_outside_wake = orig
-    assert _rows("m.recipient = %s AND m.content = '1,717 bottles of millet.'", f"desk:{desk}"), "answer in the chat"
-    woke = _rows("m.sender = 'theo' AND m.recipient = 'milo' AND m.content = '1,717 bottles of millet.'")
-    assert [(r["status"], r["metadata"].get("answers_your_chat_question")) for r in woke] == [("new", True)], \
-        "Milo is woken to go on"
 
 
-def test_the_same_call_again_wakes_nobody(chat):
+def test_mail_from_a_chat_is_not_seen_in_the_chat(chat):
     desk, person, answer, relay, mentions = chat
-    person("what about rye?")
-    first = _from_chat(desk, "milo", "theo", "rye?")
-    again = _from_chat(desk, "milo", "theo", "rye again?")
-    last = mentions()[-1]
-    assert last["metadata"].get("suppressed") == "edge" and last["status"] == "processed"
-    # the sender is told what happened, not promised a wake that will not come
-    # (code review, 2026-11-27)
-    assert first["called"] is True and "you are woken" in first["note"]
-    assert again["called"] is False and "you are woken" not in again["note"]
+    out = _from_chat(desk, "milo", "theo", "may I give 25% off?")
+    (q,) = _rows("m.sender = 'milo' AND m.recipient = 'theo' AND m.content = %s", "may I give 25% off?")
+    assert q["status"] == "new" and mentions() == [], "Theo has mail, nobody was called into the chat"
+    assert _in_the_chat(desk) == [] and out["ok"] and "nobody in the chat sees it" in out["note"]
+
+    _reply("theo", q["id"], "Up to 25%, start with 18%.")
+    (back,) = _rows("m.sender = 'theo' AND m.recipient = 'milo' AND m.metadata->>'reply_to_message_id' = %s", str(q["id"]))
+    from routes.messages import my_inbox
+    inbox = my_inbox(view="new", principal=_who("milo"))
+    assert back["id"] in inbox["new_message_ids"], "not told to retell it either"
+    assert _in_the_chat(desk) == [], "nor is the answer in the chat"
+    assert back["status"] == "new" and back["metadata"]["answers_your_chat_question"] and back["metadata"]["answered_by_mail"]
+
+    from db import cursor
+    from routes.desks import chat_so_far
+    with cursor() as cur:
+        assert not any("18%" in r["content"] for r in chat_so_far(cur, desk)), "the colleague's words are not the chat's"
+    _reply("milo", back["id"], "I can do 18%.")
+    assert _in_the_chat(desk) == ["I can do 18%."], "Milo goes on in the chat"
+    person("And with pastries?")
+    with cursor() as cur:
+        last = chat_so_far(cur, desk)[-1]
+    assert last["content"] == "And with pastries?" and last["author"] not in ("milo", "theo", "system"), last
 
 
-def test_a_question_that_already_names_the_colleague_is_not_doubled(chat):
+def test_a_letter_about_the_chat_stays_mail_too(chat):
+    from routes.messages import send_message, MessageOriginate
     desk, *_ = chat
-    _from_chat(desk, "milo", "theo", "@theo and oat?")
-    assert _rows("m.recipient = %s AND m.content = '@theo and oat?'", f"desk:{desk}")
+    _from_chat(desk, "milo", "theo", "and 30%?")
+    send_message(MessageOriginate(to="milo", body="No, 25% is the most."), principal=_who("theo"))
+    (back,) = _rows("m.recipient = 'milo' AND m.content = 'No, 25%% is the most.'")
+    assert back["status"] == "new" and "reply_to_message_id" not in back["metadata"] and _in_the_chat(desk) == []
+
+
+def test_asking_the_colleague_again_is_not_posted_in_the_chat(chat):
+    """A send back to whoever answered was taken as the going on, which is said in
+    the chat: the second question would have been read by the person."""
+    from routes.messages import send_message, MessageOriginate
+    desk, *_ = chat
+    _from_chat(desk, "milo", "theo", "is 20% fine?")
+    q = _rows("m.content = 'is 20%% fine?'")[-1]
+    _reply("theo", q["id"], "For how many cups?")
+    send_message(MessageOriginate(to="theo", body="Fifty.", origin={"channel": "internal", "conversation": f"desk:{desk}"}),
+                 principal=_who("milo"))
+    assert _in_the_chat(desk) == []
+    assert _rows("m.recipient = 'theo' AND m.content = 'Fifty.'")[-1]["status"] == "new"
+
+
+def test_a_question_deeper_in_the_work_stays_mail(chat, monkeypatch):
+    """Milo asks Jess, Jess asks Theo: Theo's answer went into Milo's chat."""
+    from routes.messages import send_message, MessageOriginate
+    monkeypatch.setenv("SN_REPLY_WAKE_WINDOW_SECONDS", "600")
+    monkeypatch.setenv("SN_REPLY_MAX_ATTEMPTS", "3")
+    desk, *_ = chat
+    _from_chat(desk, "milo", "jess", "what can we give?")
+    send_message(MessageOriginate(to="theo", body="what does it cost us?", needs_reply=True,
+                                  origin={"channel": "internal", "conversation": f"desk:{desk}"}), principal=_who("jess"))
+    q = _rows("m.sender = 'jess' AND m.content = 'what does it cost us?'")[-1]
+    _reply("theo", q["id"], "$3.38 a cup.")
+    assert _in_the_chat(desk) == []
+    (back,) = _rows("m.recipient = 'jess' AND m.content = '$3.38 a cup.'")
+    assert back["status"] == "new" and "answers_your_chat_question" not in back["metadata"]
+
+
+def test_a_letter_after_the_question_was_closed_is_a_letter(chat):
+    """A decision sent as a new letter used to be taken for a late answer. The question now stays
+    open while she waits (test_waits_for.py), and what she closed herself is closed."""
+    from routes.messages import dismiss_message, send_message, MessageDismiss, MessageOriginate
+    desk, *_ = chat
+    _from_chat(desk, "milo", "jess", "do we take 40 lb?")
+    dismiss_message(MessageDismiss(message_id=_rows("m.content = 'do we take 40 lb?'")[-1]["id"]), principal=_who("jess"))
+    send_message(MessageOriginate(to="milo", body="Take it.", origin={"channel": "internal", "conversation": f"desk:{desk}"}),
+                 principal=_who("jess"))
+    late = _rows("m.content = 'Take it.'")[-1]
+    assert late["status"] == "new" and "answers_your_chat_question" not in late["metadata"], "it wakes him as any letter"
+
+
+def _asks(sender, to, text, desk):
+    from routes.messages import send_message, MessageOriginate
+    send_message(MessageOriginate(to=to, body=text, needs_reply=True,
+                                  origin={"channel": "internal", "conversation": f"desk:{desk}"}), principal=_who(sender))
+    return _rows("m.content = %s", text)[-1]
+
+
+def _handed(mid):
+    import db as dbmod
+    with dbmod.cursor(commit=True) as cur:
+        cur.execute("UPDATE sn_core.message_state SET handed_at = now() - interval '1 second' WHERE message_id = %s", (mid,))
+
+
+def _read_by_her(mid):
+    import db as dbmod
+    with dbmod.cursor(commit=True) as cur:
+        cur.execute("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = %s", (mid,))
+
+
+def _says_at_the_end(who, mid, text):
+    from routes.messages import final_text, FinalText
+    return final_text(FinalText(message_ids=[mid], body=text), principal=_who(who))["sent"]
+
+
+@pytest.fixture()
+def replies_allowed(monkeypatch):
+    monkeypatch.setenv("SN_REPLY_WAKE_WINDOW_SECONDS", "600")
+    monkeypatch.setenv("SN_REPLY_MAX_ATTEMPTS", "3")
+    _quiet()
+
+
+def test_f21_a_note_while_waiting_for_a_colleague_is_not_an_answer(chat, replies_allowed):
+    """Jess asked Theo and ended with "Waiting for Theo": it went to Milo as her answer and
+    woke him for nothing, 20 times in one evening (2026-12-24). Her decision still arrives."""
+    desk, *_ = chat
+    asked = _asks("milo", "jess", "may Ann have the van?", desk)
+    _handed(asked["id"])
+    _asks("jess", "theo", "is the van free?", desk)
+    assert _says_at_the_end("jess", asked["id"], "Waiting for Theo.") is False
+    assert not _rows("m.content = 'Waiting for Theo.'")
+    assert _rows("m.id = %s", asked["id"])[0]["status"] == "awaiting_reply", "it does not wake her, and Milo's wait goes on"
+    _reply("jess", asked["id"], "I am asking Theo.")
+    assert not _rows("m.content = 'I am asking Theo.'")
+    _reply("jess", asked["id"], "She may.", final=True)
+    assert _rows("m.content = 'She may.'")[-1]["metadata"]["answers_your_chat_question"]
+
+
+def test_f21_a_final_text_is_an_answer_when_nothing_is_awaited(chat, replies_allowed):
+    """An answer in plain text is still delivered (2026-10-31): nobody else was asked, or has answered."""
+    desk, *_ = chat
+    asked = _asks("milo", "jess", "may Bo have the van?", desk)
+    _handed(asked["id"])
+    q = _asks("jess", "theo", "is the van free today?", desk)
+    _reply("theo", q["id"], "It is.")
+    assert _says_at_the_end("jess", asked["id"], "Asked Theo.") is False, "his answer has not reached her yet"
+    _read_by_her(_rows("m.content = 'It is.'")[-1]["id"])
+    assert _says_at_the_end("jess", asked["id"], "Bo may have it.") is True
+    assert _rows("m.content = 'Bo may have it.'")[-1]["recipient"] == "milo"
+
+
+def test_f21_what_a_person_waits_for_is_always_said(chat, replies_allowed):
+    """Milo goes on in the chat after an answer and asks one thing more: his words wait for the
+    rest, and what he says when it has come is heard."""
+    desk, *_ = chat
+    q = _asks("milo", "theo", "how much oat is left?", desk)
+    _reply("theo", q["id"], "9 bags of oat.")
+    woke = _rows("m.content = '9 bags of oat.'")[-1]
+    _handed(woke["id"])
+    _asks("milo", "jess", "may I sell all the oat?", desk)
+    assert _says_at_the_end("milo", woke["id"], "There are 9 bags, I am asking about the rest.") is False
+    _reply("jess", _rows("m.content = 'may I sell all the oat?'")[-1]["id"], "Sell it.")
+    more = _rows("m.content = 'Sell it.'")[-1]
+    _handed(more["id"])
+    assert _says_at_the_end("milo", more["id"], "All 9 bags are yours.") is True
+    assert _in_the_chat(desk)[-1] == "All 9 bags are yours."
+
+
+def test_f20_an_answer_brings_the_question_it_answers(chat, replies_allowed):
+    from routes.agents import agents_with_pending_work
+    desk, *_ = chat
+    q = _asks("milo", "theo", "how far may we go for Ann?", desk)
+    _reply("theo", q["id"], "15%")
+    (me,) = [a for a in agents_with_pending_work()["agents"] if a["slug"] == "milo"]
+    (m,) = [m for m in me["next_wake"]["messages"] if m["content"] == "15%"]
+    assert m["your_question"] == "how far may we go for Ann?"
+    assert q["id"] and all(x["your_question"] is None for a in agents_with_pending_work()["agents"]
+                           for x in a["next_wake"].get("messages") or [] if x["content"] != "15%")
+
+
+def test_a_letter_nobody_in_the_chat_asked_for_does_not_go_on_there(chat):
+    from routes.messages import send_message, MessageOriginate
+    desk, *_ = chat
+    here = {"channel": "internal", "conversation": f"desk:{desk}"}
+    _from_chat(desk, "milo", "jess", "what about muffins?")
+    send_message(MessageOriginate(to="milo", body="how many cups are left?", origin=here), principal=_who("theo"))
+    send_message(MessageOriginate(to="theo", body="and the milk?", origin=here), principal=_who("jess"))
+    for text in ("how many cups are left?", "and the milk?"):
+        assert "answers_your_chat_question" not in _rows("m.content = %s", text)[-1]["metadata"]
+
+
+def test_the_chat_shows_that_a_colleague_works_not_what_was_asked(chat, monkeypatch):
+    from routes.desks import desk_waiting
+    from routes.messages import send_message, MessageOriginate
+    from auth import Principal
+    monkeypatch.setenv("SN_REPLY_WAKE_WINDOW_SECONDS", "600")
+    monkeypatch.setenv("SN_REPLY_MAX_ATTEMPTS", "3")
+    desk, *_ = chat
+    _quiet()
+    send_message(MessageOriginate(to="theo", body="secret question", needs_reply=True,
+                                  origin={"channel": "internal", "conversation": f"desk:{desk}"}), principal=_who("milo"))
+    op = Principal(username="op", user_id=-9, tenant_id=_who("milo").tenant_id, role="operator",
+                   actor_id="user:op", actor_kind="user")
+    w = desk_waiting(desk, principal=op)["waiting"]
+    assert [x["agent"] for x in w] == ["theo"] and "secret question" not in str(w)
 
 
 def test_mail_outside_a_chat_stays_mail(chat):
@@ -508,14 +635,6 @@ def test_an_agent_not_in_that_chat_cannot_speak_in_it(chat):
     assert _rows("m.sender = 'jess' AND m.recipient = 'theo' AND m.content = 'sneaky'")
 
 
-def test_a_colleague_called_into_the_chat_speaks_there_too(chat):
-    desk, person, answer, relay, mentions = chat
-    answer("@jess can you check?")
-    _from_chat(desk, "jess", "theo", "what is in stock?")
-    said = _rows("m.recipient = %s AND m.content = '@theo what is in stock?'", f"desk:{desk}")
-    assert [r["provenance_chain"]["answered_by"] for r in said] == ["jess"]
-
-
 def test_mail_shown_as_ask_is_gone():
     """An earlier build showed the mail beside the chat; there is no such mail now."""
     from routes import desks
@@ -529,7 +648,7 @@ def test_mail_shown_as_ask_is_gone():
 def _theo_answers(desk, mentions, text):
     import routes.messages as msgs
     from routes.messages import reply_to_message, MessageReply
-    m = mentions()[-1]
+    m = _rows("m.sender = 'milo' AND m.recipient = 'theo'")[-1]
     orig = msgs._refuse_outside_wake
     msgs._refuse_outside_wake = lambda *a, **k: None
     try:
@@ -612,8 +731,8 @@ def test_the_chat_waits_until_the_answer_is_in_it(chat):
     from routes.desks import desk_waiting
     from auth import Principal
     desk, person, answer, relay, mentions = chat
-    _from_chat(desk, "milo", "theo", "how much quinoa?")
-    _theo_answers(desk, mentions, "12 bottles of quinoa.")
+    answer("@theo how much quinoa?")
+    _theo_replies(mentions()[-1], "12 bottles of quinoa.")
     op = Principal(username="op", user_id=-9, tenant_id=_who("milo").tenant_id, role="operator",
                    actor_id="user:op", actor_kind="user")
     assert "theo" in [x["agent"] for x in desk_waiting(desk, principal=op)["waiting"]], \
@@ -676,46 +795,22 @@ def test_a_message_taken_back_is_not_counted_in_the_list_of_chats(chat):
 
 
 
-def test_a_colleagues_call_answered_by_send_message_comes_into_the_chat(chat):
-    """An answer by send_message and one by reply took two hand-written routes,
-    and only reply found the chat a colleague's @call came from: Jess, not the
-    chat's agent, asked @theo in Milo's chat, and Theo's answer by send_message
-    went to her mail only (code review, 2026-11-27)."""
-    from routes.messages import send_message, MessageOriginate
+def test_a_colleagues_call_answered_by_number_comes_into_the_chat(chat):
+    """Jess, not the chat's agent, asked @theo in Milo's chat: his answer is in that chat (2026-11-27)."""
     desk, person, answer, relay, mentions = chat
     _quiet()
     person("jess, ask theo about barley")
     relay("@theo how much barley?", answered_by="jess")
-    send_message(MessageOriginate(to="jess", body="303 bottles of barley."),
-                 principal=_who("theo"))
-    assert _rows("m.recipient = %s AND m.content = '303 bottles of barley.'", f"desk:{desk}"), \
-        "the answer is in the chat"
+    _reply("theo", mentions()[-1]["id"], "303 bottles of barley.")
+    assert "303 bottles of barley." in _in_the_chat(desk)
 
 
-def test_a_second_call_says_plainly_that_it_did_not_reach_the_colleague(chat):
-    """D4 (docs/chat-contract.md): the second request to the same colleague before the
-    person writes again wakes nobody, and the asker was told the colleague "sees
-    this on its next turn there", which holds only if it is called again."""
-    desk, person, *_ = chat
-    person("and barley?")
-    _from_chat(desk, "milo", "theo", "barley?")
-    again = _from_chat(desk, "milo", "theo", "barley, by size?")
-    assert again["called"] is False
-    assert "did not reach @theo" in again["note"]
-    assert "next turn" not in again["note"]
-
-
-def test_a_call_to_a_disabled_colleague_says_it_is_not_available(db, chat):
-    """D4: a disabled colleague is never called, and the note said "you already
-    called", the wrong reason."""
+def test_mail_to_a_disabled_colleague_says_nobody_will_read_it(db, chat):
     tenant = int(db("SELECT min(id) FROM sn_config.tenants"))
     db("INSERT INTO sn_config.agents (tenant_id, slug, title, capability, enabled) "
        f"VALUES ({tenant}, 'nora', 'Nora', '', false) ON CONFLICT DO NOTHING")
-    desk, person, *_ = chat
-    person("ask nora")
-    out = _from_chat(desk, "milo", "nora", "anything new?")
-    assert out["called"] is False
-    assert "not an active agent" in out["note"] and "already called" not in out["note"]
+    desk, *_ = chat
+    assert "is disabled" in _from_chat(desk, "milo", "nora", "anything new?")["note"]
 
 
 def _theo_replies(m, text):

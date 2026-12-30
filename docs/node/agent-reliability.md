@@ -18,7 +18,7 @@ and one line a day.
 | 0.1 | Stop ends every process of the agent within 5 s, mid-turn included, and leaves no orphan | gateway `test_agent_lifecycle.py`, stand scenarios | passes |
 | 0.2 | A stopped turn answers `stopped` with who stopped it, never 200 with an empty answer | `test_a_stopped_turn_answers_stopped_with_who_stopped_it` | passes |
 | 0.3 | After enable, the next message resumes the same session, 100% of the time | `test_the_idle_sweep_leaves_a_dead_process_to_the_send_that_holds_its_lock`, stand soak | passes |
-| 0.4 | At the process cap a turn is refused with 503 and Retry-After; the session stays usable | `test_a_spawn_cap_refusal_leaves_the_session_usable` | passes |
+| 0.4 | At the process cap a person's turn waits in line for a free process, up to `SN_CLI_SPAWN_WAIT` seconds (300); background work, and a person after that, is refused with 503 and Retry-After; the session stays usable | `test_person_waits_calmly.py`, `test_a_spawn_cap_refusal_leaves_the_session_usable` | passes |
 | 0.5 | 30 minutes of 10 agents with Stop every 3 minutes: 0 bad turns, 100% resumes, process count equals live sessions | stand soak | passes on the stand; to become a release gate |
 
 ## Level 1. The turn

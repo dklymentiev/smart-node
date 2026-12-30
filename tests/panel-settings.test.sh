@@ -34,10 +34,13 @@ check('it loads assets/settings.js and settings.css', '/assets/settings.js' in p
 js = (ui / 'assets/settings.js').read_text()
 called = sorted(set(re.findall(r"get\('(/api/[^'?]+)'", js)))
 check('it reads the five routes', called == ['/api/agents', '/api/departments', '/api/node/about', '/api/node/access', '/api/policies'], called)
-# The one write is the owner's daily digest switch, and only with limits.write.
-digest_call = "fetch('/api/node/digest', { method: 'PUT',"
-check('its only write is the digest switch', js.count(digest_call) == 1
-      and not re.search(r"method|POST|PUT|PATCH|DELETE", js.replace(digest_call, '')))
+# The two writes are the node's switches, debug mode and the daily digest, and only with limits.write.
+switch_call = "fetch(route, { method: 'PUT',"
+check('its only writes are the two switches', js.count(switch_call) == 1
+      and re.findall(r"toggle\('\w+', '([^']+)'\)", js) == ['/api/node/debug', '/api/node/digest']
+      and not re.search(r"method|POST|PUT|PATCH|DELETE", js.replace(switch_call, '')))
+check('the debug route requires limits.write', '@router.put("/debug", dependencies=[Depends(requires("limits.write"))])'
+      in (api / 'routes/node_settings.py').read_text())
 check('the digest route requires limits.write', '@router.put("/digest", dependencies=[Depends(requires("limits.write"))])'
       in (api / 'routes/node_settings.py').read_text())
 

@@ -84,6 +84,114 @@ async def delete_agent(slug: str) -> str:
     return _render(*await _request("DELETE", f"/api/agents/{slug}"))
 
 
+
+@mcp.tool()
+async def set_node_instruction(slug: str, title: str, text: str, why: str) -> str:
+    """Write the instruction every agent on this node reads, then rebuild every
+    agent so it takes effect. Only what the owner approved.
+
+    Keep it short: who the business is, and where its facts live (the documents).
+    The facts themselves stay in the documents; an agent's own job stays in that
+    agent's instructions. The same slug again replaces the text.
+
+    slug: lowercase latin letters, digits and hyphens: "about-the-business".
+    title: a few words people see in the panel.
+    text: the instruction, written to the agents.
+    why: one line: why the node needs it.
+    """
+    # A global rule is the one text the composer puts into every agent's prompt.
+    rule = {"slug": slug, "category": "global", "title": title, "body_md": text,
+            "severity": "info", "rationale": why}
+    status, data = await _request("POST", "/api/policies?created_by=configurator", rule)
+    if status == 409:
+        status, data = await _request(
+            "PATCH", f"/api/policies/{slug}?updated_by=configurator",
+            {"title": title, "body_md": text, "rationale": why, "category": "global"})
+    if status >= 400:
+        return _render(status, data)
+    # A written rule is in the database, not in any prompt: core-api composes
+    # prompts on regenerate. Without this the agents went on without it.
+    status, agents = await _request("GET", "/api/agents")
+    if status >= 400:
+        return _render(status, agents)
+    rebuilt, failed = [], []
+    for a in agents.get("agents", []):
+        s, d = await _request("POST", f"/api/agents/{a['slug']}/regenerate")
+        if s >= 400:
+            failed.append({"slug": a["slug"], "error": d.get("detail")})
+        else:
+            rebuilt.append(a["slug"])
+    return json.dumps({"instruction": slug, "rebuilt": rebuilt, "failed": failed}, ensure_ascii=False)
+
+
+@mcp.tool()
+async def grant_tools(slug: str, tools: dict[str, str]) -> str:
+    """Give an agent tools it does not have yet, keeping the ones it has.
+
+    tools: tool name to mode, "r--" to read, "rw-" to read and write:
+        {"doci": "r--"} lets it read the node's documents.
+    Give only what its job needs. Configuring the node is never given.
+    """
+    body: dict = {"grants": tools}
+    # An integration whose server reads a key as the agent (gdrive) exits at start
+    # without the ref in the agent's secret_refs: the grant alone gave the agent a
+    # tool that never came up (2026-10-18). The ref travels with the grant.
+    refs = []
+    for name in tools:
+        s, integ = await _request("GET", f"/api/integrations/{name}")
+        ref = (integ.get("metadata") or {}).get("secret_ref") if s < 400 else None
+        if ref:
+            refs.append(ref)
+    if refs:
+        body["secret_refs"] = sorted(set(refs))
+        # The store answers a ref only to an agent holding a secrets read grant
+        # as well: with the ref alone gdrive still got 403 and exited, and Mia
+        # made up a price (demo node 2026-12-22). The ref list stays the limit.
+        body["grants"] = {**tools, "secrets": tools.get("secrets") or "r--"}
+    status, data = await _request("PUT", f"/api/agents/{slug}/grants?merge=true", body)
+    if status >= 400:
+        return _render(status, data)
+    return _render(*await _request("POST", f"/api/agents/{slug}/regenerate"))
+
+
+def _pick(row: dict, keys: tuple) -> dict:
+    return {k: row[k] for k in keys if row.get(k) not in (None, "", [], {})}
+
+
+@mcp.tool()
+async def node_inventory() -> str:
+    """Everything this node is made of, in one look: integrations (with status and
+    what each needs), MCP servers, agents (model, role), departments and crons.
+
+    Read it before planning, before granting, and whenever an agent says it cannot
+    reach something. An MCP server marked "not in the registry" cannot be granted.
+    """
+    out: dict = {}
+    s, d = await _request("GET", "/api/integrations")
+    integrations = d.get("integrations", []) if s < 400 else []
+    out["integrations"] = [
+        {**_pick(i, ("slug", "label", "status", "kind", "description", "tools_count")),
+         **({"needs_secret_ref": i["metadata"]["secret_ref"]}
+            if (i.get("metadata") or {}).get("secret_ref") else {})}
+        for i in integrations]
+    known = {i["slug"] for i in integrations}
+    s, d = await _request("GET", "/api/mcp/servers")
+    out["mcp_servers"] = [
+        {**_pick(m, ("slug", "name", "transport", "autoinstall", "default_on")),
+         **({} if m.get("slug") in known else {"note": "not in the registry"})}
+        for m in (d.get("servers", []) if s < 400 else [])]
+    s, d = await _request("GET", "/api/agents")
+    out["agents"] = [_pick(a, ("slug", "title", "role", "model", "status", "department"))
+                     for a in (d.get("agents", []) if s < 400 else [])]
+    s, d = await _request("GET", "/api/departments")
+    out["departments"] = [_pick(x, ("slug", "name", "title", "lead"))
+                          for x in (d.get("departments", []) if s < 400 else [])]
+    s, d = await _request("GET", "/api/crons")
+    out["crons"] = [_pick(c, ("id", "slug", "schedule", "description", "enabled", "crontab_user"))
+                    for c in (d.get("crons", []) if s < 400 else [])]
+    return json.dumps(out, ensure_ascii=False, default=str)
+
+
 if __name__ == "__main__":
     import asyncio
     import inspect

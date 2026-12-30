@@ -26,18 +26,17 @@ every mailbox and every message is still recorded. What the inbound gate stops
 is narrower: an agent being woken, and a model being billed, for mail from
 someone it was never granted.
 
-The cost is real and is the operator's to accept: with the inbound gate ON, a
-message from a stranger lands in the registry and nothing answers it until
-somebody grants that sender. On a node whose mailbox is a public front door
-that is the wrong posture, which is why it is a SEPARATE switch from the
-outbound gate rather than the same one -- an operator may want deny-by-default
-on the way out and still hear everyone on the way in. That is the 1.5.0 posture,
-and it stays the default.
+The cost is real and is the operator's to accept: a message from a stranger to an
+agent that does not accept them lands in the registry as `blocked` and nothing
+answers it until somebody grants that sender. An agent that is a public front
+door needs the other posture, so the switch is the agent's own
+(sn_config.agents.accepts_strangers), off for a new agent. A stranger who is let
+in is trusted as little as possible for that turn (sn_core.message_trust).
 
-Internal agent-to-agent traffic is unrestricted for now -- exempt by KIND, not
-by seeded grant rows, so the working loop does not depend on a catalog nobody
-has filled in yet. It still travels the same registry, so it is recorded and can
-be gated later without moving anything.
+Internal agent-to-agent traffic does not pass here. core-api checks it before the
+letter is written (routes/contacts.py, may_write_to), by the same grants, on the
+channel "internal"; an agent without such a grant writes to every colleague, so the
+working loop does not depend on a catalog nobody has filled in yet.
 
 MATCHING is per channel, because handles are not the same shape everywhere. For
 email: pull the address out of whatever the recipient field holds (`"Name"
@@ -80,14 +79,17 @@ def enabled():
     return _switch("CONTACT_GATE")
 
 
-# The inbound half, on its own switch. Off by default, and off is not silent
-# either: the verdict is journalled whichever way it goes, so an operator can
-# watch which senders WOULD stop waking their agents before any of them stop.
-#   CONTACT_GATE_INBOUND=on   a message from a sender the receiving agent was
-#                             not granted is recorded and never routed
-#   CONTACT_GATE_INBOUND=off  decide and report, route anyway  (default)
-def inbound_enabled():
-    return _switch("CONTACT_GATE_INBOUND")
+# The inbound half is the agent's own switch: a seller hears everybody, an
+# administrator only its contacts, on one node.
+def accepts_strangers(agent):
+    """May somebody who is not this agent's contact wake it? An answer that cannot
+    be read is no."""
+    try:
+        rows = db.query("SELECT accepts_strangers FROM sn_config.agents "
+                        "WHERE slug = %s AND archived_at IS NULL", (agent,), fetch=True) or []
+        return bool(rows and rows[0][0])
+    except Exception:
+        return False
 
 
 def _switch(name):
@@ -237,15 +239,14 @@ _DECIDE_BY_AGENT_SQL = """
 """
 
 
-# The notice "your message waits, the assistant is paused" (dispatch). The
-# agent is stopped, so the ordinary rule -- an ENABLED agent's grant -- cannot
-# admit it, and nothing else should: it is let out only as an answer to the one
-# person whose held message it is about, and only if the stopped agent holds a
-# grant for them, i.e. they could have woken it.
+# The node's own notices about one message: "your message waits, the assistant is paused" and
+# "could not answer" (dispatch). Each goes only to the person who wrote that message, and only
+# if the agent, stopped or not, may hear them.
 HELD_TOLD_TAG = "held-person-told"
+FAILED_TOLD_TAG = "failed-told"
 HELD_NOTICE_SOURCE = "held-notice"
 _HELD_NOTICE_SQL = _DECIDE_BY_AGENT_SQL.replace(
-    "a.enabled AND a.archived_at IS NULL", "NOT a.enabled AND a.archived_at IS NULL")
+    "a.enabled AND a.archived_at IS NULL", "a.archived_at IS NULL")
 assert _HELD_NOTICE_SQL != _DECIDE_BY_AGENT_SQL
 
 
@@ -259,19 +260,28 @@ def decide_held_notice(channel_type, recipient, metadata):
         "SELECT m.sender FROM sn_core.messages m "
         "  JOIN sn_core.message_state ms ON ms.message_id = m.id "
         " WHERE m.id = %s AND m.direction = 'inbound' AND m.channel_type = %s "
-        "   AND %s = ANY (ms.tags)",
-        (meta.get("about_message_id"), channel_type, HELD_TOLD_TAG), fetch=True) or []
+        "   AND ms.tags && %s",
+        (meta.get("about_message_id"), channel_type, [HELD_TOLD_TAG, FAILED_TOLD_TAG]), fetch=True) or []
     if not rows or normalise(channel_type, rows[0][0]) != target:
-        return False, ("held notice: %r is not the writer of held message %r"
+        return False, ("notice: %r is not the writer of message %r"
                        % (recipient, meta.get("about_message_id")))
     rows = db.query(_HELD_NOTICE_SQL,
                     (handles_matching(channel_type, target), meta.get("agent"), channel_type),
                     fetch=True) or []
-    if rows and rows[0][1]:
-        return True, ("held notice to %s, a granted contact of stopped agent %r"
-                      % (target, rows[0][0]))
-    return False, ("held notice: stopped agent %r has no contact grant for %s"
-                   % (meta.get("agent"), target))
+    if rows and (rows[0][1] or accepts_strangers(rows[0][0])):
+        return True, "notice to %s about their own message to agent %r" % (target, rows[0][0])
+    return False, "notice: agent %r may not hear %s" % (meta.get("agent"), target)
+
+
+def _wrote_first(agent, channel_type, target):
+    """Has this person written to the agent on this channel?"""
+    return bool(db.query(
+        "SELECT 1 FROM sn_core.messages m "
+        "  JOIN sn_config.agent_channels b ON b.instance_ref = m.recipient AND b.enabled "
+        "  JOIN sn_config.agents a ON a.id = b.agent_id "
+        "  JOIN sn_config.channels ch ON ch.id = b.channel_id AND ch.slug = m.channel_type "
+        " WHERE a.slug = %s AND m.channel_type = %s AND m.direction = 'inbound' "
+        "   AND lower(m.sender) = %s LIMIT 1", (agent, channel_type, target), fetch=True))
 
 
 def decide(channel_type, sender, recipient, agent=None):
@@ -322,8 +332,29 @@ def decide(channel_type, sender, recipient, agent=None):
     if granted:
         return True, "%s is a granted contact of agent %r on %s" % (
             target, slug, channel_type)
+    # Let in as a stranger, so answered; an agent still writes first to its contacts only.
+    if accepts_strangers(slug) and _wrote_first(slug, channel_type, target):
+        return True, "%s wrote to agent %r first, and it accepts strangers" % (target, slug)
     return False, ("agent %r has no contact grant for %s on %s -- deny by "
                    "default" % (slug, target, channel_type))
+
+
+def admit(channel_type, mailbox, sender, agent, trust):
+    """(allowed, reason) -- the inbound gate. A contact of the agent wakes it; so does
+    anybody at all when the agent accepts strangers. A letter that only claims to be
+    from a contact (no valid signature, so sn_core.message_trust says minimal) is a
+    stranger's: anyone can write any address in From.
+    core-api asks the same of mail it hands to the Runner (channel_routing.py)."""
+    allowed, why = may_wake(channel_type, mailbox, sender)
+    if (allowed and channel_type == "email" and trust == "minimal"
+            and normalise(channel_type, sender) not in own_mailboxes(channel_type)):
+        allowed, why = False, ("%s is a contact, but nothing proves this letter is from "
+                               "them (no valid signature of their domain)" % sender)
+    if allowed:
+        return True, why
+    if accepts_strangers(agent):
+        return True, "agent %r accepts strangers" % agent
+    return False, why
 
 
 def may_wake(channel_type, mailbox, sender):

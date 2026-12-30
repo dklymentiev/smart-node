@@ -51,6 +51,7 @@ def _fake_db(monkeypatch, users, os_user_to_slug=None, agents=frozenset()):
 
     fake = types.ModuleType("db")
     fake.cursor = lambda **k: _Ctx()
+    fake.turn_is_of = lambda agent: None
     monkeypatch.setitem(sys.modules, "db", fake)
 
 

@@ -69,3 +69,39 @@ def test_a_default_server_is_in_every_mcp_json(sql, tmp_path, monkeypatch):
     with cursor() as cur:
         agents._write_agent_mcp(cur, "newpup", {"granted_srv"})
     assert written["newpup"] == ["everyone_srv", "granted_srv"]
+
+
+def test_an_update_writes_down_the_tools_cli_agents_already_use_once(sql):
+    """The runtime gave shell, files and web to every CLI agent. When the grants
+    began to decide an update had to keep them for agents at work, and only
+    for them: not for an HTTP agent, not for one created afterwards."""
+    from db import cursor
+    from lib import default_grants
+    tenant = int(sql("SELECT min(id) FROM sn_config.tenants"))
+    for provider in ("claude-cli", "flint-cli", "llm-router"):
+        sql("INSERT INTO sn_config.cli_providers (slug, binary_path, supported_models, enabled) "
+            f"VALUES ('{provider}', 'x', '{{}}', true) ON CONFLICT (slug) DO NOTHING")
+        sql("INSERT INTO sn_config.models (provider, model, label, vendor) "
+            f"VALUES ('{provider}', 'testmodel', 'Test', 'test')")
+    sql("INSERT INTO sn_core.tools (name, kind, title, description, status, created_by, updated_by) "
+        "SELECT n, 'builtin', n, 'd', 'available', 'test', 'test' FROM unnest(ARRAY['bash','fs','fetch']) n "
+        "ON CONFLICT (name) DO NOTHING")
+
+    def agent(slug, model):
+        sql("INSERT INTO sn_config.agents (slug, title, enabled, tenant_id, model) VALUES "
+            f"('{slug}', '{slug}', true, {tenant}, '{model}')")
+
+    agent("cliagent", "flint-cli/testmodel")
+    agent("httpagent", "llm-router/testmodel")
+    with cursor(commit=True) as cur:
+        assert default_grants.keep_runtime_tools(cur) > 0
+    assert _granted(sql, "cliagent") == ["bash", "fetch", "fs"]
+    assert _granted(sql, "httpagent") == []
+    # the owner narrows one, a new one arrives, core-api starts again
+    sql("DELETE FROM sn_config.agent_tools at USING sn_config.agents a, sn_core.tools t "
+        "WHERE a.id = at.agent_id AND t.id = at.tool_id AND a.slug = 'cliagent' AND t.name = 'bash'")
+    agent("latecomer", "flint-cli/testmodel")
+    with cursor(commit=True) as cur:
+        assert default_grants.keep_runtime_tools(cur) == 0
+    assert _granted(sql, "cliagent") == ["fetch", "fs"]
+    assert _granted(sql, "latecomer") == []

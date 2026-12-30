@@ -111,6 +111,8 @@ def sweep(cur, live=gateway_desks_at_work) -> int:
             continue
         body = _WebchatRecord(session_id=desk, agent=r["agent"], answering=r["id"],
                               turn_state="errored",
+                              failure={"code": "failed", "reason": "no outcome was recorded: the turn was lost, "
+                                       "for example when the node restarted"},
                               turns=[_WebchatTurn(role="assistant", text=NOT_DELIVERED)])
         out = _record_answer(cur, body, r["agent"], body.turns, extra={"not_delivered": True})
         if out.get("recorded"):

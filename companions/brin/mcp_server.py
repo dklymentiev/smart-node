@@ -21,6 +21,7 @@ from typing import Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from core.tls import TLS
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -78,40 +79,40 @@ async def _gateway_post(path: str, body: dict, timeout: float | None = None) -> 
     # ended a turn at five minutes whatever the node's ceiling said.
     if timeout is None:
         await refresh_turn_ceiling()
-    async with httpx.AsyncClient(timeout=gateway_call_timeout() if timeout is None else timeout) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=gateway_call_timeout() if timeout is None else timeout) as client:
         r = await client.post(f"{GATEWAY_URL}{path}", json=body)
         r.raise_for_status()
         return r.json()
 
 
 async def _gateway_get(path: str, timeout: float = 30.0) -> dict:
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=timeout) as client:
         r = await client.get(f"{GATEWAY_URL}{path}")
         r.raise_for_status()
         return r.json()
 
 
 async def _gateway_delete(path: str) -> None:
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
         await client.delete(f"{GATEWAY_URL}{path}")
 
 
 async def _mesh_post(path: str, body: dict) -> dict:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
         r = await client.post(f"{MESH_URL}{path}", json=body)
         r.raise_for_status()
         return r.json()
 
 
 async def _mesh_put(path: str, body: dict) -> dict:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
         r = await client.put(f"{MESH_URL}{path}", json=body)
         r.raise_for_status()
         return r.json()
 
 
 async def _mesh_get(path: str, params: dict = None) -> dict:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
         r = await client.get(f"{MESH_URL}{path}", params=params)
         r.raise_for_status()
         return r.json()

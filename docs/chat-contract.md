@@ -69,7 +69,9 @@ Outcomes of the chat agent's turn:
 | Stopped | Stop on the colleague's bubble | "Stopped by you" | final (D7: "Stopping" can stick today) |
 | Could not start | the Runner could not wake the colleague (agent.wake_failed; agent.broken when it gave up) | "Theo could not start: the model provider is not answering. Next try at 21:46" (no time after it gave up) | Working, or final |
 
-The colleague's answer is drawn in the chat under its own name. The agent that asked is woken once by that answer and goes on (invariant 5).
+An agent brings a colleague into the chat only with a supervisor's or the owner's permission. A question it asks with send_message is internal mail (owner, 2026-12-23): the chat shows that the colleague works, never the question or the answer; the asker is woken by the answer and goes on in the chat. Every later turn in the chat is told how the agent's own questions stand (whom, when, waiting or answered), never what the colleague wrote.
+
+The colleague's answer to an @name call is drawn in the chat under its own name. The agent that asked is woken once by that answer and goes on (invariant 5).
 
 ### 3.4 Objects and approvals in a chat
 
@@ -80,7 +82,7 @@ An agent shows something instead of describing it by putting a block ```` ```sn-
 | table | `columns`, `rows` | a table, 50 rows at most and "and N more rows"; every cell as text |
 | video | `url` | a YouTube video in a no-cookie frame; a video of the node played in place; any other address a link card |
 | page | `url`, `title` | a Google Docs/Sheets/Slides/Drive file as its preview; any other page a link card |
-| image | `url` | a picture of the node itself; any other address a link card (it would learn who opened the chat) |
+| image | `url` | a picture of the node itself (under `/api/` or `/avatars/`); any other address a link card (it would learn who opened the chat); a path on the node's disk a note that the picture was not published. A file of the agent's own is published with the HITL companion's `show_picture`, which stores it among the chat's files and returns the block |
 | task | `id` | a card read from the planner with the viewer's rights: title, stage; one waiting for approval opens its approval page |
 | approval | `request_id` | a card read from the node: title, who asks, deadline, state; it opens its approval page |
 

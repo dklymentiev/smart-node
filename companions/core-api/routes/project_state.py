@@ -44,6 +44,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from db import turn_named
 from auth import Principal
 from permissions import requires
 from lib import agent_day as agent_day_lib
@@ -162,6 +163,7 @@ def project_state_collect(
         since_dt.isoformat(),
         until_dt.isoformat(),
         principal.cross_tenant,
+        turn_named(),
     )
     if not fresh:
         with _cache_lock:
@@ -235,7 +237,7 @@ def project_state_agent_day(
     if not _AGENT_SLUG_RE.match(agent):
         raise HTTPException(status_code=400, detail="agent is not a valid slug")
 
-    key = (agent, hours)
+    key = (agent, hours, turn_named())
     if not fresh:
         with _day_cache_lock:
             hit = _day_cache.get(key)

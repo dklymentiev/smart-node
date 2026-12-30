@@ -4,10 +4,11 @@
   GET  /api/node/access    who can sign in and with what role; each role's holders
                            and permissions
   PUT  /api/node/digest    the daily digest e-mail, on or off
+  PUT  /api/node/debug     debug mode of the whole node, on or off
 
 The owner asked for a Settings page with the node's global settings only
 (2026-10-15). Agent prompts, limits and workflows have their own pages; this
-is what belongs to the node as a whole. Only the digest switch writes.
+is what belongs to the node as a whole. Only the two switches write.
 
 Who can sign in is the auth provider's account file (Authum's users.json):
 only the account names and roles are read from it, never anything else. The
@@ -66,7 +67,7 @@ def about():
     with cursor() as cur:
         cur.execute("SELECT name FROM sn_config.tenants WHERE slug = 'default'")
         t = cur.fetchone()
-        cur.execute("SELECT node_paused, changed_at, daily_digest FROM sn_config.node_control WHERE id = true")
+        cur.execute("SELECT node_paused, changed_at, daily_digest, debug FROM sn_config.node_control WHERE id = true")
         c = cur.fetchone()
     r = _release()
     return {
@@ -80,11 +81,24 @@ def about():
         # the digest is an e-mail: offered only where a sender has been proved
         "mail": bool(os.environ.get("SN_NOTIFY_SENDER")),
         "daily_digest": bool(c and c["daily_digest"]),
+        "debug": bool(c and c["debug"]),
     }
 
 
 class DigestInput(BaseModel):
     on: bool
+
+
+class DebugInput(BaseModel):
+    on: bool
+
+
+@router.put("/debug", dependencies=[Depends(requires("limits.write"))])
+def set_debug(body: DebugInput):
+    """One switch for the whole node: every page that can say why reads this one."""
+    with cursor(commit=True) as cur:
+        cur.execute("UPDATE sn_config.node_control SET debug = %s WHERE id = true", (body.on,))
+    return {"debug": body.on}
 
 
 @router.put("/digest", dependencies=[Depends(requires("limits.write"))])

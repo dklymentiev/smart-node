@@ -10,6 +10,7 @@ import httpx
 import logging
 
 from core.service_proof import ServiceProofMissing, service_headers
+from core.tls import TLS
 
 # brin waits this much longer than the gateway, and the runner this much longer
 # than brin. Big enough that a slow answer is not mistaken for a dead one, small
@@ -33,7 +34,7 @@ async def refresh_turn_ceiling() -> float:
             raise RuntimeError("core-api URL missing: cannot read turn limit")
         return _last_ceiling
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=5) as client:
             response = await client.get(base + "/api/limits/turn-bound",
                                         headers=service_headers())
             response.raise_for_status()

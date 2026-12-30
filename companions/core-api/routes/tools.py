@@ -25,7 +25,7 @@ router = APIRouter()
 
 SELECT_COLS = (
     "id, name, kind, title, description, install_uri, status, tags, "
-    "integration_slug, usage_md, doing, "
+    "integration_slug, usage_md, doing, band, cross_person, "
     # Echo what makes a row callable: a response that returns null for a field
     # just set reads as "ignored" and sent people to SQL.
     "input_schema, http_method, http_path, "
@@ -135,9 +135,9 @@ def create_tool(payload: ToolCreate, request: Request):
             f"""
             INSERT INTO sn_core.tools
               (name, kind, title, description, install_uri, status, tags,
-               integration_slug, usage_md, doing, input_schema, http_method, http_path,
+               integration_slug, usage_md, doing, band, cross_person, input_schema, http_method, http_path,
                created_by, updated_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, false), %s, %s, %s, %s, %s)
             RETURNING {SELECT_COLS}
             """,
             (
@@ -151,6 +151,8 @@ def create_tool(payload: ToolCreate, request: Request):
                 payload.integration_slug,
                 payload.usage_md,
                 payload.doing or None,
+                payload.band,
+                payload.cross_person,
                 # the column is NOT NULL, default '{}': a tool registered without a
                 # schema was refused with a 500 (found 2026-10-30)
                 Json(payload.input_schema if payload.input_schema is not None else {}),
@@ -196,6 +198,8 @@ def update_tool(name: str, payload: ToolUpdate, request: Request):
                    integration_slug = %s,
                    usage_md = COALESCE(%s, usage_md),
                    doing = COALESCE(%s, doing),
+                   band = COALESCE(%s, band),
+                   cross_person = COALESCE(%s, cross_person),
                    input_schema = COALESCE(%s, input_schema),
                    http_method = COALESCE(%s, http_method),
                    http_path = COALESCE(%s, http_path),
@@ -214,6 +218,8 @@ def update_tool(name: str, payload: ToolUpdate, request: Request):
                 payload.integration_slug,
                 payload.usage_md,
                 payload.doing or None,
+                payload.band,
+                payload.cross_person,
                 Json(payload.input_schema) if payload.input_schema is not None else None,
                 (payload.http_method or None),
                 (payload.http_path or None),

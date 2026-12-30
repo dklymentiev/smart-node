@@ -41,10 +41,13 @@ class MCPServerUpdate(BaseModel):
     config: dict[str, Any] | None = None
     auth_secret_ref: str | None = None
     enabled: bool | None = None
+    autoinstall: bool | None = None
+    default_on: bool | None = None
 
 
 class MCPServer(MCPServerBase):
     id: int
+    default_on: bool
     status: Literal["unknown", "available", "broken"]
     last_discovered_at: datetime | None = None
     created_at: datetime

@@ -48,11 +48,12 @@ FILES["work"] = {
         ("GET", "/api/work/map"): "work.read",
     },
     "undeclared": {},
-    "deny": [
-        ("user", "user", "GET", "/api/work/now", None, "work.read"),
-        ("user", "user", "GET", "/api/work/map", None, "work.read"),
+    "deny": [        # the catalogue gives work.read to a user too (1.14.0)
+        ("installer", "installer", "GET", "/api/work/now", None, "work.read"),
+        ("installer", "installer", "GET", "/api/work/map", None, "work.read"),
     ],
     "allow": [
+        ("user", "GET", "/api/work/now", None, 200, "schema_version"),
         ("admin", "GET", "/api/work/now", None, 200, "schema_version"),
         ("owner", "GET", "/api/work/map?window=1h", None, 400, "window_not_allowed"),
     ],
@@ -92,6 +93,8 @@ FILES["workflows"] = {
         ("GET", "/api/workflows/{name}"): "workflows.read",
         ("POST", "/api/workflows/{name}/run"): "workflows.run",
         ("POST", "/api/workflows/import"): "workflows.import",
+        ("PATCH", "/api/workflows/{name}"): "workflows.write",
+        ("PUT", "/api/workflows/{name}/agents"): "workflows.write",
     },
     "undeclared": {},
     "deny": [
@@ -135,6 +138,7 @@ FILES["tools"] = {
     "mount": [("router", "/api/tools")],
     "declared": {
         ("GET", "/api/tools"): "tools.read",
+        ("GET", "/api/tools/labels"): "tools.read",
         ("GET", "/api/tools/{name}"): "tools.read",
         ("POST", "/api/tools"): "tools.write",
         ("PUT", "/api/tools/{name}"): "tools.write",
@@ -175,6 +179,7 @@ FILES["specialists"] = {
     "mount": [("router", "")],
     "declared": {
         ("GET", "/api/specialists/library"): "specialists.read",
+        ("GET", "/api/specialists/library/{slug}"): "specialists.read",
         ("GET", "/api/specialists"): "specialists.read",
         ("GET", "/api/specialists/{slug}"): "specialists.read",
         ("POST", "/api/specialists"): "specialists.write",

@@ -41,6 +41,15 @@ def _desk() -> Optional[str]:
     return conv.split("desk:", 1)[1] if "desk:" in conv else None
 
 
+def _turn() -> dict:
+    """Whose request this turn serves and in which conversation, set by the gateway
+    (as in mcp_messaging.py). Not told: the lowest trust."""
+    said = {"X-SN-Turn-Trust": os.environ.get("SN_MESSAGE_ORIGIN_TRUST") or "minimal",
+            "X-SN-Turn-Conversation": os.environ.get("SN_MESSAGE_TURN_CONVERSATION"),
+            "X-SN-Turn-Wake": os.environ.get("SN_MESSAGE_TURN_WAKE")}
+    return {k: v for k, v in said.items() if v}
+
+
 async def _call(method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None) -> str:
     if os.path.exists(CORE_API_SOCKET):
         transport, base = httpx.AsyncHTTPTransport(uds=CORE_API_SOCKET), "http://localhost"
@@ -50,7 +59,7 @@ async def _call(method: str, path: str, params: Optional[dict] = None, body: Opt
         return json.dumps({"error": f"{CORE_API_SOCKET} does not exist"})
     async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
         r = await client.request(method, f"{base}/api/reminders{path}", params=params, json=body,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", **_turn()})
     if r.status_code >= 400:
         try:
             detail = r.json().get("detail")

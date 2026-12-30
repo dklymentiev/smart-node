@@ -66,7 +66,12 @@ async def empty_text(*_args, **_kwargs):
     return ""
 
 
-async def identity(value):
+async def signed_in(*_args, **_kwargs):
+    """The chat is an administrator's: memory is searched for nobody else."""
+    return "full"
+
+
+async def identity(value, **_kw):
     return value
 
 
@@ -112,7 +117,7 @@ stub("core.tools", ToolsConfig=ToolsConfig)
 stub("core.attachment_delivery", content_for_agent=identity)
 stub("core.mcp_client")
 stub("services")
-stub("services.ledger_service", build_ledger_sections=empty_text)
+stub("services.ledger_service", build_ledger_sections=empty_text, _ago=str)
 stub("models")
 stub("models.actions", DirectAgent=DirectAgent, ReinWorkflow=type("ReinWorkflow", (), {}))
 stub("models.memory", SmartSearchRequest=SmartSearchRequest,
@@ -168,6 +173,10 @@ class Harness:
         self.executor = ex.Executor(types.SimpleNamespace(get=lambda _id: None), ToolsConfig(), Memory())
         self.rounds = {}
         self.persist = nothing
+        self.watched = []
+
+        async def watch(_agent, desk_id, *_args):
+            self.watched.append(desk_id)
 
         async def session(_specialist, _prompt, _model, **kwargs):
             return kwargs["agent_slug"]
@@ -207,13 +216,14 @@ class Harness:
 
             self.executor.run_direct = in_child
 
-        async def route(message, context):
+        async def route(message, context, **_kw):
             return DirectAgent(context["user_id"].split(":")[1], message)
 
         async def persist(*a, **kw):
             await self.persist(*a, **kw)
 
         from core.chat_record import desk_of
+        from core.trust import sees_all
 
         namespace = dict(DirectAgent=DirectAgent, os=os, uuid=uuid, time=time, asyncio=asyncio,
                          refresh_turn_ceiling=nothing,
@@ -224,13 +234,15 @@ class Harness:
                              name=user, history_dir="unused", workspace=user.split(":")[1])),
                          session_history=types.SimpleNamespace(get_or_start_session=lambda *a, **kw: None,
                                                                append=lambda *a, **kw: None),
-                         try_fast_path=nothing, record_pair=persist, desk_of=desk_of,
+                         try_fast_path=nothing, record_pair=persist, desk_of=desk_of, sees_all=sees_all,
                          # the bus refuses the person's message here, so the
                          # turn keeps the one-pair write this test counts
                          record_person=no_person, called_note=lambda _c: "", record_answer=nothing,
                          fetch_tail=no_tail,
-                         _desk_ensure=nothing, _desk_turn_begin=nothing,
-                         _desk_event=nothing, _desk_turn_end=nothing, _COULD_NOT_ANSWER="failed")
+                         _desk_ensure=signed_in, _desk_turn_begin=nothing,
+                         _desk_event=nothing, _desk_turn_end=nothing, _COULD_NOT_ANSWER="failed", _STILL_WORKING="working",
+                         _watch_working_turn=watch,
+                         StreamingResponse=lambda chunks, **_kw: chunks)
         tree = ast.parse((brin / "main.py").read_text())
         executor_import = next(n for n in tree.body if isinstance(n, ast.ImportFrom)
                                and n.module == "core.executor")
@@ -239,17 +251,20 @@ class Harness:
         exec(compile(ast.Module(body=[executor_import, handler], type_ignores=[]), "main.py", "exec"), namespace)
         self.handler = namespace["send_message"]
 
+    @staticmethod
+    def request(agent, plain=False, stream=False):
+        return types.SimpleNamespace(message=f"{agent}-{'plain' if plain else 'tools'}",
+                                     context={"user_id": f"desk:{agent}"}, agent=agent,
+                                     model="fixture/model", channel="web", stream=stream,
+                                     wait_seconds=None)
+
     async def ask(self, agent, plain=False):
-        req = types.SimpleNamespace(message=f"{agent}-{'plain' if plain else 'tools'}",
-                                    context={"user_id": f"desk:{agent}"}, agent=agent,
-                                    model="fixture/model", channel="web", stream=False,
-                                    wait_seconds=None)
-        result = await self.handler(req)
+        result = await self.handler(self.request(agent, plain))
         assert result.status_code == 200
         return json.loads(result.body)
 
     def services(self):
-        async def load(agent):
+        async def load(agent, trust="full", conversation=None):
             return self.catalogs[agent]
 
         class Client:
@@ -268,6 +283,39 @@ class Harness:
 
         return (patch.object(ex.CatalogTools, "load", side_effect=load),
                 patch.object(ex.httpx, "AsyncClient", side_effect=lambda **kw: Client()))
+
+
+class CountedOutTests(unittest.TestCase):
+    """A turn brin does not see to its end is watched to it: not counted out, it held the chat for
+    the whole lease, and a colleague's answer for that chat waited."""
+
+    def turn(self, run_direct, stream=False):
+        async def run():
+            harness = Harness()
+            harness.executor.run_direct = run_direct
+            result = await harness.handler(harness.request("alpha", stream=stream))
+            if stream:
+                self.assertEqual(await result.__anext__(), "first words")
+                await result.aclose()
+            else:
+                self.assertEqual(result.status_code, 202)
+            await asyncio.sleep(0)
+            return harness.watched
+        return asyncio.run(run())
+
+    def test_a_turn_queued_behind_another(self):
+        async def busy(*_args, **_kwargs):
+            raise ex.SessionBusyDeferredError("s-1", "a turn is in flight")
+            yield
+
+        self.assertEqual(self.turn(busy), ["alpha"])
+
+    def test_a_turn_whose_page_went_away(self):
+        async def slow(*_args, **_kwargs):
+            yield "first words"
+            await asyncio.sleep(60)
+
+        self.assertEqual(self.turn(slow, stream=True), ["alpha"])
 
 
 class IsolationTests(unittest.TestCase):

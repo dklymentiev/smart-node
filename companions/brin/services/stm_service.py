@@ -11,6 +11,7 @@ from datetime import date
 from typing import Optional
 
 import httpx
+from core.tls import TLS
 
 logger = logging.getLogger("brin.stm")
 
@@ -34,7 +35,7 @@ class ShortTermMemory:
     def __init__(self, mesh_url: str = MESH_URL, timeout: int = 3):
         self.mesh_url = mesh_url
         self.timeout = timeout
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = httpx.AsyncClient(verify=TLS, timeout=timeout)
         self._cache: dict[str, STMEntry] = {}
         logger.info("STM initialized (mesh=%s)", mesh_url)
 

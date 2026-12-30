@@ -58,7 +58,8 @@ def test_a_message_with_no_outcome_and_no_live_turn_is_not_delivered_once(db):
     out = _outcomes(mid)
     assert len(out) == 1
     assert out[0]["metadata"]["turn_state"] == "errored" and out[0]["metadata"].get("not_delivered") is True
-    assert "not delivered" in out[0]["content"]
+    assert out[0]["content"] == "Could not answer. Your message is saved."
+    assert out[0]["metadata"]["failure"]["code"] == "failed"
     _sweep(lambda: set())
     assert len(_outcomes(mid)) == 1, "marked once"
 

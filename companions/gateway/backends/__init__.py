@@ -53,6 +53,8 @@ class BackendResponse:
     # nowhere. cost_usd was right the whole time, which is what made the numbers
     # look like a pricing mystery rather than a missing field.
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    # What the turn went through before it answered, for the node's debug mode.
+    trouble: Optional[str] = None
     # A person stopped this turn before it finished. content is what the
     # agent had said by then, which is kept rather than thrown away: it is the
     # part of the work the person already watched happen.

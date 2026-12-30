@@ -55,6 +55,8 @@ for f in $(list_common); do
     [[ "$f" == *.py ]] && read_src "$f" > "$D/$f"
 done
 read_src companions/brin/core/attachment_delivery.py > "$D/companions/brin/core/attachment_delivery.py"
+read_src companions/brin/core/service_proof.py       > "$D/companions/brin/core/service_proof.py"
+read_src companions/brin/core/tls.py                 > "$D/companions/brin/core/tls.py"
 read_src companions/core-api/attachment_scan.py      > "$D/companions/core-api/attachment_scan.py"
 cp "$REPO/$C/tests/test_attachment_marker.py" "$REPO/$C/tests/test_attachment_scan.py" "$D/$C/tests/"
 

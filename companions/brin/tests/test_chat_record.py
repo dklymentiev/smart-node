@@ -203,6 +203,17 @@ class ChatTailTest(unittest.TestCase):
                                      "omitted": 4, "upto": "t"})
         self.assertIn("4 earlier", block)
 
+    def test_the_turn_is_told_how_the_agents_questions_stand(self):
+        """From the node's records, whatever the agent's own session remembers."""
+        (block, upto), _ = self._fetch({"rows": [], "omitted": 0, "upto": "t", "questions": [
+            {"to": "jess", "asked_at": "2026-11-25T10:20:00+00:00", "state": "answered"},
+            {"to": "theo", "asked_at": "2026-11-25T10:25:00+00:00", "state": "waiting"}]})
+        lines = [x for x in block.splitlines() if x.startswith("- ")]
+        self.assertEqual([(x.split()[1].rstrip(","), x.rsplit(": ", 1)[1]) for x in lines],
+                         [("jess", "answered"), ("theo", "waiting")])
+        self.assertNotIn("<<<chat", block)
+        self.assertEqual(upto, "t")
+
     def test_a_desk_turn_carries_the_tail_and_marks_what_it_showed(self):
         src = _send_message_source()
         self.assertLess(src.index("fetch_tail("), src.index("record_person("))
@@ -238,23 +249,56 @@ class ChatTailTest(unittest.TestCase):
                       sync[at:at + 300])
 
 
-class TestAgentsAreToldToUseAt(unittest.TestCase):
-    """Owner's decision (2026-11-26): agents call each other with @ in a chat."""
+class TestAgentsAreToldToAskByMail(unittest.TestCase):
+    """Owner's decision (2026-12-23): colleagues are asked by internal mail, and
+    brought into a chat with @ only with a supervisor's permission."""
 
-    def test_the_rule_names_at_and_says_everyone_sees_it(self):
+    def test_the_rule_names_mail_and_says_who_allows_at(self):
         from core.executor import CHAT_AT_RULE
         self.assertIn("@", CHAT_AT_RULE)
         self.assertNotIn("@theo", CHAT_AT_RULE.lower(), "a node names its own agents")
         self.assertIn("everyone", CHAT_AT_RULE)
         self.assertIn("send_message", CHAT_AT_RULE)
+        self.assertIn("supervisor", CHAT_AT_RULE)
 
     def test_a_chat_turn_is_told_how_to_show_an_object(self):
         # one sn-object block per object, a task or an approval by id
-        from core.executor import CHAT_OBJECT_RULE
+        from core.executor import chat_object_rule
+        rule = chat_object_rule(approvals=True)
         for kind in ("table", "video", "page", "image", "task", "approval", "sn-object", "request_id"):
-            self.assertIn(kind, CHAT_OBJECT_RULE)
+            self.assertIn(kind, rule)
+        # a generated picture is a file on disk; its path in a block drew a
+        # broken image, so the turn is told the tool that publishes it
+        self.assertIn("show_picture", rule)
         src = (pathlib.Path(executor.__file__)).read_text(encoding="utf-8")
-        self.assertIn("CHAT_AT_RULE + CHAT_OBJECT_RULE if desk_of(conversation_id)", src)
+        self.assertIn('objects = chat_object_rule() if trust != "minimal" else ""', src)
+        self.assertIn("CHAT_AT_RULE + objects if desk_of(conversation_id)", src)
+
+    def test_no_approval_card_where_the_studio_cannot_draw_one(self):
+        # The Studio draws an approval card from what the HITL companion's
+        # delivery worker reports. A node without it showed every card an
+        # agent put in as "Not available"; there the agent gives the link
+        # ask_human returned.
+        from core.executor import chat_object_rule
+        rule = chat_object_rule(approvals=False)
+        for kind in ("table", "video", "page", "image", "task", "sn-object"):
+            self.assertIn(kind, rule)
+        self.assertNotIn("approval", rule)
+        self.assertNotIn("request_id", rule)
+        # show_picture lives in the HITL companion's MCP server
+        self.assertNotIn("show_picture", rule)
+        self.assertIn("ask_human", rule)
+        self.assertIn("link", rule)
+
+    def test_the_node_asks_whether_the_hitl_companion_is_installed(self):
+        import tempfile
+        from core import executor as ex
+        with tempfile.TemporaryDirectory() as d:
+            mark = pathlib.Path(d) / "mcp_hitl.py"
+            with patch.object(ex, "HITL_COMPANION_MCP", str(mark)):
+                self.assertEqual(ex.chat_object_rule(), ex.chat_object_rule(approvals=False))
+                mark.write_text("")
+                self.assertEqual(ex.chat_object_rule(), ex.chat_object_rule(approvals=True))
 
     def test_the_rule_is_the_turns_not_the_bus_writers(self):
         from core import chat_record

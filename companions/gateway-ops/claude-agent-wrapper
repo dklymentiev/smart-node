@@ -34,12 +34,18 @@ _FLINT_ENV_FLAG = "--sn-env-stdin"
 _FLINT_RUNTIME_FLAG = "--sn-runtime-flint"
 _FLINT_ENV_NAMES = frozenset((
     "FLINT_PROVIDER", "FLINT_UPDATE_CHECK", "FLINT_FALLBACK_MODEL", "FLINT_BASE_URL",
+    "FLINT_MCP_INLINE_MAX",
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_MODEL",
     "OPENROUTER_PROVIDER_ONLY", "OPENROUTER_PROVIDER_IGNORE",
     "OPENROUTER_PROVIDER_ORDER", "OPENROUTER_PROVIDER_SORT",
     "SN_AGENT_SLUG", "SN_MESSAGE_ORIGIN_CHANNEL",
     "SN_MESSAGE_ORIGIN_CONVERSATION",
+    # whose request the turn serves and in which conversation (_message_origin_env)
+    "SN_MESSAGE_ORIGIN_TRUST", "SN_MESSAGE_TURN_CONVERSATION",
+    "SN_MESSAGE_TURN_WAKE",
+    # the state folder of one conversation (_own_memory_env)
+    "FLINT_DATA_DIR", "FLINT_ENV_DIR",
     # the person's clock for the runtime's own time stamps (gateway _person_tz_env)
     "TZ",
 ))

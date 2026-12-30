@@ -187,7 +187,7 @@ async def doci_get(guid: str | None = None, path: str | None = None,
     Args:
         guid: Document GUID.
         path: Document path (alternative to GUID).
-        content: Include document content in response (default False).
+        content: Include the document's text (default False: header only). Pass true to read it.
     """
     if not guid and not path:
         return "Error: provide either guid or path"
@@ -214,6 +214,11 @@ async def doci_get(guid: str | None = None, path: str | None = None,
     ]
     if doc.get("content") is not None:
         lines.append(f"\n---\n{doc['content']}")
+    else:
+        # Without it an agent took the header for the whole document, never read
+        # the text, and rewrote it from its own guesses (2026-12-21).
+        lines.append("\nText not included. Call doci_get again with content=true to read it "
+                     "before quoting or changing this document.")
     return "\n".join(lines)
 
 

@@ -31,6 +31,10 @@ from core_api_proof import service_headers
 logger = logging.getLogger(__name__)
 
 
+class AgentStopped(ValueError):
+    """A session was asked for an agent its owner stopped."""
+
+
 class SessionService:
     """Persistence + lifecycle for AI gateway sessions.
 
@@ -49,7 +53,8 @@ class SessionService:
             session_id (uuid string)
 
         Raises:
-            ValueError: if agent_slug not found / archived / disabled.
+            AgentStopped: the agent is disabled.
+            ValueError: if agent_slug not found / archived.
         """
         # Minimal agent row -- we still need model/tenant/workspace/os_user
         # from DB. system_prompt comes from the resolver below.
@@ -61,7 +66,11 @@ class SessionService:
             fetch=True,
         )
         if not agent_rows:
-            raise ValueError(f"agent slug {agent_slug!r} not found or disabled")
+            off = db.query("SELECT 1 FROM sn_config.agents WHERE slug = %s AND archived_at IS NULL AND NOT enabled",
+                           (agent_slug,), fetch=True)
+            if off:
+                raise AgentStopped(agent_slug)
+            raise ValueError(f"agent slug {agent_slug!r} not found")
 
         agent_id, model, tenant_id, workspace, os_user = agent_rows[0]
         model = self._canonical_model(model)
@@ -396,6 +405,12 @@ class SessionService:
                 WHERE id = %s""",
             (status, error, terminal, session_id),
         )
+
+    def set_trust(self, session_id: str, trust: str) -> None:
+        """Whose request the session's next turn serves; read when its process starts."""
+        db.query("UPDATE sn_core.ai_sessions SET metadata = "
+                 "COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('trust', %s::text) "
+                 "WHERE id = %s", (trust, session_id))
 
     def close_session(self, session_id: str) -> None:
         self.set_status(session_id, "completed")

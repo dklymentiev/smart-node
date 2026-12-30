@@ -8,6 +8,8 @@ Versions are semver. Tags on `main` correspond to the `VERSION` file.
 ## [Unreleased]
 
 ### Fixed
+- The mail poll gives the server 20 seconds to answer and ends the pass when it does not. Every mailbox
+  used to wait about two minutes in turn, and an install that restarted the poll waited for all of them.
 - An attachment that arrives by mail can be opened by the agent it was sent
   to. Its body line is the composer marker brin rewrites into the fetch
   command (`[attachment: name, mime, N bytes, id UUID]`, MIME parameters

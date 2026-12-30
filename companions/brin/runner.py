@@ -13,12 +13,15 @@ import logging
 import os
 import sys
 import time as _time
+from datetime import datetime, timezone
 
 import httpx
 
 from core.owner_proof import owner as _owner, owner_headers as _owner_headers
-from core.turn_budget import refresh_turn_ceiling, runner_call_timeout
+from core.chat_record import so_far_block
+from core.turn_budget import refresh_turn_ceiling, runner_call_timeout, turn_ceiling
 from core.service_proof import service_headers as _service_headers
+from core.tls import TLS
 
 # Both names, because the tree is split on them: the installer writes the node
 # contract under SN_CORE_API_URL and much of brin still passes the bare name.
@@ -74,18 +77,17 @@ WAKE += (" Answer in the language of the conversation you are answering, not"
 # calls and about 90 s to say hello (2026-10-29). Other wakes keep WAKE.
 CHAT_WAKE = (
     "You have been woken for a Studio chat: a person waiting there, or a reminder "
-    "you set for it coming due. The messages are below. Answer each with inbox_reply "
-    "on its id: the node posts your answer into that chat. A person's message shows who is in "
-    "the chat and its latest turns; call chat_history only when you need older ones. Nothing else "
-    "is needed for these messages. Answer in the language of the chat."
+    "you set for it coming due. A person's message shows who is in the chat and its latest "
+    "turns; call chat_history only when you need older ones."
 )
 
 
 # What a chat wake goes without: the inbox. With inbox_read the agent answered
 # other chats in the same turn, and inbox_dismiss followed every reply although
-# the reply had closed the message (2026-10-29). Everything else it keeps: a
-# researcher asked "@otto find ..." needs its search tools.
-CHAT_WITHHOLD = ["mcp__messaging__inbox_read", "mcp__messaging__inbox_dismiss"]
+# the reply had closed the message (2026-10-29). And inbox_reply: the answer is the
+# last text, which the node sends, so there is one way to answer. Everything
+# else it keeps: a researcher asked "@otto find ..." needs its search tools.
+CHAT_WITHHOLD = ["mcp__messaging__inbox_read", "mcp__messaging__inbox_dismiss", "mcp__messaging__inbox_reply"]
 
 
 def _chat_batch(a):
@@ -96,34 +98,35 @@ def _chat_batch(a):
     return (nw.get("messages") or None) if nw.get("reason") == "chat" else None
 
 
-# Work passed down from a person's chat, between agents. Not a person waiting for
-# one line: the chat wake's "the node posts your answer" made a strategist thank the
-# colleague who sent the draft and stop there (2026-10-31).
+# Work passed down from a person's chat, between agents.
 WORK_WAKE = (
-    "You have been woken for work that started in a person's chat, {desk}, the chat of "
-    "{agent}. The messages are below. A request: do it, and answer with inbox_reply on "
-    "its id. The answer to something you asked for: finish the work and pass the whole "
-    "result on to whoever asked you, or to {agent} if you do not know who, with "
-    "send_message. {agent} shows it to the person with send_message to {desk}. "
-    "\"Got it, passing it on\" is not passing it on. Once the result has reached the person, "
-    "stop: do not improve it or start the next step until they decide. A message that "
-    "asks nothing of you needs no answer: do not answer it, end your turn, except the "
-    "answer to your own question in the chat, marked below: go on with what the person "
-    "asked you there. Answer in the language of the chat."
+    "You have been woken for work that started in a person's chat, {desk}, the chat of {agent}."
 )
 
 
-# The answer to a question the agent itself asked a colleague with @ in a
-# person's chat. The work wake's "a message that asks nothing of you needs no
-# answer" made it end its turn there, and the person's request was left
-# half-done (owner's demo, 2026-11-26).
-GO_ON_WAKE = (
-    "You asked a colleague in the person's chat {desk}, and the answer is below. It is "
-    "already in the chat: the person has seen it. Go on with what the person asked you "
-    "there, using it. Answer with inbox_reply on its id: the node posts your words into "
-    "that chat. Do not repeat the colleague's answer, and do not thank them. "
-    "Answer in the language of the chat."
+# What the last text of the wake is. The node knows the question and sends the answer: the
+# model names no number, calls no tool for it, and does not say whether it is done.
+ANSWER_RULE = (
+    " You are here to answer #{id} from {sender}. What you write at the end of this turn is the "
+    "answer, and the node sends it to them: write the whole answer, in words meant for them, and "
+    "nothing about your own work. To ask a colleague first, use send_message and end the turn: "
+    "#{id} stays open, a person who waits is told that you are checking, and you are woken "
+    "with what the colleague said. When it is answered, stop: do not start the next step until they decide."
 )
+# Silence has a name here: told to end "without a word" the model gave an empty answer, which
+# counts as a failed turn, and the wake was repeated (69 of 495 turns, 2026-12-26).
+NEWS_RULE = (
+    " Nobody waits for your answer to this: what you write at the end of this turn goes to nobody. "
+    "Thanks or \"got it\" needs nothing. If the news changes something for somebody, do it, and write "
+    "to them with send_message. End with the one word NO_REPLY."
+)
+# The question is a person's, and what came since is a colleague's.
+PERSON_RULE = (
+    " Your answer goes to the person in the chat. They have seen neither your letter nor the "
+    "colleague's: say what the person needs, never what the colleague told you in confidence, "
+    "and do not thank the colleague."
+)
+CHAT_LANGUAGE = " Answer in the language of the chat."
 
 
 # Each message that answers the agent's own @question in the chat says so
@@ -133,31 +136,65 @@ GO_ON_MARK = ("[The answer to your own question in the chat: it is already there
               "the person has seen it. Go on with what the person asked you, using it.]")
 
 
+# The question itself comes again. What was done for it the first time stays done.
+REMINDER_MARK = ("[A reminder: you had this message before, and it has no answer yet. Do not do again what you "
+                 "have done for it: answer it now, or say what stands in the way.]")
+
+
 def _for_a_person(batch):
     """The messages are a person's or the clock's, not a colleague's."""
     return all(m.get("direct", True) for m in batch)
 
 
+#: How much of its own question an agent is shown beside the answer.
+QUESTION_CHARS = 600
+
+
+def _one_line(text):
+    """The words of a message inside one of our own lines."""
+    t = " ".join(str(text).split())
+    return t if len(t) <= QUESTION_CHARS else t[:QUESTION_CHARS] + "..."
+
+
+def _from(m):
+    """Who wrote it, for the head of a message. The node signs as the node: "from system:" reads as a
+    forged system prompt, and Flint's guard told the model to refuse the whole turn."""
+    who = m.get("sender") or ""
+    return "the node" if who == "system" else who
+
+
 def _wake_text(batch, nw=None):
+    """What a wake is told: why it was woken, what its last text will be, the question when it
+    came earlier, and the messages."""
+    nw = nw or {}
+    asked = nw.get("question")
+    rule = ANSWER_RULE.format(id=asked["id"], sender=_from(asked)) if asked else NEWS_RULE
+    earlier = asked and asked["id"] not in [m["id"] for m in batch or []]
+    question = "\n\n[%s #%s from %s:]\n%s" % (
+        "Still waiting for your answer," if batch else "The message", asked["id"], _from(asked), asked["content"]) if earlier else ""
     if not batch:
-        return WAKE
-    desk = "desk:%s" % (nw or {}).get("desk")
-    head = (CHAT_WAKE if _for_a_person(batch)
-            else GO_ON_WAKE.format(desk=desk)
-            if all(m.get("answers_your_chat_question") for m in batch)
-            else WORK_WAKE.format(desk=desk, agent=(nw or {}).get("chat_agent") or "the chat's agent"))
-    return head + "".join("\n\n#%s from %s:\n%s%s" % (
-        m["id"], m.get("sender") or "",
-        GO_ON_MARK + "\n" if m.get("answers_your_chat_question") else "",
-        m.get("content") or "")
-                               for m in batch)
+        return WAKE + (rule + question if asked else "")
+    if _for_a_person(batch):
+        head = CHAT_WAKE
+    else:
+        head = WORK_WAKE.format(desk="desk:%s" % nw.get("desk"), agent=nw.get("chat_agent") or "the chat's agent")
+    if earlier and asked["party"].startswith("desk:"):
+        rule += PERSON_RULE
+    return head + rule + CHAT_LANGUAGE + so_far_block((asked or {}).get("chat_so_far")) + question + "".join(
+        "\n\n#%s from %s:\n%s%s%s" % (
+            m["id"], _from(m),
+            GO_ON_MARK + "\n" if m.get("answers_your_chat_question") and not m.get("answered_by_mail") else "",
+            REMINDER_MARK + "\n" if m.get("reminder")
+            else "[It answers what you wrote: %s]\n" % _one_line(m["your_question"]) if m.get("your_question") else "",
+            m.get("content") or "")
+        for m in batch)
 
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO,
                     format="%(asctime)s %(levelname)s runner %(message)s")
 log = logging.getLogger("runner")
 
-_inflight = set()      # agents THIS runner is currently launching
+_inflight = set()      # what THIS runner is launching: an agent, or (agent, conversation), see _key
 _last_flag = {}        # agent -> wake_requested_at we last woke it for (same rule, task side)
 _seq = 0               # monotonic wake counter -> a UNIQUE conversation id per wake (fresh session)
 
@@ -180,8 +217,8 @@ WAKE_RETRY_BACKOFF = int(os.environ.get("RUNNER_WAKE_RETRY_BACKOFF", "60"))
 # `broken`: a provider limit (a subscription cap resets in hours) is the same failure
 # as a timeout, and a broken agent has no way back.
 WAKE_RETRY_MAX_BACKOFF = int(os.environ.get("RUNNER_WAKE_RETRY_MAX_BACKOFF", "300"))
-_wake_failures = {}    # agent -> CONSECUTIVE failed wakes (any success clears it)
-_retry_after = {}      # agent -> monotonic deadline before which we do not retry it
+_wake_failures = {}    # _key -> CONSECUTIVE failed wakes (any success clears it)
+_retry_after = {}      # _key -> monotonic deadline before which we do not retry it
 
 # ONE shared HTTP client for the whole process. Every helper used to open its own
 # `httpx.AsyncClient` per call -- ~20 setups/teardowns per tick with no connection
@@ -195,7 +232,7 @@ def _http():
     global _client
     if _client is None:
         _client = httpx.AsyncClient(
-            timeout=10.0,
+            verify=TLS, timeout=10.0,
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
         )
     return _client
@@ -215,16 +252,35 @@ async def _pending(client):
         return []
 
 
-async def _busy_count(client):
+async def _chats_in_progress(client):
+    """{(agent, "desk:<id>")} of the chats an agent is answering in now, None when the
+    gateway cannot say: then no wake is started, it waits for the next poll."""
     try:
-        return (await _get(client, "/api/agents/state")).get("by_status", {}).get("busy", 0)
+        r = await client.get("%s/api/v1/sessions/desks-in-progress" % GATEWAY)
+        r.raise_for_status()
+        return {(d.get("agent"), "desk:%s" % d.get("desk_id")) for d in r.json().get("desks") or []}
+    except Exception as e:
+        log.warning("chats in progress not read: %s", e)
+        return None
+
+
+async def _busy_count(client):
+    """The Runner's own wakes under way. A person's chat turn takes none of its places: six
+    guests at one desk kept every colleague's answer waiting. All processes are the gateway's cap."""
+    try:
+        agents = (await _get(client, "/api/agents/state")).get("agents") or []
+        return sum(w["ref"].startswith("runner-") for a in agents for w in a.get("wakes") or [])
     except Exception as e:
         log.warning("state fetch failed: %s", e)
         return 0
 
 
+#: The conversation of work that reads more than one (core-api, routes/agents.py).
+WHOLE_AGENT = "*"
+
+
 async def _runtime(client, agent, action, ref=None, error=None, lease_seconds=None,
-                   handed=None, scope=None):
+                   handed=None, scope=None, talk=None):
     try:
         payload = {"action": action, "ref": ref, "error": error}
         if lease_seconds is not None:
@@ -233,6 +289,8 @@ async def _runtime(client, agent, action, ref=None, error=None, lease_seconds=No
             payload["handed"] = handed
         if scope:
             payload["scope"] = scope
+        if talk is not None:
+            payload["conversation"] = talk
         r = await client.post("%s/api/agents/%s/runtime" % (CORE, agent),
                               headers=_service_headers(),
                               json=payload)
@@ -250,12 +308,12 @@ async def _runtime(client, agent, action, ref=None, error=None, lease_seconds=No
 LEASE_SECONDS = int(os.environ.get("RUNNER_LEASE_SECONDS", "1800"))
 
 
-async def _claim(client, agent, ref, handed=None, scope=None):
+async def _claim(client, agent, ref, handed=None, scope=None, talk=None):
     # handed: the messages this wake is given; core-api marks them seen when the
     # claim succeeds. scope: for a wake for one chat, core-api then refuses the
     # agent an answer to any other message while this claim stands.
     d = await _runtime(client, agent, "claim", ref=ref, lease_seconds=LEASE_SECONDS,
-                       handed=handed, scope=scope)
+                       handed=handed, scope=scope, talk=talk)
     return d.get("claimed") is True  # FAIL-CLOSED
 
 
@@ -279,7 +337,7 @@ if not GATEWAY:
 #: brin looks the same sessions up under tenant 1 (core/executor.py). A wrong
 #: tenant finds no session, which reads as "cannot tell" and holds the claim.
 GATEWAY_TENANT = os.environ.get("AI_GATEWAY_TENANT_ID", "1")
-#: Claims held for a background turn: agent -> (monotonic start of the hold, the
+#: Claims held for a background turn: _key -> (monotonic start of the hold, the
 #: wake's ref, consecutive sweeps on which the gateway said the turn was over).
 _held: dict = {}
 #: Sweeps in a row that must see the turn over before the claim is released. The
@@ -304,19 +362,31 @@ async def _turn_running(client, agent, ref):
     process says nothing about a live turn: that check would have released a
     quarter of an hour late.
 
-    None means "cannot tell" and is never read as "over": no session found, a
-    gateway that does not answer, an answer without in_progress. Every one of
-    those holds, because releasing a live turn relaunches the agent on top of
-    itself while holding costs one late wake at most.
+    None means "cannot tell" and is never read as "over": a gateway that does not
+    answer, an answer without in_progress. Every one of those holds, because
+    releasing a live turn relaunches the agent on top of itself while holding costs
+    one late wake at most.
+
+    No session found is not an answer by itself: an agent on an HTTP model never has
+    one while it works. Then brin is asked whether it has the wake in hand. If not,
+    the wake never got there: the Runner was stopped between the claim and the call
+    (an agent was deaf for the whole lease after a restart of the Runner).
     """
     try:
+        if ref.startswith("desk-"):
+            ref = "desk:" + ref[5:]     # the conversation that chat runs under
         r = await client.get("%s/api/v1/sessions/v2" % GATEWAY,
                              params={"tenant_id": GATEWAY_TENANT,
                                      "conversation": "%s:%s" % (agent, ref),
                                      "limit": 5})
         if r.status_code != 200:
             return None
-        sessions = r.json().get("sessions") or []
+        sessions = r.json().get("sessions")
+        if sessions == [] and ref.startswith("runner-"):
+            h = await client.get("%s/api/messages/in-hand" % BRIN, params={"conversation": ref},
+                                 headers={"X-API-Key": API_KEY})
+            in_hand = h.json().get("in_hand") if h.status_code == 200 else None
+            return in_hand if isinstance(in_hand, bool) else None
         if not sessions:
             return None
         for s in sessions:
@@ -355,17 +425,6 @@ def _hold_verdict(elapsed, running, misses):
     return "release", misses
 
 
-async def _holder_ref(client, agent):
-    """current_ref of the agent's claim right now, or None if it cannot be read."""
-    try:
-        for a in (await _get(client, "/api/agents/state")).get("agents", []):
-            if a.get("slug") == agent:
-                return a.get("current_ref")
-    except Exception:
-        pass
-    return None
-
-
 async def _sweep_held_claims(client):
     """Release the claim of every background turn that has ended.
 
@@ -376,25 +435,20 @@ async def _sweep_held_claims(client):
         return
     try:
         now = _time.monotonic()
-        for agent, (since, ref, misses) in list(_held.items()):
+        for key, (since, ref, misses) in list(_held.items()):
+            agent = key[0]
             running = await _turn_running(client, agent, ref)
             verdict, misses = _hold_verdict(now - since, running, misses)
             if verdict in ("unknowable", "running", "settling"):
-                _held[agent] = (since, ref, misses)
+                _held[key] = (since, ref, misses)
                 continue
-            _held.pop(agent, None)
+            _held.pop(key, None)
             # This is where a turn that ran on in the background ends, so the
             # wait before its next reminder starts here too.
-            _turn_over(agent)
+            _turn_over(key)
             if verdict == "expired":
                 continue
-            # sn_core.release_agent(slug) frees whoever holds the agent, not a
-            # named claim. Let go only of the claim THIS wake took: if current_ref
-            # has moved on, somebody else holds the agent and it is not ours.
-            if await _holder_ref(client, agent) != ref:
-                log.info("held claim on %s has moved on -- nothing to release", agent)
-                continue
-            await _runtime(client, agent, "release")
+            await _runtime(client, agent, "release", ref=ref)      # of this wake's own claim
             await _emit(client, "agent.turn_settled", agent,
                         {"held_seconds": round(now - since), "ref": ref, "via": "runner"})
             log.info("released %s -- background turn ended, claim held %ds instead of the lease",
@@ -403,35 +457,56 @@ async def _sweep_held_claims(client):
         log.warning("held-claim sweep failed: %s", e)
 
 
+#: How often claims nobody looks after are searched for, and how old one must be: a
+#: chat turn claims its agent a moment before the gateway knows of the turn.
+ADOPT_SECONDS = 30
+ADOPT_AGE_SECONDS = 60
+_adopted_at = None
+
+
+def _age(stamp):
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(str(stamp))).total_seconds()
+    except (TypeError, ValueError):
+        return 0
+
+
 async def _adopt_claims(client):
-    """After a restart, take back the claims a previous Runner left behind.
+    """Take back the claims nobody will release.
 
-    _held lives in memory. A Runner restarted while one of its wakes was running
-    forgot that claim, and nothing released it until the lease ran out: on the
-    trials stand the agent stayed busy, absent from with-pending-work and deaf
-    to new messages, for up to LEASE_SECONDS (30 min) after a turn that had
-    long ended. Every busy claim whose ref is a Runner wake ref is put back
-    under the held-claim sweep, which releases it as soon as the gateway says
-    that wake's turn is over -- or holds it, exactly as before, while it runs or
-    while the gateway cannot tell. Claims other components took (fast-dispatch
-    takes "dispatch:<id>") are theirs and left alone.
+    A claim is left behind when the process that took it was restarted, and also
+    when core-api was down at the moment of the release: that one call is lost and
+    the agent stays busy, deaf to new messages, for up to LEASE_SECONDS after a turn
+    that has ended (2026-12-24: two agents after a restart of core-api). So this runs
+    all the time and not once at start, when core-api may not be up yet either.
 
-    Returns how many it adopted. Never raises: startup must not fail on it.
+    Such a claim is put under the held-claim sweep, which releases it when the gateway
+    says that its turn is over, and holds it while the turn runs or the gateway cannot
+    tell. Claims of other kinds (fast-dispatch takes "dispatch:<id>") are left alone.
+
+    Returns how many it adopted. Never raises.
     """
+    global _adopted_at
+    now = _time.monotonic()
+    if _adopted_at is not None and now - _adopted_at < ADOPT_SECONDS:
+        return 0
     try:
         agents = (await _get(client, "/api/agents/state")).get("agents", [])
     except Exception as e:
-        log.warning("could not read claims to adopt after restart: %s", e)
-        return 0
-    now = _time.monotonic()
+        log.warning("could not read claims to adopt: %s", e)
+        return 0        # core-api is not up: ask again on the next poll
+    _adopted_at = now
     adopted = []
     for a in agents:
-        ref = a.get("current_ref") or ""
-        if a.get("status") == "busy" and ref.startswith("runner-") and a["slug"] not in _held:
-            _held[a["slug"]] = (now, ref, 0)
-            adopted.append("%s (%s)" % (a["slug"], ref))
+        slug = a["slug"]
+        for w in a.get("wakes") or []:
+            key, ref, since = (slug, w["conversation"]), w["ref"], w["updated_at"]
+            if (ref.startswith(("runner-", "desk-")) and key not in _held and key not in _inflight
+                    and _age(since) >= ADOPT_AGE_SECONDS):
+                _held[key] = (now, ref, 0)
+                adopted.append("%s (%s)" % (slug, ref))
     if adopted:
-        log.info("adopted %d claim(s) left by a previous Runner: %s",
+        log.info("adopted %d claim(s) nobody was going to release: %s",
                  len(adopted), ", ".join(adopted))
     return len(adopted)
 
@@ -521,7 +596,7 @@ async def _inbox_state(client, agent):
     return [], set()
 
 
-async def _waking_sender(client, agent):
+async def _waking_sender(client, agent, scope=None):
     """Who the newest unanswered inbound message is from, or None.
 
     The wake itself carries no person: the runner tells the agent "there is
@@ -544,6 +619,7 @@ async def _waking_sender(client, agent):
         rows = [row for row in (r.json().get("conversation") or [])
                 if row.get("direction") == "inbound"
                 and row.get("status") in OPEN_STATES
+                and (not scope or row.get("id") in scope)
                 and (row.get("channel_type") or "") not in ("internal", "system")]
         if not rows:
             return None
@@ -568,61 +644,41 @@ async def _dismiss(client, agent, mid, auto=False):
         return False
 
 
-async def _owed_answers(client, agent):
-    """Ids of the messages still owed an answer by this agent: what asked for a
-    reply, a person's mention in a chat, or work a colleague passed on from a
-    person's chat (origin): that person is waiting. A reply is owed nothing, a thanks
-    above all, or two agents would never stop. awaiting_reply is one already seen and
-    unanswered, the reason the node woke it again. The answer to its own @question
-    in a person's chat is owed its going on: the person waits for the rest
-    (Milo's going on, written as plain text, was thrown away, 2026-11-26)."""
-    r = await client.get("%s/api/messages/inbox" % CORE, params={"limit": INBOX_LIMIT},
-                         headers=_agent_delegation_headers(agent), timeout=15.0)
-    rows = r.json().get("conversation") or [] if r.status_code == 200 else []
-    return {int(row["id"]) for row in rows
-            if row.get("direction") == "inbound"
-            and row.get("status") in OPEN_STATES + ("awaiting_reply",)
-            and ((row.get("metadata") or {}).get("needs_reply") or (row.get("metadata") or {}).get("kind") == "chat"
-                 or (row.get("metadata") or {}).get("answers_your_chat_question") is True
-                 or (str(((row.get("metadata") or {}).get("origin") or {}).get("conversation") or "").startswith("desk:")
-                     and not row["metadata"].get("reply_to_message_id")))}
+#: How often, and with what pause in seconds, the last text is offered to core-api. A second
+#: offer of a text that did arrive changes nothing: it is already answered then.
+FINAL_TEXT_TRIES = 3
+FINAL_TEXT_PAUSE = 5
 
 
-async def _answer_with_final_text(client, agent, owed, answer):
-    """A wake's final text is its answer to what was owed one when the turn began,
-    the same rule a chat or email turn has (dispatch.py); silence is said with
-    NO_REPLY. It used to be thrown away: an agent that reported in plain text left
-    the person with nothing, also when it closed the message itself and wrote
-    "Delivered" (2026-10-30, 2026-10-31). Whether it replied with its tool instead,
-    which makes this text a summary, core-api decides.
-
-    Only what is owed (_owed_answers). Other mail keeps its old treatment: a final
-    "noted" is not an answer anyone is waiting for, and two agents answering each
-    other's summaries would never stop."""
-    text = (answer or "").strip()
-    if not text or not owed:
-        return
-    try:
-        if text.strip("[]().").strip().upper() in ("NO_REPLY", "NO WORK"):
-            # chosen silence is the agent's own dismiss, which closes even a request
-            for mid in sorted(owed):
-                await _dismiss(client, agent, mid)
-            return
-        r = await client.post("%s/api/messages/final-text" % CORE, headers=_agent_delegation_headers(agent),
-                              json={"message_ids": sorted(owed), "body": text}, timeout=15.0)
-        if r.status_code != 200:
+async def _answer_with_final_text(client, agent, given, answer) -> bool:
+    """A wake's last text goes to core-api with the messages the wake was given. What it is, an
+    answer, a report or silence, and whom it goes to, core-api knows (final_text). It
+    used to be thrown away here: an agent that reported in plain text left the person with
+    nothing, also when it closed the message itself (2026-10-30, 2026-10-31). An empty text is
+    said too: what waits for a colleague goes on waiting. False when core-api did not take it."""
+    if not given:
+        return True
+    for left in reversed(range(FINAL_TEXT_TRIES)):
+        try:
+            r = await client.post("%s/api/messages/final-text" % CORE, headers=_agent_delegation_headers(agent),
+                                  json={"message_ids": sorted(given), "body": (answer or "").strip()}, timeout=15.0)
+            if r.status_code == 200:
+                return True
             log.warning("final text of %s as an answer: %s", agent, r.status_code)
-    except Exception as e:
-        log.warning("final text of %s not delivered: %s", agent, e)
+        except Exception as e:
+            log.warning("final text of %s not delivered: %s", agent, e)
+        if left:
+            await asyncio.sleep(FINAL_TEXT_PAUSE)
+    return False
 
 
-def _woke_it(before, scope):
-    """What a wake answers for: a chat wake only the messages it was handed. The
-    rest of the inbox it never saw, another chat's reminder among them."""
-    return [m for m in before if m in scope] if scope else before
+def _woke_it(before, handed):
+    """What a wake answers for: the messages it was handed. The rest of the inbox it never
+    saw: another chat's reminder, or the question of another colleague."""
+    return [m for m in before if m in (handed or ())]
 
 
-async def _close_what_woke_it(client, agent, before, answer):
+async def _close_what_woke_it(client, agent, before):
     """A wake that ran to completion CLOSES what it was woken for.
 
     Ported from run.sh (b0bdc6b), which is the path the Runner migration retired. Without it the
@@ -633,10 +689,7 @@ async def _close_what_woke_it(client, agent, before, answer):
     morning after the cron was retired: eleven rows with nobody coming for them,
     17 agents free, nothing busy, nothing broken, the oldest row from 2026-06-29.
 
-    Deliberately NOT conditioned on the model answering "no work". The contract
-    asks for that exact phrase and agents answered in prose for eight days, so
-    every wording-based rule would have kept the loop alive. Closure is
-    mechanical or it does not hold."""
+    Not conditioned on what the model says: closure is mechanical or it does not hold."""
     if not before:
         return
     # Ask the inbox again rather than trusting the dismiss reply: /dismiss answers
@@ -659,10 +712,8 @@ async def _close_what_woke_it(client, agent, before, answer):
     # An agent that neither answered nor closed a message IS a real fault. It is
     # just not one worth waking the model over for the rest of the node's life.
     # Record it so the fix makes the fault visible instead of hiding it.
-    if answer.strip().lower().strip(".!") != "no work":
-        await _emit(client, "agent.inbox_autoclosed", agent,
-                    {"message_ids": closed,
-                     "reason": "wake ended without answering or closing"})
+    await _emit(client, "agent.inbox_autoclosed", agent,
+                {"message_ids": closed, "reason": "wake ended without answering or closing"})
 
 
 def _rollback(agent, prev_flag):
@@ -679,7 +730,7 @@ def _rollback(agent, prev_flag):
         _last_flag[agent] = prev_flag
 
 
-async def _wake_failed(client, agent, why, prev_flag, ref):
+async def _wake_failed(client, agent, why, prev_flag, ref, talk):
     """A wake that did not complete is a FAILED ATTEMPT, never a verdict on the agent.
 
     Give its messages back, release the claim so the agent is claimable again, count
@@ -693,12 +744,13 @@ async def _wake_failed(client, agent, why, prev_flag, ref):
     event journal, not only in runner.log."""
     # The agent saw nothing, so the messages it was handed are not used-up reminders.
     await _runtime(client, agent, "unhand", ref=ref)
-    n = _wake_failures.get(agent, 0) + 1
-    _wake_failures[agent] = n
+    key = (agent, talk)
+    n = _wake_failures.get(key, 0) + 1
+    _wake_failures[key] = n
     delay = min(WAKE_RETRY_BACKOFF * (2 ** (n - 1)), WAKE_RETRY_MAX_BACKOFF)
     _rollback(agent, prev_flag)
-    _retry_after[agent] = _time.monotonic() + delay
-    await _runtime(client, agent, "release")
+    _retry_after[key] = _time.monotonic() + delay
+    await _runtime(client, agent, "release", ref=ref)
     log.warning("wake failed for %s (%s) -- consecutive failure %d, retry in %ds",
                 agent, why, n, delay)
     await _emit(client, "agent.wake_failed", agent, {
@@ -719,7 +771,7 @@ async def _brin_notify(text: str) -> None:
         log.warning("brin notify failed (non-fatal): %s", e)
 
 
-async def _handle_budget_exhausted(client, agent, body, prev_flag) -> None:
+async def _handle_budget_exhausted(client, agent, body, prev_flag, ref, talk) -> None:
     """Budget rules 1-3: handle a BUDGET_EXHAUSTED wake outcome.
 
     The node has hit a hard spending limit. Do NOT mark the agent broken, do NOT
@@ -736,6 +788,7 @@ async def _handle_budget_exhausted(client, agent, body, prev_flag) -> None:
     # _runtime budget_suspend: sets budget_suspended_until on agent_runtime AND
     # atomically claims notified_at on the exhausted budget row. Returns
     # notification_claimed=True if this is the first process to claim it.
+    await _runtime(client, agent, "release", ref=ref)
     result = await _runtime(client, agent, "budget_suspend", ref=reset_at)
 
     if result.get("notification_claimed"):
@@ -759,8 +812,8 @@ async def _handle_budget_exhausted(client, agent, body, prev_flag) -> None:
     # It is suspended now; the _fresh() check below will also gate on that.
     _rollback(agent, prev_flag)
     # Clear failure counters -- this is not a failure, it is a deliberate limit.
-    _wake_failures.pop(agent, None)
-    _retry_after.pop(agent, None)
+    _wake_failures.pop((agent, talk), None)
+    _retry_after.pop((agent, talk), None)
 
 
 async def _check_budget_warnings(client) -> None:
@@ -793,31 +846,30 @@ async def _check_budget_warnings(client) -> None:
 
 
 async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=None, scope=None,
-                  desk=None, person=None, ends=None):
-    """claim -> wake (gateway) -> release / retry / broken. Background task (non-blocking).
+                  desk=None, person=None, ends=None, trust="full", talk=WHOLE_AGENT):
+    """claim -> wake (gateway) -> release / retry. Background task (non-blocking).
     ref is a UNIQUE per-wake conversation id -> the gateway opens a fresh session each wake (no
     cross-wake context accumulation/degradation; mirrors the old MessageWatcher dispatch-N-seq).
     prev_flag is the task flag mark as it stood BEFORE tick() advanced it, so a wake
     that never happened can be undone rather than counted as done. handed: the
     messages this wake is given (they become seen on a successful claim); scope:
     for a chat wake, the only messages it may answer. desk: the chat a chat wake
-    works for, so that chat can show the colleague's work live and stop it."""
+    works for, so that chat can show the colleague's work live and stop it. talk: the
+    conversation that is claimed, or the whole agent."""
     c = _http()
+    key = (agent, talk)
+    won = False
     try:
-        if not await _claim(c, agent, ref, handed, scope):
+        if not await _claim(c, agent, ref, handed, scope, talk):
             log.info("claim lost for %s (another launcher won or busy) -- skip", agent)
             # The wake did not happen, so the flag mark must not say it did.
             _rollback(agent, prev_flag)
             return
+        won = True
         log.info("launching %s", agent)
         await _emit_woken(c, agent, ref)
         # Snapshot what woke us BEFORE the model runs.
         before, _ = await _inbox_state(c, agent)
-        try:
-            owed_before = await _owed_answers(c, agent)
-        except Exception as e:
-            log.warning("owed answers of %s not read: %s", agent, e)
-            owed_before = set()
         try:
             # The wake is the long call: the gateway runs the agent inline, so this
             # waits the turn ceiling plus the runner's margin (#7).
@@ -827,8 +879,8 @@ async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=N
             # yesterday".
             await refresh_turn_ceiling()
             # A chat wake names whose chat it is: their history and their clock.
-            _person = person or await _waking_sender(c, agent)
-            _wake_ctx = {"user_id": ref}
+            _person = person or await _waking_sender(c, agent, scope)
+            _wake_ctx = {"user_id": ref, "trust": trust}
             if withhold:
                 _wake_ctx["withhold_tools"] = withhold
             if ends:
@@ -838,14 +890,16 @@ async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=N
             if _person:
                 _wake_ctx["person_identity"] = _person
             r = await c.post("%s/api/message" % BRIN, headers={"X-API-Key": API_KEY},
+                             # The last text is the answer, so the wake is waited for to its end.
                              json={"agent": agent, "message": wake, "channel": "system",
-                                   "context": _wake_ctx}, timeout=runner_call_timeout())
+                                   "context": _wake_ctx, "wait_seconds": turn_ceiling()},
+                             timeout=runner_call_timeout())
         except Exception as e:
             # Timeout, connection reset, DNS -- the agent said nothing about itself
             # here, only the transport did. Retry rather than condemn.
             log.warning("wake transport error for %s: %s", agent, e)
             await _wake_failed(c, agent, "wake exception %s" % type(e).__name__,
-                               prev_flag, ref)
+                               prev_flag, ref, talk)
             return
         body = {}
         try:
@@ -855,23 +909,23 @@ async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=N
         if r.status_code == 200 and body.get("error_type") == "budget_exhausted":
             # Budget exhaustion: BUDGET_EXHAUSTED is a named outcome. Do not count
             # as a failed wake, do not mark broken. Suspend the agent until reset.
-            await _handle_budget_exhausted(c, agent, body, prev_flag)
+            await _handle_budget_exhausted(c, agent, body, prev_flag, ref, talk)
         elif r.status_code == 200 and not body.get("failed"):
-            _wake_failures.pop(agent, None)
-            _retry_after.pop(agent, None)
-            await _answer_with_final_text(c, agent, owed_before & set(scope) if scope else owed_before,
-                                          body.get("final_answer") or "")
-            await _close_what_woke_it(c, agent, _woke_it(before, scope), body.get("content") or "")
-            await _runtime(c, agent, "release")
+            _wake_failures.pop(key, None)
+            _retry_after.pop(key, None)
+            # An answer that was not taken leaves its message open, to be reminded about.
+            if await _answer_with_final_text(c, agent, scope or handed, body.get("final_answer") or ""):
+                await _close_what_woke_it(c, agent, _woke_it(before, scope or handed))
+            await _runtime(c, agent, "release", ref=ref)
             log.info("done %s (200)", agent)
             # check spend pre-warning thresholds after a successful wake.
             await _check_budget_warnings(c)
         elif r.status_code == 200:
             # 200 carrying failed=true: brin answered, the gateway behind it did
             # not. The wake did not run, so it is an attempt, not a verdict.
-            await _wake_failed(c, agent, "wake upstream failed", prev_flag, ref)
+            await _wake_failed(c, agent, "wake upstream failed", prev_flag, ref, talk)
         elif 500 <= r.status_code < 600:
-            await _wake_failed(c, agent, "wake %s" % r.status_code, prev_flag, ref)
+            await _wake_failed(c, agent, "wake %s" % r.status_code, prev_flag, ref, talk)
         elif r.status_code == 202:
             # 202 is GatewayWorkingError propagated from brin: the turn outlived the
             # synchronous response window (SN_SYNC_RESPONSE_TIMEOUT) and is running
@@ -879,8 +933,8 @@ async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=N
             # long turn, not a failure. Clear the failure counter, KEEP the claim,
             # and leave the watermark advanced (the agent WAS woken and IS working).
             # Do NOT close what woke it -- the turn is not done yet.
-            _wake_failures.pop(agent, None)
-            _retry_after.pop(agent, None)
+            _wake_failures.pop(key, None)
+            _retry_after.pop(key, None)
             # Do NOT release here. Releasing marks the agent free while its
             # turn is still running, and because the wake signal deliberately stays
             # standing, the next poll five seconds later launches the SAME agent on
@@ -893,7 +947,7 @@ async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=N
             # the Runner when such a turn FINISHED, so the claim stood for the whole
             # lease and the agent, idle, was absent from with-pending-work and deaf
             # to everything arriving. _sweep_held_claims asks the gateway instead.
-            _held[agent] = (_time.monotonic(), ref, 0)
+            _held[key] = (_time.monotonic(), ref, 0)
             log.info("done %s (202 -- turn still in flight, claim held until the gateway says it ended)", agent)
         elif r.status_code in (400, 401, 403, 404, 422):
             # The request was refused: a credential not yet set, a policy that stops the
@@ -901,14 +955,19 @@ async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=N
             # waits, and a broken agent has no way back, so this is a failed wake too:
             # retried with the same growing pause, and every try is an event that names
             # the status.
-            await _wake_failed(c, agent, "wake %s (refused)" % r.status_code, prev_flag, ref)
+            await _wake_failed(c, agent, "wake %s (refused)" % r.status_code, prev_flag, ref, talk)
         else:
             # Unknown status: do not condemn silently. Route through _wake_failed so
             # the failure accumulates in the counter and appears in logs with context.
             await _wake_failed(c, agent, "wake %s (unexpected)" % r.status_code,
-                               prev_flag, ref)
+                               prev_flag, ref, talk)
     finally:
-        _turn_over(agent)
+        # Without a turn nothing is new: looked for at once, a refused claim was tried
+        # again as fast as core-api could refuse it.
+        if won:
+            _turn_over(key)
+        else:
+            _inflight.discard(key)
 
 
 # --- a message seen and not answered: reminded, then reported ---
@@ -923,11 +982,11 @@ async def _launch(agent, ref, prev_flag=None, wake=WAKE, withhold=None, handed=N
 # Runner counted this in its own memory, which a restart lost (2026-10-29).
 
 
-def _turn_over(agent):
-    """The agent's turn has ended, however it ended. It is free again, so look
+def _turn_over(key):
+    """The turn has ended, however it ended. It is free again, so look
     for its next work now: waiting for the poll left 5 s between one chat's
     answer and the next chat's wake (2026-10-29)."""
-    _inflight.discard(agent)
+    _inflight.discard(key)
     _work.set()
 
 
@@ -961,26 +1020,36 @@ async def tick():
     if not agents:
         return
     busy = await _busy_count(c)
+    # Not for a chat it is answering in at this moment: a turn queued there behind a wake
+    # that has just ended has no claim of its own.
+    talking = await _chats_in_progress(c)
     # What is due is core-api's answer (due_ids: messages no wake was handed
     # yet, and seen ones whose reminder is due), kept on the messages, so it
     # holds across a restart and a wake for one chat leaves the rest due. The
     # task side is the flag: an agent is fresh if a wake flag was stamped later
     # than the one we last woke it for; the mark stops the flag, once raised,
     # from relaunching the agent every tick until something clears it.
-    def _fresh(a):
-        slug = a["slug"]
-        if slug in _inflight:
+    def _fresh(a, nw):
+        slug, talk = a["slug"], nw.get("conversation")
+        key = (slug, talk)
+        if key in _inflight:
             return False
         # A wake that just failed is retried, but not instantly: without this the
         # 5s poll would relaunch a timing-out agent immediately and burn three
         # five-minute model runs back to back.
-        if _retry_after.get(slug, 0) > _time.monotonic():
+        if _retry_after.get(key, 0) > _time.monotonic():
             return False
-        if a.get("due_ids"):
-            return True
+        if talking is None or key in talking:
+            return False
         flag = a.get("wake_requested_at")
-        return bool(flag) and flag != _last_flag.get(slug)
-    fresh = [a for a in agents if _fresh(a)]
+        return bool(nw.get("ids")) or bool(flag) and flag != _last_flag.get(slug)
+    fresh = [(a, nw) for a in agents
+             for nw in [a.get("next_wake", {}), *(a.get("more_wakes") or [])]
+             if nw is not None and _fresh(a, nw)]
+    # Not everybody may fit: urgent letters first, then whoever waits longest (message ids
+    # grow with time; a task alone has none). By name, the last agents of the alphabet
+    # got no place at all while the first ones took thirty each.
+    fresh.sort(key=lambda x: (not x[1].get("urgent"), min(x[1].get("ids") or [0])))
     for a in agents:
         await _report_exhausted(a)
     # cap background launches at BACKGROUND_CEILING, which is
@@ -992,32 +1061,40 @@ async def tick():
     if DRY_RUN:
         log.info("DRY-RUN pending=%s busy=%d K=%d bg_ceiling=%d slots=%d would_launch=%s",
                  [a["slug"] for a in agents], busy, K, BACKGROUND_CEILING, slots,
-                 [a["slug"] for a in cands])
+                 [a["slug"] for a, _ in cands])
         return
     global _seq
-    for a in cands:
+    for a, nw in cands:
         slug = a["slug"]
         # Captured before the advance so a launch that never happens can put it back.
         prev_flag = _last_flag.get(slug)
         # core-api decides what the wake is for and which messages it is given
         # (next_wake); they become seen when the claim succeeds.
-        nw = a.get("next_wake") or {}
-        batch = _chat_batch(a)
+        talk = nw.get("conversation")
+        key = (slug, talk)
+        batch = _chat_batch({"next_wake": nw})
         # The task's flag is not taken by a chat wake, so the next wake is the task's.
-        if a.get("wake_requested_at") and not batch:
+        # Nor by a wake trusted less than the node's own work, or for its own messages only.
+        if a.get("wake_requested_at") and not batch and nw.get("trust") == "full" and not nw.get("split"):
             _last_flag[slug] = a["wake_requested_at"]
-        _inflight.add(slug)
+        _inflight.add(key)
         # A new launch means the old hold is over one way or another (released,
         # or its lease ran out): forget it, so its sweep cannot touch this wake.
-        _held.pop(slug, None)
+        _held.pop(key, None)
         _seq += 1
         ref = "runner-%s-%d-%d" % (slug, a.get("max_id", 0), _seq)
         asyncio.create_task(_launch(slug, ref, prev_flag, _wake_text(batch, nw),
                                     CHAT_WITHHOLD if batch else None,
-                                    nw.get("ids") or [], [m["id"] for m in batch] if batch else None,
+                                    nw.get("ids") or [],
+                                    [m["id"] for m in batch] if batch
+                                    # mail of differently trusted people waits together:
+                                    # this wake answers only its own part of it
+                                    else (nw.get("ids") if nw.get("split") else None),
                                     nw.get("desk") if batch else None,
                                     nw.get("person") if batch else None,
-                                    [m["id"] for m in batch] if batch and _for_a_person(batch) else None))
+                                    [m["id"] for m in batch] if batch and _for_a_person(batch) else None,
+                                    # a wake nobody described is trusted least
+                                    nw.get("trust") or "minimal", talk))
 
 
 
@@ -1086,14 +1163,16 @@ async def _add_tag(tid, tag):
         log.warning("tag add %s on task %s failed: %s", tag, tid, e)
 
 
-async def _notify_owner(tid, title, summary, event):
-    """One owner alert over their enabled channels, reusing the same push path the planner uses.
-    Sent AS the owner (APPROVAL_OWNER): /api/notify is tenant-scoped and rejects the 'runner'
-    actor with 403; the owner is the super-admin principal, like the reply/release calls above."""
+async def _notify_owner(tid, what, text):
+    """One owner alert over their enabled channels, in the runner's own words
+    (core-api only delivers). Sent AS the owner (APPROVAL_OWNER): /api/notify is
+    tenant-scoped and rejects the 'runner' actor with 403; the owner is the super-admin
+    principal, like the reply/release calls above."""
     try:
         r = await _http().post("%s/api/notify" % CORE, headers=_owner_headers(),
-                               json={"assignee": APPROVAL_OWNER, "task_id": tid, "event": event,
-                                     "title": title, "summary": summary})
+                               json={"assignee": APPROVAL_OWNER, "source": "runner",
+                                     "subject": "Task #%s %s" % (tid, what), "text": text,
+                                     "link": {"kind": "task", "id": int(tid)}})
         if r.status_code != 200:
             # An alert the owner never receives must not look like one sent.
             log.error("notify owner for task %s answered %s: %s",
@@ -1359,7 +1438,7 @@ async def _emit_workflow(tid, flow, etype, blocks=None):
         payload = {"flow": flow, "task_id": tid}
         if blocks is not None:
             payload["blocks"] = blocks
-        async with httpx.AsyncClient(timeout=10.0) as c:
+        async with httpx.AsyncClient(verify=TLS, timeout=10.0) as c:
             await c.post("%s/api/events" % CORE, headers=_service_headers(),
                          json={"actor": "component:runner", "event_type": etype,
                                "entity_type": "workflow", "entity_id": str(flow),
@@ -1636,10 +1715,9 @@ async def approval_tick():
             await _add_tag(tid, "blocked:stuck")
             await _emit_task_event(tid, "runner_circuit_tripped",
                                    {"pass": "approval", "attempts": n, "decision": decision})
-            await _notify_owner(tid, "A task was auto-paused (stuck in approval)",
-                                "The system tried to resolve this task %d times without it closing, "
-                                "so it was paused for you to check. Nothing was sent." % n,
-                                "circuit_tripped")
+            await _notify_owner(tid, "was paused: stuck in approval",
+                                "The system tried to resolve task #%s %d times without it closing, "
+                                "so it was paused for you to check. Nothing was sent." % (tid, n))
             log.warning("approval: task %s tripped circuit breaker after %d attempts -> blocked:stuck",
                         tid, n)
             continue
@@ -1846,13 +1924,13 @@ async def main():
     if not PLANNER:
         log.warning("PLANNER_API_URL is not set: tracking is not installed, "
                     "flows, approvals, waits and gates are off; agents still launch")
-    await _adopt_claims(_http())
     asyncio.create_task(_listen_wakes())
     while True:
         _work.clear()   # a signal from now on means another look
         try:
             # Ahead of tick() so an agent whose background turn has just ended
             # is free, and therefore in with-pending-work, on this very poll.
+            await _adopt_claims(_http())
             await _sweep_held_claims(_http())
             await tick()
             if PLANNER:

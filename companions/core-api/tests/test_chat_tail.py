@@ -226,3 +226,33 @@ def test_an_agents_silence_is_marked_by_the_node(chat):
         rows = desk_rows(cur, desk, cur.fetchone()["tenant_id"])
     assert [(r["content"], bool(r.get("silent"))) for r in rows] == [
         ("NO_REPLY", True), ("NO_REPLY.", True), ("here it is", False)]
+
+
+def test_the_node_gives_the_questions_with_the_tail(chat):
+    """One call gives brin both, what is new in the chat and how the agent's questions stand."""
+    from routes.desks import desk_tail
+    desk, person, answer, relay, row = chat
+    person("is the 5th free?", 0)
+    row("internal", "inbound", "milo", "jess", "the 5th?", 1,
+        {"needs_reply": True, "origin": {"conversation": f"desk:{desk}"}}, thread=f"q-{desk}")
+    got = desk_tail(desk, "milo")
+    assert got["rows"] == [] and [(q["to"], q["state"]) for q in got["questions"]] == [
+        ("jess", "closed without an answer")]
+
+
+def test_a_question_to_a_stopped_colleague_is_not_waited_for(chat):
+    """The same rule as sn_core.waits: the chat's agent must not promise an answer nobody will give."""
+    import db as dbmod
+    from routes.desks import questions_asked
+    desk, person, answer, relay, row = chat
+    row("internal", "inbound", "milo", "jess", "the 6th?", 1,
+        {"needs_reply": True, "origin": {"conversation": f"desk:{desk}"}}, thread=f"s-{desk}")
+
+    def state(status, tags):
+        with dbmod.cursor(commit=True) as cur:
+            cur.execute("INSERT INTO sn_core.message_state (message_id, status, tags) "
+                        "SELECT id, %s, %s FROM sn_core.messages WHERE thread_id = %s ON CONFLICT (message_id) "
+                        "DO UPDATE SET status = excluded.status, tags = excluded.tags", (status, tags, f"s-{desk}"))
+        return [q["state"] for q in questions_asked(desk, "milo")]
+    assert state("new", []) == ["waiting"]
+    assert state("new", ["held-recipient-stopped"]) == ["closed without an answer"]

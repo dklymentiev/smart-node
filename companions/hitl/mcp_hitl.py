@@ -300,6 +300,35 @@ def _ask_from_chat(recipient, title, text, choices, ttl_minutes, assurance, max_
 
 
 @mcp.tool()
+def show_picture(path: str, title: str = "") -> str:
+    """Show a picture you have (a file in your workspace, e.g. one you
+    generated) in the chat this turn answers.
+
+    The browser cannot open a path on this machine's disk: an sn-object image
+    whose url is a file path is drawn as a broken picture. This stores the
+    file among the chat's files and gives the address the chat can show.
+
+    path: png, jpeg, gif or webp, up to 10 MB.
+    title: a short caption, optional.
+
+    The answer is JSON {"status": "ok", "url": ..., "object": ...}: put
+    `object` in your message as it is, where the picture should appear.
+    """
+    conv = os.environ.get("SN_MESSAGE_ORIGIN_CONVERSATION", "")
+    if not re.fullmatch(r"desk:[0-9a-f-]{36}", conv):
+        return json.dumps({"status": "error", "reason": "this turn is not in a Studio chat: "
+                                                       "there is no chat to show the picture in"})
+    stored = _store_picture(f"/api/hitl/picture/{conv[len('desk:'):]}", {"ref": Path(path).name or "picture", "path": path})
+    if isinstance(stored, str):
+        return json.dumps({"status": "error", "reason": stored})
+    url = _picture_urls([stored])[0]["url"]
+    obj = {"type": "image", "url": url, **({"title": title[:200]} if title else {})}
+    return json.dumps({"status": "ok", "url": url,
+                       "object": "```sn-object\n" + json.dumps(obj, ensure_ascii=False) + "\n```"},
+                      ensure_ascii=False)
+
+
+@mcp.tool()
 def check_human(request_id: str) -> str:
     """Read a request you created, including its link after human handoff."""
     try:

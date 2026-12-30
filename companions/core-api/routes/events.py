@@ -24,7 +24,7 @@ from auth import Principal, get_principal
 from db import cursor
 import event_stream
 from events_emit import emit
-from permissions import requires
+from permissions import _resolve_identity, requires
 from schemas.event import EventCreate
 
 log = logging.getLogger("core-api.events")
@@ -44,12 +44,29 @@ def _trusted(request: Request) -> bool:
     return ip.is_loopback or (DOCKER0_NET is not None and ip in DOCKER0_NET)
 
 
-@router.get("", response_model=dict,
-            dependencies=[Depends(requires("events.read"))])
+_all_events = requires("events.read")
+
+
+def _events_or_own(request: Request):
+    """events.read, or an agent asking for its own events. A turn is told what the agent
+    has just done, and brin reads that as the agent: without this every such read was
+    refused and the agent did not know what it had already answered (2026-12-24)."""
+    who, _ = _resolve_identity(request)
+    if who is not None and who.actor_kind == "agent" and request.query_params.get("actor") == who.actor_id:
+        return who
+    return _all_events(request)
+
+
+_events_or_own._permission_name = _all_events._permission_name
+_events_or_own._permission_has_object = False
+
+
+@router.get("", response_model=dict, dependencies=[Depends(_events_or_own)])
 def list_events(
     since: datetime | None = None,
     actor: str | None = None,
     event_type: str | None = None,
+    exclude_type: str | None = None,
     entity_type: str | None = None,
     entity_id: str | None = None,
     limit: int = 100,
@@ -74,6 +91,9 @@ def list_events(
     if event_type:
         where.append("event_type = %s")
         params.append(event_type)
+    if exclude_type:      # the panel leaves out the granted permission checks: most of the log, and none of the work
+        where.append("event_type <> %s")
+        params.append(exclude_type)
     if entity_type:
         where.append("entity_type = %s")
         params.append(entity_type)

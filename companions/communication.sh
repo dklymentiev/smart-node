@@ -582,7 +582,7 @@ write_accounts_file() {
     if [[ -n "$EMAIL_ACCOUNTS_SRC" ]]; then
         cat "$EMAIL_ACCOUNTS_SRC" > "$tmp"
     else
-        # PW_ key derivation must match poll_mailboxes._cred_key():
+        # PW_ key derivation must match common/mailcreds.py cred_key():
         # the address with @ and . replaced by _.
         local key="PW_${NODE_MAIL_ACCT//@/_}"; key="${key//./_}"
         {
@@ -769,6 +769,22 @@ build_venv() {
         || die "pip install of requirements failed"
 }
 
+# keep_open_doors -- once per node, before the .env is rewritten: carry the old
+# node-wide inbound switch over to the agents. A node that answered everybody
+# (CONTACT_GATE_INBOUND off, or absent, which meant off) keeps every agent it has
+# open, so an update silences nobody; one that refused strangers keeps refusing.
+# The rewritten .env says per-agent, so this never runs twice, and a fresh install
+# has no .env and leaves every agent closed.
+keep_open_doors() {
+    [[ -f "$ENV_FILE" ]] || return 0
+    case "$(_envfile_get "$ENV_FILE" CONTACT_GATE_INBOUND)" in
+        per-agent|1|on|true|yes) return 0 ;;
+    esac
+    psql_core -q -c "UPDATE sn_config.agents SET accepts_strangers = true WHERE archived_at IS NULL" \
+        || die "could not carry the inbound switch over to the agents"
+    log "every existing agent keeps accepting strangers; close them one by one in the Studio"
+}
+
 # setup_db_role -- the peer-auth PostgreSQL role and its grants. The role
 # name equals the OS service user; create_service_user already queued /
 # wrote the `smartnode` ident line. The role gets the messages registry
@@ -776,6 +792,9 @@ build_venv() {
 # SELECT/INSERT/UPDATE on message_state (INSERT covers the AFTER INSERT
 # seed trigger, which runs with the inserting role's privileges).
 setup_db_role() {
+    # The schema comes with the whole-node update; without it the grants below fail half way.
+    [[ "$(psql_core -tAc "SELECT to_regprocedure('sn_core.claim_agent(text,text,text,integer,bigint[],boolean)') IS NOT NULL")" == t ]] \
+        || die "the node's database is older than this script: update the whole node (docs/runbook-update.md)"
     log "ensuring PostgreSQL role $SERVICE_USER + messages-registry grants"
     psql_core <<SQL
 DO \$\$
@@ -804,10 +823,14 @@ GRANT SELECT, INSERT, UPDATE ON TABLE sn_core.message_state TO "$SERVICE_USER";
 -- arrival, and never revised.
 GRANT SELECT, INSERT ON TABLE sn_core.message_identity TO "$SERVICE_USER";
 -- The agent lock. EXECUTE only: the functions are SECURITY DEFINER
--- precisely so this role never needs UPDATE on sn_core.agent_runtime, which
--- would hand it everything else on that table along with the lock.
-GRANT EXECUTE ON FUNCTION sn_core.claim_agent(text, text, integer) TO "$SERVICE_USER";
-GRANT EXECUTE ON FUNCTION sn_core.release_agent(text) TO "$SERVICE_USER";
+-- precisely so this role never needs UPDATE on the tables behind it, which
+-- would hand it everything else on them along with the lock.
+GRANT EXECUTE ON FUNCTION sn_core.claim_agent(text, text, text, integer, bigint[], boolean) TO "$SERVICE_USER";
+GRANT EXECUTE ON FUNCTION sn_core.release_agent(text, text) TO "$SERVICE_USER";
+GRANT EXECUTE ON FUNCTION sn_core.message_trust(bigint) TO "$SERVICE_USER";
+GRANT EXECUTE ON FUNCTION sn_core.wake_trust(bigint) TO "$SERVICE_USER";
+GRANT EXECUTE ON FUNCTION sn_core.turn_outcome(text, bigint, timestamptz) TO "$SERVICE_USER";
+GRANT EXECUTE ON FUNCTION sn_core.hold_wait(bigint[]) TO "$SERVICE_USER";
 -- INSERT needs the id sequences behind those tables.
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA sn_core TO "$SERVICE_USER";
 -- The multi-mailbox poller resolves which addresses this node owns, and to
@@ -1036,17 +1059,11 @@ write_env() {
         # the gate off is a decision, and a re-run wiring an unrelated channel
         # is not the operator making it.
         echo "CONTACT_GATE=$(_carry_forward SMART_NODE_CONTACT_GATE CONTACT_GATE on)"
-        # The inbound half. A SEPARATE switch, because it answers a
-        # different question and has a different cost.
-        echo "# Inbound gate. on = a message whose sender is not a contact"
-        echo "# granted to the agent that owns the receiving mailbox is"
-        echo "# recorded and never routed, so no model is billed for it;"
-        echo "# off = the verdict is journalled and the message is routed"
-        echo "# anyway. Off by default ON PURPOSE: a public inbox must not"
-        echo "# stop noticing people who have not been granted yet. Switch it"
-        echo "# on for a node whose mailbox is an existing address with"
-        echo "# history, or one that must only ever answer its owner."
-        echo "CONTACT_GATE_INBOUND=$(_carry_forward SMART_NODE_CONTACT_GATE_INBOUND CONTACT_GATE_INBOUND off)"
+        # The inbound half moved to each agent (sn_config.agents.accepts_strangers).
+        # The key stays as the mark that this node has moved: see keep_open_doors.
+        echo "# Inbound: whether a stranger may wake an agent is the agent's own"
+        echo "# switch, \"Accepts strangers\" on its card in the Studio."
+        echo "CONTACT_GATE_INBOUND=per-agent"
     } > "$tmp"
     install -m 0600 -o "$SERVICE_USER" -g "$SMART_NODE_GROUP" "$tmp" "$ENV_FILE"
     rm -f "$tmp"
@@ -1523,6 +1540,7 @@ run_intent() {
     build_venv
     setup_db_role
     write_accounts_file
+    keep_open_doors
     write_env
     publish_fast_channels
     publish_budget_notifications
@@ -1797,6 +1815,7 @@ run_contracts_only() {
         EMAIL_WIRED=1
     fi
     write_accounts_file
+    keep_open_doors
     write_env
     publish_fast_channels
     publish_budget_notifications

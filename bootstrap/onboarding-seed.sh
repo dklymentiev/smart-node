@@ -39,6 +39,7 @@ SPEC_MD="${SN_SPECIALIST_MD:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/srv-s
 # Agents are known by their names, not their roles (slug = name; a node may
 # have renamed foreman to john). The role is the word under the name.
 AGENT_SLUG="john"
+JOHN_AVATAR="storybook/15.webp"
 # Set by provision_agent when this node already has a setup agent, to the slug
 # it actually carries. Empty means the seed created one, or could not look.
 SETUP_AGENT_FOUND=""
@@ -163,6 +164,9 @@ PY
         -X POST "$CORE/api/agents" -d "$payload" 2>/dev/null)
     if [[ "$code" == 2* ]]; then
         say "agent '$AGENT_SLUG' provisioned (HTTP $code)."
+        # The brand John. Only at birth: an avatar the owner picked later is his.
+        capi PUT "/api/agents/$AGENT_SLUG" "{\"avatar\": \"$JOHN_AVATAR\"}" >/dev/null 2>&1 \
+            || say "WARN: could not set $AGENT_SLUG's avatar. Continuing."
     else
         say "WARN: agent provision returned HTTP $code -- $(head -c 200 "$SEED_TMP/onboard_agent.out" 2>/dev/null). Continuing."
     fi

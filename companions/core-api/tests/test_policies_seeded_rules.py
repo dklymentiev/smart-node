@@ -5,8 +5,8 @@ on tenant_id IS NULL, which excludes all seeded rules and returns 404. The fix
 adds a `scope` parameter that controls the WHERE clause.
 
 These are integration tests: they run against the real database and use an actual
-seeded rule. The seeded rule used here is 'no-slop' (id=6, tenant_id=1, always
-present on a fresh node per the seed migration). We restore its original state
+seeded rule. The seeded rule used here is 'no-slop' (tenant_id=1, written by
+seed-policies.py, which runs before the service starts). We restore its original state
 after each test that mutates it.
 
 Run inside the backend container:
@@ -14,14 +14,8 @@ Run inside the backend container:
 """
 
 import pytest
-from fastapi.testclient import TestClient
 
-
-@pytest.fixture(scope="module")
-def client():
-    from main import app
-    with TestClient(app, raise_server_exceptions=False) as c:
-        yield c
+pytestmark = pytest.mark.usefixtures("seeded_policies", "as_owner")
 
 
 # A seeded rule that exists on every fresh node (tenant_id=1).

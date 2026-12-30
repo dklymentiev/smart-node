@@ -142,3 +142,17 @@ def test_a_real_backend_crash_still_fails_the_session(store):
     with pytest.raises(RuntimeError):
         asyncio.run(routes._complete_turn_async("s1", SESS, Backend(error=boom), [], "hi", 41))
     assert [s for s, _ in store["status"]] == ["failed"]
+
+
+def test_a_new_chat_with_a_stopped_agent_is_named_as_such(monkeypatch):
+    """It came back as a bare 400 and read as a fault."""
+    import session_service as ss
+    monkeypatch.setattr(ss.db, "query", lambda sql, args=None, fetch=False: [(1,)] if "NOT enabled" in sql else [])
+    with pytest.raises(routes.HTTPException) as e:
+        asyncio.run(routes.create_session_v2(routes.CreateSessionV2Request(agent_slug="zoe")))
+    assert e.value.status_code == 409
+    assert (e.value.detail["error"], e.value.detail["agent"]) == ("agent_stopped", "zoe")
+    monkeypatch.setattr(ss.db, "query", lambda sql, args=None, fetch=False: [])
+    with pytest.raises(routes.HTTPException) as e:
+        asyncio.run(routes.create_session_v2(routes.CreateSessionV2Request(agent_slug="nobody")))
+    assert e.value.status_code == 400

@@ -40,6 +40,8 @@ from typing import Optional
 import httpx
 
 from core import mcp_client
+from core.trust import conversation_of
+from core.tls import TLS
 
 logger = logging.getLogger("brin.catalog_tools")
 
@@ -90,7 +92,7 @@ def _is_core_api(row: dict) -> bool:
         return False
 
 
-def _api_headers(row: dict, agent_slug: str) -> dict:
+def _api_headers(row: dict, agent_slug: str, trust: str = "minimal", conversation=None) -> dict:
     """Headers for one api tool call made for `agent_slug`.
 
     Remote-User is always sent, as before, so a node without the secret fails
@@ -101,6 +103,13 @@ def _api_headers(row: dict, agent_slug: str) -> dict:
         h["X-SN-Service-Auth"] = SERVICE_SECRET
         h["X-SN-Service"] = SERVICE_NAME
         h["X-SN-On-Behalf-Of"] = agent_slug
+        # whose request the turn serves and in which conversation: core-api answers
+        # a turn of anybody but an administrator with that conversation alone
+        h["X-SN-Turn-Trust"] = trust
+        if conversation_of(conversation):
+            h["X-SN-Turn-Conversation"] = conversation_of(conversation)
+        elif conversation:
+            h["X-SN-Turn-Wake"] = str(conversation)
     return h
 
 # Kinds dispatched directly from the row (api over HTTP, builtin locally).
@@ -178,8 +187,10 @@ def refused_params(schema: dict, params: dict) -> list[str]:
 class CatalogTools:
     """An agent's granted tools, loaded from the catalog and ready to dispatch."""
 
-    def __init__(self, agent_slug: str, rows: list[dict], servers: dict[str, str]):
+    def __init__(self, agent_slug: str, rows: list[dict], servers: dict[str, str],
+                 trust: str = "minimal", conversation=None):
         self.agent_slug = agent_slug
+        self.trust, self.conversation = trust, conversation
         self.rows = {r["name"]: r for r in rows}
         self.servers = servers  # mcp server slug -> sse url
         # Filled by _expand_mcp(): spec name -> (server_url, real_tool_name)
@@ -189,16 +200,18 @@ class CatalogTools:
 
     @classmethod
     async def load(cls, agent_slug: str,
-                   core_api: str = CORE_API_URL) -> "CatalogTools":
-        """Fetch the agent's grants + MCP server coords from core-api."""
-        async with httpx.AsyncClient(timeout=10.0) as client:
+                   core_api: str = CORE_API_URL, trust: str = "minimal",
+                   conversation=None) -> "CatalogTools":
+        """Fetch what this turn may use of the agent's grants + MCP server coords
+        from core-api."""
+        async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
             r = await client.get(f"{core_api}/api/agents/{agent_slug}/tools",
-                                  headers=_service_headers())
+                                  params={"trust": trust}, headers=_service_headers())
             r.raise_for_status()
             rows = r.json().get("tools", []) or []
         servers: dict[str, str] = {}
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 r = await client.get(f"{core_api}/api/mcp/servers",
                                      headers=_service_headers())
                 if r.status_code == 200:
@@ -209,7 +222,7 @@ class CatalogTools:
             logger.warning("mcp servers fetch failed: %s", e)
         logger.info("Loaded %d catalog tool(s) for agent=%s (%d mcp server(s) known)",
                     len(rows), agent_slug, len(servers))
-        ct = cls(agent_slug, rows, servers)
+        ct = cls(agent_slug, rows, servers, trust, conversation)
         await ct._expand_mcp()
         return ct
 
@@ -318,11 +331,11 @@ class CatalogTools:
         # they are ignored, and messages_inbox returned the default (full) view.
         query = params if method == "GET" else None
         try:
-            async with httpx.AsyncClient(timeout=130.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=130.0) as client:
                 resp = await client.request(
                     method, url, params=query,
                     json=None if method == "GET" else params,
-                    headers=_api_headers(r, self.agent_slug),
+                    headers=_api_headers(r, self.agent_slug, self.trust, self.conversation),
                 )
         except Exception as e:
             logger.warning("api dispatch %s failed: %s", r["name"], e)
@@ -403,7 +416,7 @@ async def _fetch_public(params: dict) -> str:
         return f"[BLOCKED] fetch is for public URLs only: {reason}"
     body = (params or {}).get("body")
     try:
-        async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, follow_redirects=False) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=_FETCH_TIMEOUT, follow_redirects=False) as client:
             resp = await client.request(
                 method, url,
                 content=body if isinstance(body, str) else None,

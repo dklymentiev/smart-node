@@ -95,7 +95,7 @@ def test_the_chat_shows_the_line_as_the_systems(db):
     with db(commit=True) as cur:
         cur.execute("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id = %s",
                     (_messages(cur, rid)[0]["id"],))
-    (line,) = desk_history(desk, SimpleNamespace(tenant_id=1))["messages"]
+    (line,) = desk_history(desk, SimpleNamespace(tenant_id=1, role="user", actor_id=None))["messages"]
     assert line["content"] == "stand up" and line["reminder"] is True and line["system"] is True
 
 
@@ -118,7 +118,7 @@ def test_the_agents_answer_lands_in_the_chat_as_its_own(db):
     with db(commit=True) as cur:
         cur.execute("UPDATE sn_core.message_state ms SET status = 'processed' FROM sn_core.messages m "
                     "WHERE ms.message_id = m.id AND m.recipient = %s", (f"desk:{desk}",))
-    (answer,) = desk_history(desk, SimpleNamespace(tenant_id=1))["messages"]
+    (answer,) = desk_history(desk, SimpleNamespace(tenant_id=1, role="user", actor_id=None))["messages"]
     assert answer["content"] == "It was answered." and "system" not in answer
 
 
@@ -229,8 +229,8 @@ def test_a_daily_repeat_keeps_the_persons_clock_when_daylight_time_ends():
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo
     from routes.reminders import _next
-    central = ZoneInfo("America/Winnipeg")
-    at = datetime(2026, 10, 31, 19, 20, tzinfo=timezone.utc)   # 14:20 in Winnipeg, the last day of daylight time
+    central = ZoneInfo("America/New_York")
+    at = datetime(2026, 10, 31, 19, 20, tzinfo=timezone.utc)   # 15:20 in New York, the last day of daylight time
     assert _next(at, "day", central) == datetime(2026, 11, 1, 20, 20, tzinfo=timezone.utc)
     assert _next(at, "week", central) == datetime(2026, 11, 7, 20, 20, tzinfo=timezone.utc)
     assert _next(at, "month", central) == datetime(2026, 11, 30, 20, 20, tzinfo=timezone.utc)
@@ -239,7 +239,7 @@ def test_a_daily_repeat_keeps_the_persons_clock_when_daylight_time_ends():
 def test_firing_moves_a_repeat_on_the_clock_of_the_chats_owner(db, owner_zone):
     from zoneinfo import ZoneInfo
     from routes.reminders import fire_due
-    owner_zone("America/Winnipeg")
+    owner_zone("America/New_York")
     agent = "rem-" + uuid.uuid4().hex[:8]
     with db(commit=True) as cur:
         desk = _desk(cur, agent)
@@ -249,7 +249,7 @@ def test_firing_moves_a_repeat_on_the_clock_of_the_chats_owner(db, owner_zone):
     with db() as cur:
         cur.execute("SELECT due_at FROM sn_core.reminders WHERE id = %s", (rid,))
         due = cur.fetchone()["due_at"]
-    assert due.astimezone(ZoneInfo("America/Winnipeg")).strftime("%H:%M") == "14:20"
+    assert due.astimezone(ZoneInfo("America/New_York")).strftime("%H:%M") == "15:20"
 
 
 def test_the_wake_tells_the_time_on_the_persons_clock(db, owner_zone):

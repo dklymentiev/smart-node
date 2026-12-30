@@ -1606,7 +1606,7 @@
     setText($('[data-field="overall-status"]'), statusText);
     setText($('[data-field="overall-foot"]'),
       s.status === 'healthy'  ? 'all systems operational' :
-      s.status === 'degraded' ? 'degraded · some providers down' :
+      s.status === 'degraded' ? s.providers_total ? 'degraded · some providers down' : 'no provider connected' :
       s.status === 'unknown'  ? 'health not reported yet' :
                                  'gateway unreachable');
     var statusCard = $('[data-stat="status"]');
@@ -1661,19 +1661,22 @@
 
           var dotCls = 'fail';
           if (p.runtime_status === 'ok' || p.runtime_status === 'configured') dotCls = 'ok';
-          else if (p.runtime_status === 'not_configured') dotCls = 'warn';
+          else if (p.runtime_status === 'not_configured') dotCls = 'off';
 
           // No model list on the card: an agent may run any model of a provider,
           // and the list here was the price table's rows, stale ones included
           // (gemini-2.0-flash). The card is the provider and its key.
 
           var foot;
-          if (p.runtime_status === 'ok') {
+          var runtime = p.type === 'own' || p.type === 'runtime';   // an agent runtime: judged by its own calls, set up elsewhere
+          if (p.runtime_status === 'ok' && runtime) {
+            foot = p.calls + ' calls in ' + p.calls_window_min + ' min';
+          } else if (p.runtime_status === 'ok') {
             foot = (p.active_sessions != null ? p.active_sessions + ' active · ' : '') + (p.type || '-');
           } else if (p.runtime_status === 'configured') {
             // Key/credential is set; the gateway has no live health probe yet, so be
             // honest -- this is NOT a failure.
-            foot = 'configured · health pending';
+            foot = runtime ? 'no calls in ' + p.calls_window_min + ' min' : 'configured · health pending';
           } else if (p.runtime_status === 'not_configured') {
             foot = 'not configured';
           } else {
@@ -1690,7 +1693,9 @@
           // set up: it must read as connected, not offer Connect / Set key again.
           var isSet = (p.runtime_status === 'configured' || p.runtime_status === 'ok');
           var cfgHtml;
-          if (p.type === 'cli') {
+          if (runtime) {
+            cfgHtml = isSet ? '<span style="' + stateStyle + '">connected</span>' : '';
+          } else if (p.type === 'cli') {
             cfgHtml = isSet
               ? '<span style="' + stateStyle + '">connected</span><button type="button" class="btn-ghost" style="' + btnStyle + '" data-cfg="connect" data-pid="' + pidAttr + '">Reconnect</button>'
               : '<button type="button" class="btn-primary" style="' + btnStyle + '" data-cfg="connect" data-pid="' + pidAttr + '">Connect</button>';
@@ -1709,10 +1714,10 @@
               '<span class="provider-card-type">' + escapeHtml(p.type || '') + '</span>' +
             '</div>' +
             '<div class="provider-card-body">' +
-              '<div class="provider-card-id">' + escapeHtml(p.id || '') + '</div>' +
+              '<div class="provider-card-id">' + escapeHtml((runtime && (p.models || [])[0]) || p.id || '') + '</div>' +
             '</div>' +
             '<div class="provider-card-foot">' +
-              '<div class="provider-foot' + (isSet ? '' : ' err') + '">' + escapeHtml(foot) + '</div>' +
+              '<div class="provider-foot' + (isSet || p.runtime_status === 'not_configured' ? '' : ' err') + '">' + escapeHtml(foot) + '</div>' +
               '<div class="provider-cfg">' + cfgHtml + '</div>' +
             '</div>';
           grid.appendChild(card);
@@ -1797,8 +1802,10 @@
   function aiCallsShown() { var p = $('.ai-sessions-wrap [data-pane="calls"]'); return !!p && !p.hidden; }
   function fmtTok(n) { return n == null ? '-' : Number(n).toLocaleString(); }
   function fmtMs(ms) { return ms == null ? '-' : (ms < 1000 ? ms + ' ms' : (Math.round(ms / 100) / 10) + ' s'); }
+  var aiCallsBusy = false;
   function loadAiCalls() {
     var body = $('#aiCallsBody'); if (!body) return;
+    aiCallsBusy = true;
     var f = $('#aiCallsFilter');
     if (f) {
       f.hidden = !aiCallsSid;
@@ -1837,7 +1844,8 @@
             + ' tokens (' + fmtTok(sum('cache_read')) + ' from the cache) \u00b7 returned ' + fmtTok(sum('output_tokens'))
           : '';
       })
-      .catch(function () { body.innerHTML = '<tr class="empty-row"><td colspan="9">Model calls are not available.</td></tr>'; });
+      .catch(function () { body.innerHTML = '<tr class="empty-row"><td colspan="9">Model calls are not available.</td></tr>'; })
+      .then(function () { aiCallsBusy = false; });
   }
   function wireAiTabs() {
     document.querySelectorAll('#aiTabs [data-tab]').forEach(function (b) {
@@ -1854,21 +1862,30 @@
   }
 
   function startAiPoll() {
-    var INTERVAL = 30;
-    var countdown = INTERVAL;
+    // the last hour on the timeline is watched as it happens (see keepChart)
+    function interval() { return tl.hours === 1 ? 5 : 30; }
+    var countdown = interval(), busy = false;
     function refresh() {
+      if (busy) return;
+      busy = true;
       fetch('/api/ai/status', { cache: 'no-store', credentials: 'same-origin' })
         .then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); })
-        .then(function (d) { renderAi(d); countdown = INTERVAL; if (aiCallsShown()) loadAiCalls(); })
-        .catch(function () { setOffline('not connected'); });
+        .then(function (d) { renderAi(d); })
+        .catch(function () { setOffline('not connected'); })
+        .then(function () { busy = false; countdown = interval(); });
     }
     function tick() {
-      countdown -= 1;
+      if (document.hidden) return;
+      countdown = Math.min(countdown - 1, interval());
       if (countdown <= 0) { refresh(); return; }
       setText($('#nextRefresh'), String(countdown));
     }
     refresh();
+    // /ai/#calls opens on the model calls, for a screen on a wall. After the first answer: the cards above it take their height then.
+    if (location.hash === '#calls') setTimeout(function () { aiTab('calls'); $('.ai-tabs-head').scrollIntoView(); }, 2000);
     setInterval(tick, 1000);
+    // the calls are watched as they happen, the rest of the page is not
+    setInterval(function () { if (aiCallsShown() && !aiCallsBusy && !document.hidden) loadAiCalls(); }, 3000);
   }
 
   // ---------------------------------------------------- ai gateway: provider config
@@ -4690,8 +4707,19 @@
     });
   }
 
+  // The last hour is watched as it happens: its chart is read again every 5 s while somebody
+  // looks at it, one read at a time. The longer windows barely move and stay at a minute.
+  function keepChart(state, load) {
+    var last = Date.now(), busy = false;
+    setInterval(function () {
+      if (busy || document.hidden || Date.now() - last < (state.hours === 1 ? 5000 : 60000)) return;
+      last = Date.now(); busy = true;
+      load().then(function () { busy = false; });
+    }, 1000);
+  }
+
   function loadEventsChart() {
-    fetch('/api/events/histogram?hours=' + ev.hours, { cache: 'no-store', credentials: 'same-origin' })
+    return fetch('/api/events/histogram?hours=' + ev.hours, { cache: 'no-store', credentials: 'same-origin' })
       .then(function (r) { if (!r.ok) return snFail(r); return r.json(); })
       .then(function (d) { ev.data = d; drawEventsChart(); })
       .catch(function (e) { var f = $('#evChartFoot'); if (f) f.textContent = 'chart unavailable: ' + e.message; });
@@ -4707,7 +4735,7 @@
       });
     });
     loadEventsChart();
-    setInterval(loadEventsChart, 60000);
+    keepChart(ev, loadEventsChart);
   }
 
   // ---------------------------------------------------- messages: traffic chart
@@ -4864,7 +4892,7 @@
   }
 
   function loadMessagesChart() {
-    fetch('/api/messages/histogram?hours=' + mc.hours, { cache: 'no-store', credentials: 'same-origin' })
+    return fetch('/api/messages/histogram?hours=' + mc.hours, { cache: 'no-store', credentials: 'same-origin' })
       .then(function (r) { if (!r.ok) return snFail(r); return r.json(); })
       .then(function (d) { mc.data = d; drawMessagesChart(); })
       .catch(function (e) { var f = $('#msgChartFoot'); if (f) f.textContent = 'chart unavailable: ' + e.message; });
@@ -4880,7 +4908,7 @@
       });
     });
     loadMessagesChart();
-    setInterval(loadMessagesChart, 60000);
+    keepChart(mc, loadMessagesChart);
   }
 
   // The footer version comes from /version.txt, which the image build copies

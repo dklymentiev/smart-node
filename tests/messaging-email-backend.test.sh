@@ -27,6 +27,7 @@ class Cursor:
             metadata={'subject': 'Proposal', 'message_id': '<mail@example.test>',
                       'references': '<root@example.test>',
                       'to_addrs': ['agent@example.test', 'other@example.test']}, tenant_id=1),
+            None,        # the message waits for no colleague
             {'id': 9}]
         self.insert = None
     def execute(self, sql, params=()):
@@ -41,12 +42,13 @@ ns = {'router': Router(), 'Principal': object, 'MessageReply': object,
       'Depends': lambda dep: None, 'requires': lambda name, **kw: None,
       'get_principal': lambda: None, 'cursor': lambda **kw: cur,
       'HTTPException': Exception, 'Json': lambda value: value, 'email': email,
-      '_NODE_DOMAIN': 'example.test', '_visible_message': lambda *args: {'id': 7},
-      'emit': lambda *args, **kw: None}
-names = ('_quote_original', '_wire_in_reply_to', '_recipient_rows', '_refuse_outside_wake', 'reply_to_message')
+      '_NODE_DOMAIN': 'example.test', '_require_addressed': lambda *args: None,
+      'emit': lambda *args, **kw: None, '_TurnTrust': str, '_TurnConversation': str,
+      '_in_this_conversation': lambda *args: True, '_settle': lambda *args: None, '_outcome': lambda *args: 'open', 'is_silence': lambda text: False, 'without_silence': lambda text: text}
+names = ('_letter', '_quote_original', '_wire_in_reply_to', '_recipient_rows', '_refuse_outside_wake', 'reply_to_message')
 exec(compile(ast.Module(body=[method(messages, n) for n in names], type_ignores=[]),
              'messages.py', 'exec'), ns)
-body = SimpleNamespace(to_message_id=7, body='Answer', cc=None, only_sender=True)
+body = SimpleNamespace(to_message_id=7, body='Answer', cc=None, only_sender=True, final=False)
 result = ns['reply_to_message'](body, SimpleNamespace(cross_tenant=True, username='agent', role='operator'))
 assert result['threaded'] and result['to'] == 'buyer@example.test'
 assert cur.insert[6] is None  # only_sender drops the original Cc audience
@@ -59,6 +61,7 @@ gate = {'INTERNAL_CHANNELS': set(), 'normalise': lambda channel, addr: addr,
         'own_mailboxes': lambda channel: set(),
         'handles_matching': lambda channel, addr: [addr],
         '_DECIDE_BY_AGENT_SQL': 'grant query',
+        'accepts_strangers': lambda agent: False,
         'db': SimpleNamespace(query=lambda *args, **kw: [('agent', False)])}
 exec(compile(ast.Module(body=[method(contacts, 'decide')], type_ignores=[]),
              'contacts.py', 'exec'), gate)

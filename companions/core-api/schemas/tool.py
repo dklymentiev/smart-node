@@ -29,6 +29,12 @@ class ToolBase(BaseModel):
     # What a chat shows while the tool runs ("Searching the web"); people read
     # this, never the technical name. Empty: the title is shown.
     doing: str | None = Field(default=None, max_length=80)
+    # Whose request the tool may serve: guest, user or admin and above.
+    # Not given: a new row takes what the node ships for that name, else admin.
+    band: Literal["admin", "user", "guest"] | None = None
+    # It answers with what other people told the agent (memory): offered only to
+    # administrators, whatever the band.
+    cross_person: bool | None = None
     # What makes an `api` row actually CALLABLE. Without these three a row is
     # advertised and does nothing: every runtime that dispatches from the
     # catalogue skips a row with no schema or no path, so it reaches an agent as

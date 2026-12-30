@@ -12,6 +12,7 @@ import os
 from typing import Optional
 
 import httpx
+from core.tls import TLS
 
 logger = logging.getLogger("brin.session_summary")
 
@@ -136,7 +137,7 @@ class SessionSummary:
             return None
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
                 r = await client.post(
                     "https://openrouter.ai/api/v1/chat/completions",
                     headers={
@@ -226,7 +227,7 @@ class SessionSummary:
         ]
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(verify=TLS, timeout=10.0) as client:
                 r = await client.put(
                     f"{self.mesh_url}/",
                     json={"content": content, "tags": tags},

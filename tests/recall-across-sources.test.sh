@@ -94,13 +94,14 @@ else bad "the recall helpers are wrong or missing"; fi
 
 # 3, 4. the route
 if python3 - "$D/messages.py" <<'PY'
+import re
 import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 i = src.index('@router.post("/recall"')
 fn = src[i:src.index("def _desk_of_message")]
 mem = src[src.index("def _recall_memory"):i]
 assert 'requires("messages.read")' in fn, "not under the messages permission"
-assert "messages_search(_MessageSearch(q=q, limit=100), principal)" in fn, "conversations are not searched under the caller's principal"
+assert re.search(r"messages_search\(_MessageSearch\(q=q, limit=100\), principal\)", fn), "conversations are not searched under the caller's principal"
 assert 'api/v1/tasks/search' in fn, "tasks are not searched"
 assert "SELECT mesh_workspace FROM sn_config.agents WHERE slug = %s" in mem, "memory is not read from the caller's own workspace"
 assert "/keyword" in mem and "_min_words(len(stems))" in mem, "memory has no exact word matches"

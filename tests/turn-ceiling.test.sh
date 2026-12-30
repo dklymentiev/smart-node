@@ -71,7 +71,7 @@ class Executor:
         yield 'answer'
 class ResponseBody:
     def __init__(self, value, **_kwargs): self.value = value
-async def route(*_args): return DirectAgent()
+async def route(*_args, **_kw): return DirectAgent()
 async def launch(_agent, _kind, work):
     assert await work == 'answer'
     return 'call-1'
@@ -84,6 +84,7 @@ scope = dict(os=os, DirectAgent=DirectAgent, MessageRequest=object, JSONResponse
              router=types.SimpleNamespace(route=route),
              agent_registry=types.SimpleNamespace(get_active=lambda _user: None),
              executor=Executor(), launch_async=launch,
+             _turn_trust=lambda *_a: asyncio.sleep(0, "full"),
              # whose chat a conversation id names
              desk_of=lambda c: (str(c)[5:] or None) if str(c or '').startswith('desk:') else None)
 exec(compile(ast.Module(body=[handler], type_ignores=[]), 'main.py', 'exec'), scope)

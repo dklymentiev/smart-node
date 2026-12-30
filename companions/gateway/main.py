@@ -26,7 +26,7 @@ from config import (
     ENABLE_DOCS, ENABLE_USAGE_ENDPOINT, CLI_PATH, FLINT_PATH, FLINT_ENABLED,
     flint_stdio_safe, RUNTIME_URL,
 )
-from rate_limiter import rate_limiter
+from rate_limiter import rate_limiter, bucket_key
 from models import (
     ChatRequest, ChatResponse,
     HealthResponse, Provider
@@ -210,7 +210,7 @@ async def ip_whitelist(request: Request, call_next):
 
     # Rate limiting (skip health/docs endpoints)
     if request.url.path.startswith("/api/v1/") and request.url.path not in ("/api/v1/health", "/api/v1/providers", "/api/v1/backends"):
-        if not rate_limiter.allow(client_ip):
+        if not rate_limiter.allow(bucket_key(client_ip, request.url.path)):
             from fastapi.responses import JSONResponse
             request_logger.log_request(
                 session_id="rate_limited",
@@ -218,7 +218,8 @@ async def ip_whitelist(request: Request, call_next):
                 event_type="rate_limit",
                 error=f"429 {request.method} {request.url.path}",
             )
-            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"},
+                                headers={"Retry-After": "1"})
 
     return await call_next(request)
 

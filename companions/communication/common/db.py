@@ -90,6 +90,21 @@ def _record(direction, channel_type, channel_id, external_id, thread_id,
         conn.close()
 
 
+# Lowest first: several people behind one turn get the lowest.
+TRUST = ("minimal", "standard", "trusted", "full")
+
+
+def message_trust(msg_id):
+    """What an agent may do at this message's request (sn_core.message_trust).
+    An answer that cannot be had is the lowest one."""
+    try:
+        rows = query("SELECT sn_core.message_trust(%s)", (msg_id,), fetch=True) or []
+        return rows[0][0] if rows and rows[0][0] in TRUST else "minimal"
+    except Exception as e:
+        log.warning("trust of message %s unknown, taken as minimal: %s", msg_id, e)
+        return "minimal"
+
+
 def stamp_identity(channel_type, msg_id, handle, proof=None, evidence=None):
     """Who this message is from, decided once, at arrival.
 
@@ -181,7 +196,7 @@ def record_inbound_with_attachments(
     sender, recipient, content,
     content_type="text/plain", metadata=None,
     received_at=None, history=False,
-    attachments=None,
+    attachments=None, proof=None,
 ):
     """Like record_inbound but also inserts attachment rows in ONE transaction.
 
@@ -292,7 +307,7 @@ def record_inbound_with_attachments(
     # ON CONFLICT DO NOTHING on message_id, so a repeat is free and a row whose
     # verdict went missing on an earlier crash gets one now.
     if msg_id:
-        stamp_identity(channel_type, msg_id, sender)
+        stamp_identity(channel_type, msg_id, sender, proof=proof)
     for att in stored:
         _emit(adapter_actor(channel_type), "attachment.stored", msg_id,
               {"attachment": str(att["id"]), "filename": att["filename"],
@@ -466,10 +481,22 @@ def tell_sender(agent, msg_id, channel_type, recipient, what):
     internal inbound from `system`, which is how the agent learns of it on its
     next wake. Best-effort: a note that cannot be written must not stop the
     send pass.
+
+    The note belongs to the conversation the message was written in and carries
+    the trust of that turn. Without them it woke the agent as the node's own work,
+    with everything it knows in front of it: one guest was told what another had
+    said (2026-12-24). Written in a chat, it names the chat as its origin, so
+    the agent goes on there.
     """
     if not agent:
         return None
     try:
+        row = query("SELECT coalesce(metadata->>'turn_conversation', conversation), "
+                    "sn_core.wake_trust(id) FROM messages WHERE id = %s", (msg_id,), fetch=True)
+        talk, trust = row[0] if row else (None, "minimal")
+        where = {"turn_conversation": talk} if talk else {}
+        if (talk or "").startswith("desk:"):
+            where["origin"] = {"channel": "internal", "conversation": talk}
         return _record(
             "inbound", "internal", "system",
             "<delivery-%s-%s@smart-node.local>" % (msg_id, channel_type), None,
@@ -479,7 +506,7 @@ def tell_sender(agent, msg_id, channel_type, recipient, what):
             % (channel_type, msg_id, recipient, what),
             "text/plain",
             {"source": "delivery-refused", "about_message_id": msg_id,
-             "channel": channel_type})
+             "channel": channel_type, "trust": trust, **where})
     except Exception:
         return None
 

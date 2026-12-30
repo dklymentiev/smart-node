@@ -51,9 +51,27 @@ test('a Google document is shown as its preview; any other page is a link card',
   assert.deepEqual(frames(obj({ type: 'page', url: 'https://docs.google.com.evil.example/document/d/x/edit' })), []);
 });
 
+test('a picture is the card itself: no Open header, the title is a caption', () => {
+  const html = obj({ type: 'image', url: '/api/attachments/3f0c2a1e-0000-4000-8000-000000000000/content', title: 'Cover' });
+  assert.match(html, /<figure class="snobj snobj--image"><a class="snobj__imglink" href="https:\/\/studio\.example\.com\/api\/attachments\//);
+  assert.match(html, /<figcaption class="snobj__caption">Cover<\/figcaption><\/figure>$/);
+  assert.doesNotMatch(html, /snobj__open|snobj__head/);
+  assert.match(html, /<a class="snobj__dl" href="https:\/\/studio\.example\.com\/api\/attachments\/[^"]+" download /);
+  assert.doesNotMatch(obj({ type: 'image', url: '/avatars/x.webp' }), /figcaption/);
+});
+
 test('a picture loads only from the node; elsewhere it is a link', () => {
   assert.match(obj({ type: 'image', url: '/avatars/x.webp', title: 'Logo' }), /<img class="snobj__img" src="https:\/\/studio\.example\.com\/avatars\/x\.webp" alt="Logo"/);
   assert.doesNotMatch(obj({ type: 'image', url: 'https://tracker.example.com/p.gif' }), /<img/);
+  assert.match(obj({ type: 'image', url: '/api/attachments/3f0c2a1e-0000-4000-8000-000000000000/content' }),
+    /<img class="snobj__img" src="https:\/\/studio\.example\.com\/api\/attachments\//);
+});
+
+test('a path on the node disk is said, not drawn as a broken picture', () => {
+  const html = obj({ type: 'image', url: '/var/lib/smart-node/agents/agent-a/work/image-gen/1-0.png' });
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, /was not published to the chat/);
+  assert.match(html, /\/var\/lib\/smart-node\/agents\/agent-a\/work\/image-gen\/1-0\.png/);
 });
 
 test('no scheme but https and the node itself gets through', () => {

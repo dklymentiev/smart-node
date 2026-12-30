@@ -32,7 +32,7 @@ j = s.find('if data.get("failed"):')
 k = s.find('artifacts.actions = response.get("tool_calls")')
 check("the executor checks failed before it takes the turn as an answer", -1 not in (i, j, k) and i < j < k)
 body = s[j:k]
-check("a failed turn raises, so callers treat it as a failure", "raise RuntimeError(" in body)
+check("a failed turn raises, so callers treat it as a failure", "raise TurnFailedError(" in body and "class TurnFailedError(RuntimeError)" in s)
 print(); print("PASS" if not bad else "FAIL (%d)" % bad)
 sys.exit(1 if bad else 0)
 PY

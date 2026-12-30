@@ -1,0 +1,37 @@
+[Unit]
+Description=Smart Node: the guests' door
+Requires=smart-node-guest.socket
+After=smart-node-guest.socket smart-node-core-api.service
+
+[Service]
+User=smart-node-guest
+Group=smart-node-guest
+Environment=GUEST_SOCKET=/run/smart-node/guest/core-api.sock
+Environment=UI_KIT=/opt/smart-node/studio/public/ui
+ExecStart=/usr/bin/node /opt/smart-node/guest/server.mjs
+Restart=always
+RestartSec=2
+# Strangers reach this process. It has no network of its own: the port is handed over by
+# systemd and core-api is a file. Without this a broken door could call core-api, brin and
+# every other service of the node on 127.0.0.1.
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+InaccessiblePaths=-/srv -/etc/smart-node -/var/lib/smart-node -/run/docker.sock
+CapabilityBoundingSet=
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

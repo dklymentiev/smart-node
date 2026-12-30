@@ -46,7 +46,7 @@ test('a chat mention reaches the colleagues; a message for colleagues only skips
   const child = spawn(process.execPath, [serverJs], {
     env: { ...process.env, PORT: String(studioPort), HOST: '127.0.0.1',
       AUTHUM_AUTH_URL: 'https://auth.example.com', CORE_API_URL: `http://127.0.0.1:${corePort}`,
-      BRIN_URL: `http://127.0.0.1:${brinPort}`, BRIN_API_KEY: 'test-key',
+      BRIN_URL: `http://127.0.0.1:${brinPort}`, BRIN_API_KEY: 'test-key', SN_PROXY_AUTH_SECRET: 'edge',
       DOCI_URL: 'http://127.0.0.1:1', SN_AVATAR_STATE_DIR: avatars },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -64,7 +64,7 @@ test('a chat mention reaches the colleagues; a message for colleagues only skips
     assert.ok(ready, `Studio started: ${stderr}`);
     const url = `http://127.0.0.1:${studioPort}/api/desks/desk-a`;
     const post = (path, payload) => fetch(url + path, { method: 'POST',
-      headers: { 'Remote-User': 'alice', 'Content-Type': 'application/json' },
+      headers: { 'X-SN-Proxy-Auth': 'edge', 'Remote-User': 'alice', 'Content-Type': 'application/json' },
       body: JSON.stringify(payload) });
 
     // For colleagues only: each told directly, the first row is the turn, brin untouched.

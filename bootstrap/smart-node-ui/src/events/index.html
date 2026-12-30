@@ -78,7 +78,7 @@
   <div class="page-head">
     <div class="eyebrow">/ 02 · events</div>
     <h1>Event stream</h1>
-    <p class="lead">Immutable audit log from <code>smartnode.events</code>. Last 200 rows, refreshed every 30 s.</p>
+    <p class="lead">Immutable audit log from <code>smartnode.events</code>. Last 200 rows, refreshed every 3 s.</p>
   </div>
 
   <section class="ev-charts">
@@ -100,7 +100,7 @@
   <section class="filter-row">
     <label class="filter">
       <span class="filter-label">Type</span>
-      <select id="filterType"><option value="">all</option></select>
+      <select id="filterType"><option value="-auth.permission_granted">all but granted checks</option><option value="">all</option></select>
     </label>
     <label class="filter">
       <span class="filter-label">Actor</span>
@@ -136,6 +136,6 @@
 
 <script src="/assets/vendor/echarts.min.js?v=5.6.0"></script>
 <script src="/assets/shell.js?v=20261107-2"></script>
-<script src="/assets/foundation.js"></script>
+<script src="/assets/foundation.js?v=20261225-1"></script>
 </body>
 </html>

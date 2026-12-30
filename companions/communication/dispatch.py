@@ -49,12 +49,13 @@ Run as a daemon:  python -m dispatch
 import contextlib
 import uuid
 import email.utils
+import re
 import threading
 import time
 
 import requests
 
-from common import contacts, db, mailrules
+from common import attachments, contacts, db, mailrules
 from common.config import LOG, get, require
 
 # Adapters are imported LAZILY, inside their deliverer.
@@ -245,7 +246,7 @@ def _resolve_mailbox(recipient, channel_id, channel_type):
     return None, None
 
 
-def _ask_brin(channel, agent, conversation_id, content, principal=None):
+def _ask_brin(channel, agent, conversation_id, content, principal=None, trust="minimal"):
     """POST one message to brin, as a single assembled turn, and return its
     reply text and tool actions. `agent` pins the DB agent (no fallback to the default);
     `conversation_id` keys the per-chat gateway session so the dialogue is
@@ -256,7 +257,8 @@ def _ask_brin(channel, agent, conversation_id, content, principal=None):
             "message": content,
             "agent": agent,
             "channel": channel,
-            "context": {"user_id": conversation_id, **({"principal": principal} if principal else {})},
+            "context": {"user_id": conversation_id, "trust": trust,
+                        **({"principal": principal} if principal else {})},
             "stream": False,
             "wait_seconds": TURN_WAIT,
         },
@@ -266,118 +268,38 @@ def _ask_brin(channel, agent, conversation_id, content, principal=None):
     resp.raise_for_status()
     data = resp.json()
     reply = data.get("final_answer")
+    actions = data.get("actions") or []
     if (data.get("failed") or data.get("working") or data.get("stopped")
-            or not isinstance(reply, str) or not reply.strip()):
-        raise RuntimeError("brin returned no completed final answer")
-    return {"final_answer": reply, "actions": data.get("actions") or []}
+            or not isinstance(reply, str) or not (reply.strip() or actions)):
+        exc = RuntimeError("brin returned no completed final answer")
+        exc.acted = bool(data.get("acted"))
+        raise exc
+    return {"final_answer": reply, "actions": actions}
 
 
-def _outbound_cursor():
-    """Newest outbound row before a fast turn, or None when it cannot be read.
-
-    Failure is deliberately fail-open for the ordinary reply: without a cursor
-    we cannot prove that the tool committed a new row, so dispatch keeps its
-    historical delivery path and does not swallow the person's answer.
-    """
+def _now():
+    """The database's clock when a turn begins, or None when it cannot be read: then the
+    last text is delivered, as nothing can say it is not the answer."""
     try:
-        rows = db.query(
-            "SELECT COALESCE(MAX(id), 0) FROM messages "
-            "WHERE direction = 'outbound'",
-            fetch=True,
-        ) or []
-        return int(rows[0][0]) if rows else 0
+        return db.query("SELECT clock_timestamp()", fetch=True)[0][0]
     except Exception as exc:
-        LOG(_TAG, "could not read outbound cursor (%r); final reply stays enabled" % exc)
+        LOG(_TAG, "could not read when the turn began (%r); its last text stays the answer" % exc)
         return None
 
 
-# The tools an agent answers a message with. messaging's own MCP server calls it
-# inbox_reply, the HTTP tool catalog messages_reply; both end in reply_to_message.
-_REPLY_TOOLS = ("inbox_reply", "messages_reply")
-
-
-def _explicit_channel_send(actions, channel):
-    """Whether this turn explicitly invoked messaging send for this channel.
-
-    Tool NAMES and arguments are structured facts from the gateway. The final
-    prose is not inspected: a channel-action report today could be a perfectly
-    legitimate sentence tomorrow. Both Claude MCP and HTTP-tool names are
-    accepted.
-    """
-    for action in actions or []:
-        if not isinstance(action, dict):
-            continue
-        name = str(action.get("name") or "").lower().replace("-", "_")
-        short = name.rsplit("__", 1)[-1]
-        args = action.get("input") or {}
-        if not isinstance(args, dict):
-            continue
-        if (short in ("send_message", "messages_send")
-                and str(args.get("channel") or "").strip().lower() == channel):
-            return True
-        # An answer given with the reply tool names the message it answers, not a
-        # channel: the channel is the one that message came in on. Whether it
-        # really went out on THIS channel is settled by the committed row below.
-        if short in _REPLY_TOOLS and args.get("to_message_id") is not None:
-            return True
-    return False
-
-
-def _committed_tool_reply(after_id, actions, channel, agent, sender, thread_id):
-    """Return the committed outbound id when the tool already answered.
-
-    Invocation alone is not delivery: a refused/failed messaging call must not
-    suppress the final answer. Confirmation is a new outbound row on the same
-    channel, from this agent's channel identity, to this conversation's person:
-    a `comm-send` row (send_message) or a row that records the message it
-    answers (inbox_reply, which does not write a source). The agent lock held by _handle excludes a concurrent turn by the
-    same agent, so the cursor makes this row belong to the current turn.
-    """
-    if after_id is None or not _explicit_channel_send(actions, channel):
-        return None
-    targets = sorted({
-        str(v).strip() for v in (sender, thread_id)
-        if v is not None and str(v).strip()
-    })
-    if not targets:
-        return None
+def _turn_outcome(agent, message_id, began):
+    """What the turn did about the person's message: 'open' (its last text is the answer),
+    'answered' or 'waiting' (sn_core.turn_outcome). By what was sent, not
+    by which tool was called: an answer sent with comm.sh from a shell went unrecognised, and
+    the agent's closing summary followed it as a second message (34 times in 30 days)."""
+    if began is None:
+        return "open"
     try:
-        rows = db.query(
-            """SELECT m.id
-                 FROM messages m
-                 JOIN sn_config.agent_channels ac
-                   ON ac.instance_ref = m.sender AND ac.enabled
-                 JOIN sn_config.agents a
-                   ON a.id = ac.agent_id
-                  AND a.enabled AND a.archived_at IS NULL
-                WHERE m.id > %s
-                  AND m.direction = 'outbound'
-                  AND m.channel_type = %s
-                  AND m.recipient = ANY(%s)
-                  AND (m.metadata->>'source' = 'comm-send'
-                       OR m.metadata->>'reply_to_message_id' IS NOT NULL)
-                  AND a.slug = %s
-                ORDER BY m.id
-                LIMIT 1""",
-            (after_id, channel, targets, agent),
-            fetch=True,
-        ) or []
-        return rows[0][0] if rows else None
+        return db.query("SELECT sn_core.turn_outcome(%s, %s, %s)", (agent, message_id, began), fetch=True)[0][0]
     except Exception as exc:
-        LOG(_TAG, "could not confirm tool reply (%r); final reply stays enabled" % exc)
-        return None
+        LOG(_TAG, "could not ask what the turn did (%r); its last text stays the answer" % exc)
+        return "open"
 
-
-# Every deliverer takes the same arguments -- (reply, sender, recipient,
-# metadata, thread_id, external_id, agent) -- so _handle stays channel-agnostic.
-# `agent` is the DB agent that produced the reply; it is carried down purely so
-# the outbound registry row records WHO answered.
-# `recipient` is the node's own channel instance that received the inbound
-# message (for email: the mailbox), and it decides the identity the reply
-# leaves under. Passing it is what stops a node answering as some default
-# mailbox on another domain. It is the address _resolve_mailbox
-# settled on, NOT the To header -- for mail that arrived through an alias
-# those differ, and only the former is a box this node can authenticate as.
 
 def _deliver_telegram(reply, sender, recipient, metadata, thread_id, external_id,
                       agent=None, notice=None):
@@ -485,47 +407,44 @@ def _deliver_email(reply, sender, recipient, metadata, thread_id, external_id,
 _CLAIM_LEASE_SECONDS = 300
 
 
-def _claim_agent(agent, ref):
-    """Take the node's agent lock, or report that somebody else holds it.
+def _claim_agent(agent, ref, message_id):
+    """Take the conversation of this message for the agent, or renew that under the same ref.
+    False when the agent has no room for it now.
 
     Fail-closed by contract and by accident both: false when the agent is busy
     with a live lease, and false again if the call itself fails, because running
     a second turn on a guess is the failure this exists to prevent.
     """
     try:
-        rows = db.query("SELECT sn_core.claim_agent(%s, %s, %s) AS claimed",
-                        (agent, ref, _CLAIM_LEASE_SECONDS), fetch=True) or []
+        rows = db.query("SELECT sn_core.claim_agent(%s, (SELECT conversation FROM sn_core.messages WHERE id = %s), %s, %s) AS claimed",
+                        (agent, message_id, ref, _CLAIM_LEASE_SECONDS), fetch=True) or []
         return bool(rows and rows[0][0])
     except Exception as exc:
         LOG(_TAG, "claim failed for %s (%r) -- treating as busy" % (agent, exc))
         return False
 
 
-def _release_agent(agent):
+def _release_agent(agent, ref):
     """Give the lock back. Never raises: a turn that answered must not be turned
     into a failure by its own cleanup. A lost release costs one lease of silence
     for that agent, which is what the lease is for."""
     try:
-        db.query("SELECT sn_core.release_agent(%s)", (agent,), fetch=True)
+        db.query("SELECT sn_core.release_agent(%s, %s)", (agent, ref), fetch=True)
     except Exception as exc:
         LOG(_TAG, "release failed for %s (%r) -- lease will expire" % (agent, exc))
 
 
 @contextlib.contextmanager
-def _lease_kept(agent, ref):
+def _lease_kept(agent, ref, message_id):
     """Keep the claim alive while a turn that may run for an hour runs.
 
     The lease stays short, so a dispatcher that dies frees the agent within
-    minutes; a live turn renews it every third of a lease instead. A busy row
-    refuses a claim, so renewing is release and claim, the way brin's desk
-    renews its own: the gap is one round trip. If the Runner takes the agent in
-    it, this turn simply runs on, queued in the gateway behind nothing."""
+    minutes; a live turn renews it every third of a lease instead."""
     stop = threading.Event()
 
     def _loop():
         while not stop.wait(_CLAIM_LEASE_SECONDS / 3.0):
-            _release_agent(agent)
-            if not _claim_agent(agent, ref):
+            if not _claim_agent(agent, ref, message_id):
                 LOG(_TAG, "lease of %s lost while its turn runs" % agent)
                 return
 
@@ -601,7 +520,7 @@ def _activity(channel, chat_id):
 class Msg:
     """One inbound row, as the scan reads it."""
     __slots__ = ("message_id", "channel", "sender", "recipient", "content", "metadata",
-                 "thread_id", "external_id", "channel_id", "mailbox")
+                 "thread_id", "external_id", "channel_id", "mailbox", "trust")
 
     def __init__(self, message_id, channel, sender, recipient, content, metadata,
                  thread_id, external_id, channel_id=None):
@@ -609,6 +528,7 @@ class Msg:
         self.recipient, self.content, self.metadata = recipient, content, metadata or {}
         self.thread_id, self.external_id, self.channel_id = thread_id, external_id, channel_id
         self.mailbox = None
+        self.trust = "minimal"
 
 
 _BUSY = "busy"
@@ -683,28 +603,23 @@ def _admit(msg, busy=None):
     # and the only place on this path where a model is about to be billed, so
     # it is where "should this agent be woken at all" has to be asked.
     #
-    # The verdict is journalled either way, exactly as the outbound gate does:
-    # with CONTACT_GATE_INBOUND off, a refusal is recorded and the message is
-    # routed anyway, so an operator can read what WOULD have stopped waking
-    # their agents before any of it does. Turning it on changes only whether
-    # the `return` below is taken.
+    # A sender who is not the agent's contact wakes it only when the agent
+    # accepts strangers (its own switch, off by default). Whoever is let in, the
+    # turn runs at the message's trust: see sn_core.message_trust.
     #
     # Refused mail is `blocked`, not `processed`. Both mean "we did not answer
     # it", and telling them apart afterwards is the difference between a policy
     # decision and a message quietly going nowhere -- the state the auto-mail
     # guard above deliberately does NOT distinguish, and which cost an hour on
     # the misrouted reply to reconstruct.
-    allowed, why = contacts.may_wake(channel, mailbox, sender)
+    msg.trust = db.message_trust(message_id)
+    allowed, why = contacts.admit(channel, mailbox, sender, agent, msg.trust)
     if not allowed:
         db.emit_blocked(channel, message_id, why, _TAG_ACTOR,
-                        sender=sender, recipient=mailbox,
-                        enforced=contacts.inbound_enabled())
-        if contacts.inbound_enabled():
-            _set_state(message_id, "blocked", why[:500])
-            LOG(_TAG, "blocked msg id=%s -- %s" % (message_id, why))
-            return
-        LOG(_TAG, "inbound gate (report-only) would block msg id=%s -- %s"
-            % (message_id, why))
+                        sender=sender, recipient=mailbox, enforced=True)
+        _set_state(message_id, "blocked", why[:500])
+        LOG(_TAG, "blocked msg id=%s -- %s" % (message_id, why))
+        return
 
     msg.mailbox = mailbox
     return agent
@@ -716,18 +631,41 @@ def _turn_text(msgs):
     if len(msgs) == 1:
         return msgs[0].content
     parts = ["%d. %s" % (i + 1, m.content) for i, m in enumerate(msgs)]
+    # brin opens the files named at the very end of a turn, so all of them are named there too
+    files = [attachments.attachment_summary_line(a)
+             for m in msgs for a in (m.metadata or {}).get("attachments") or []]
     return ("The person wrote %d messages while you were busy, oldest first. "
-            "Read them together and answer once:\n\n%s" % (len(msgs), "\n\n".join(parts)))
+            "Read them together and answer once:\n\n%s" % (len(msgs), "\n\n".join(parts))
+            + ("\n\nTheir files:\n" + "\n".join(files) if files else ""))
 
 
 # The final answer an agent gives to say nothing at all. Case, surrounding
-# whitespace, brackets and a closing full stop are forgiven ("[no_reply].");
-# any other text in the answer is an answer and is delivered.
-NO_REPLY = "NO_REPLY"
+# whitespace, brackets, a closing full stop and the word written twice are
+# forgiven ("[no_reply]."); any other text in the answer is an answer and is
+# delivered. The same rule as core-api's lib/silence.py.
+NO_REPLY = r"(\W*NO_REPLY)+\W*"
 
 
 def _is_no_reply(reply):
-    return (reply or "").strip().strip("[]().").strip().upper() == NO_REPLY
+    return re.fullmatch(NO_REPLY, reply or "", re.IGNORECASE) is not None
+
+
+# The word stuck to a real answer: "NO_REPLYI'm checking", "I'm checking. NO_REPLY" (seen 2026-12-24).
+# Only against a letter, on a line of its own, or after a finished sentence: a sentence about the word stays whole.
+_BEFORE = re.compile(r"^\s*(?:[\"\u201c]NO_REPLY[\"\u201d](?=[^\W_])|[\[(]?(?:NO_REPLY)+(?:(?=[^\W_])|[\])]?\.?[^\S\n]*\n\s*))")
+# One line break is enough here, what stands before it is cut below: a run of blank lines
+# must not be tried in every way.
+_AFTER = re.compile(r"""(?:(?<=[^\W_])|(?<=[^\w\s:,"'`(\[])\s*|\n[^\S\n]*)[\[(]?(?:NO_REPLY)+[\])]?\.?\s*$""")
+
+
+def _without_silence(text) -> str:
+    """The answer without the word for silence at its edges; the word alone stays what it is."""
+    t = text or ""
+    if _is_no_reply(t):
+        return t
+    cut = _BEFORE.sub("", t)
+    end = _AFTER.sub("", cut)
+    return cut if end == cut else end.rstrip(" \n\u27f6\u2192\u2014\u2013-")
 
 
 def _run_turn(agent, msgs):
@@ -756,7 +694,7 @@ def _run_turn(agent, msgs):
     # nothing is lost. Deliberately not a wait -- blocking here would stall
     # every other conversation behind one slow agent.
     ref = "dispatch:%s" % last.message_id
-    if not _claim_agent(agent, ref):
+    if not _claim_agent(agent, ref, last.message_id):
         for i in ids:
             _set_state(i, "new")
         LOG(_TAG, "agent %s busy -- msg id=%s back to new, retrying next tick"
@@ -779,36 +717,35 @@ def _run_turn(agent, msgs):
     try:
         # conversation_id = thread_id (the chat) -> a stable per-conversation session.
         try:
-            outbound_before = _outbound_cursor()
-            with _activity(channel, sender), _lease_kept(agent, ref):
+            began = _now()
+            with _activity(channel, sender), _lease_kept(agent, ref, last.message_id):
                 answer = _ask_brin(channel, agent, thread_id or sender, _turn_text(msgs),
-                                   principal=sender)
-            reply = answer["final_answer"]
+                                   principal=sender,
+                                   trust=min((m.trust for m in msgs), key=db.TRUST.index))
+            reply = _without_silence(answer["final_answer"])
         except Exception as exc:
-            raise _at_stage(exc, "think")
+            # a turn that had called a tool is not run again: its work would run twice
+            raise _at_stage(exc, "work" if getattr(exc, "acted", False) else "think")
         try:
-            tool_outbound_id = _committed_tool_reply(
-                outbound_before, answer.get("actions"), channel, agent,
-                sender, thread_id,
-            )
+            did = _turn_outcome(agent, last.message_id, began)
             # NO_REPLY is the agent choosing silence: the mail was not for it, or
             # it has nothing to add. The turn completes and nothing is sent.
             # Before, the only ways to end a turn were an answer, which went to
             # the whole thread, or an empty one, which failed the turn.
-            if _is_no_reply(reply):
+            if not reply.strip():
+                # it worked and ended without a word: fine when a tool answered the person
+                if did == "open":
+                    raise _at_stage(RuntimeError("the turn ran tools and ended without a reply"), "work")
+            elif _is_no_reply(reply):
                 LOG(_TAG, "agent %s chose NO_REPLY; nothing delivered" % agent)
-            elif tool_outbound_id is None:
+            elif did == "open":
                 _DELIVERERS[channel](reply, sender, last.mailbox, last.metadata, thread_id,
                                      last.external_id, agent)
             else:
-                LOG(
-                    _TAG,
-                    "reply already queued by messaging tool as outbound id=%s; "
-                    "discarding final turn summary (%d chars)"
-                    % (tool_outbound_id, len(reply)),
-                )
+                LOG(_TAG, "the last text is a report, not an answer (%s); not delivered (%d chars)"
+                    % (did, len(reply)))
         except Exception as exc:
-            raise _at_stage(exc, "deliver")
+            raise exc if hasattr(exc, "sn_stage") else _at_stage(exc, "deliver")
     except Exception as exc:
         db.emit_turn(agent, "agent.turn_failed", last.message_id,
                      dict(turn, stage=getattr(exc, "sn_stage", "dispatch")))
@@ -816,8 +753,13 @@ def _run_turn(agent, msgs):
     else:
         db.emit_turn(agent, "agent.turn_completed", last.message_id, turn)
     finally:
-        _release_agent(agent)
+        _release_agent(agent, ref)
 
+    # The person goes on waiting: the colleague's answer, or a reminder, wakes the agent.
+    if did == "waiting":
+        db.query("SELECT sn_core.hold_wait(%s::bigint[])", (ids,))
+        LOG(_TAG, "msg id=%s stays open: %s" % (",".join(str(i) for i in ids), did))
+        return
     for i in ids:
         _set_state(i, "processed")
     LOG(_TAG, "processed msg id=%s -- reply queued (%d chars)"
@@ -834,7 +776,7 @@ def _run_turn(agent, msgs):
 # only other user of them is the reply-obligation scan, which reads rows in the
 # 'awaiting_reply' state and never these.
 RETRY_DELAYS = [int(x) for x in get("DISPATCH_RETRY_DELAYS", "60,300").split(",") if x.strip().isdigit()]
-FAILED_TOLD_TAG = "failed-told"
+FAILED_TOLD_TAG = contacts.FAILED_TOLD_TAG
 
 
 def _retry_later(msg, exc):
@@ -869,8 +811,7 @@ def _tell_failed(msg, agent):
         (FAILED_TOLD_TAG, msg.message_id, FAILED_TOLD_TAG), fetch=True)
     if not told:
         return
-    text = ("I could not answer this message: the assistant did not finish its answer after "
-            "several tries. The message is saved. Send it again or ask in the web chat.")
+    text = "Could not answer. Your message is saved. Send it again to try once more."
     try:
         _DELIVERERS[msg.channel](
             text, msg.sender, msg.mailbox, msg.metadata, msg.thread_id, msg.external_id, agent,

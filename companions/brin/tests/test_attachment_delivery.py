@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -50,6 +51,150 @@ def test_only_trailing_composer_markers_are_consumed():
     text, found = attachment_delivery.split_trailing_attachments(pasted + "\nmy words")
     assert text == pasted + "\nmy words"
     assert found == []
+
+
+class _StubCoreAPI:
+    """Stand in for core-api over the Unix socket in attachment_delivery tests.
+
+    Records every GET so a test can tell what headers the handler saw, and
+    returns metadata/content for ids it was primed with. Shape matches the
+    thin slice of httpx.AsyncClient that _fetch_bytes uses.
+    """
+
+    def __init__(self, files):
+        self._files = files
+        self.calls = []
+
+    def __call__(self, **_kw):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def get(self, url, headers=None):
+        self.calls.append((url, dict(headers or {})))
+        is_content = url.endswith("/content")
+        trimmed = url[:-len("/content")] if is_content else url
+        key = trimmed.rsplit("/", 1)[-1]
+        entry = self._files.get(key)
+        if entry is None:
+            return _StubResponse(404, b"{}", {})
+        if is_content:
+            return _StubResponse(
+                200, entry["bytes"],
+                {"content-type": entry["content_type"]},
+            )
+        meta = {
+            "id": key,
+            "filename": entry.get("filename") or "file",
+            "content_type": entry["content_type"],
+            "size_bytes": len(entry["bytes"]),
+            "status": "approved",
+        }
+        return _StubResponse(200, json.dumps(meta).encode(),
+                             {"content-type": "application/json"})
+
+
+class _StubResponse:
+    def __init__(self, status_code, body, headers):
+        self.status_code = status_code
+        self.content = body
+        self._body = body
+        self._headers = headers
+
+    @property
+    def text(self):
+        try:
+            return self._body.decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    def json(self):
+        return json.loads(self._body.decode("utf-8"))
+
+
+@pytest.fixture
+def stub_service_proof(monkeypatch):
+    monkeypatch.setattr(
+        attachment_delivery, "service_headers",
+        lambda: {"X-SN-Service": "brin", "X-SN-Service-Auth": "stub-secret"},
+    )
+
+
+@pytest.fixture
+def stub_core_api(monkeypatch):
+    def make(files):
+        stub = _StubCoreAPI(files)
+        monkeypatch.setattr(attachment_delivery, "_http_client_for_core_api",
+                            lambda: (stub, "http://localhost"))
+        return stub
+    return make
+
+
+@pytest.mark.asyncio
+async def test_gemini_inlines_image_bytes_as_base64_data_url(
+        stub_service_proof, stub_core_api):
+    png_bytes = b"\x89PNG\r\n\x1a\nstub-image-bytes"
+    stub = stub_core_api({
+        PNG_ID: {"filename": "shot.png", "content_type": "image/png",
+                 "bytes": png_bytes},
+    })
+    out = await attachment_delivery.content_for_agent(
+        "look at this\n" + marker("shot.png", "image/png", len(png_bytes), PNG_ID),
+        provider="gemini", agent_slug="brant",
+    )
+    assert isinstance(out, list)
+    assert out[0] == {"type": "text", "text": "look at this"}
+    assert out[1]["type"] == "image_url"
+    url = out[1]["image_url"]["url"]
+    assert url.startswith("data:image/png;base64,")
+    assert base64.b64decode(url.split(",", 1)[1]) == png_bytes
+    # Delegation header went with every GET, so the access gate runs as the agent.
+    assert stub.calls, "no core-api calls were made"
+    for _, headers in stub.calls:
+        assert headers.get("X-SN-On-Behalf-Of") == "brant"
+        assert headers.get("X-SN-Service") == "brin"
+
+
+@pytest.mark.asyncio
+async def test_gemini_falls_back_to_text_note_when_fetch_refuses(
+        stub_service_proof, stub_core_api):
+    stub_core_api({})  # no file primed, every GET returns 404
+    out = await attachment_delivery.content_for_agent(
+        marker("shot.png", "image/png", 10, PNG_ID),
+        provider="gemini", agent_slug="brant",
+    )
+    assert isinstance(out, str)  # collapsed back to a single text note
+    assert "Attachment unavailable" in out
+    assert "shot.png" in out
+    assert "refused" in out
+
+
+@pytest.mark.asyncio
+async def test_gemini_audio_is_reported_as_unreadable_without_a_fetch(
+        stub_service_proof, stub_core_api):
+    stub = stub_core_api({})  # fetch must not be reached for audio
+    out = await attachment_delivery.content_for_agent(
+        marker("meeting.mp3", "audio/mpeg", 100, AUDIO_ID),
+        provider="gemini", agent_slug="brant",
+    )
+    assert isinstance(out, str)
+    assert "cannot inspect audio or video" in out
+    assert stub.calls == []
+
+
+@pytest.mark.asyncio
+async def test_non_gemini_provider_keeps_the_text_only_retrieval_instruction():
+    out = await attachment_delivery.content_for_agent(
+        marker("shot.png", "image/png", 10, PNG_ID),
+        provider="openrouter", agent_slug="someone",
+    )
+    assert isinstance(out, str)
+    assert attachment_delivery.ATTACHMENT_READ in out
+    assert PNG_ID in out
 
 
 def load_reader():

@@ -33,7 +33,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from disposable_pg import disposable_database, principals
+from disposable_pg import disposable_database, principals, signed_in
 
 
 _NO_AGENTS = os.path.join(tempfile.gettempdir(), "snperm-no-agents")
@@ -43,7 +43,6 @@ os.environ.setdefault("SN_AGENT_TEMPLATE", os.path.join(_NO_AGENTS, "_template")
 
 @pytest.fixture(scope="module")
 def node():
-    import auth
     from routes import agents, desks, messages
 
     with disposable_database() as sql:
@@ -61,8 +60,7 @@ def node():
         app.include_router(agents.router)
         app.include_router(desks.router)
         app.include_router(messages.router)
-        app.dependency_overrides[auth.get_principal] = lambda: who["p"]
-        client = TestClient(app, raise_server_exceptions=False)
+        client = TestClient(signed_in(app, lambda: who["p"]), raise_server_exceptions=False)
 
         def as_(name: str) -> TestClient:
             who["p"] = people[name]
@@ -179,9 +177,8 @@ def test_work_passed_down_from_a_chat_is_a_wake_for_that_chat(node, monkeypatch)
                 if a["slug"] == "permthird"]
     nw = third["next_wake"]
     assert (nw["reason"], nw["desk"], nw["chat_agent"]) == ("chat", desk, "permother")
-    # mail from a chat is the sender's @call there (owner, 2026-11-26): woken as
-    # any call into a chat is, to answer into that chat
-    assert nw["messages"][0]["direct"] is True
+    # internal mail, not a call into the chat (owner, 2026-12-23): work, no person waiting
+    assert nw["messages"][0]["direct"] is False
     sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
         "(SELECT id FROM sn_core.messages WHERE recipient = 'permthird')")
 
@@ -281,9 +278,9 @@ def test_only_the_answer_to_the_chats_question_is_relayed(node):
         "to": "permadmin", "body": "Any reminders today?",
         "origin": {"channel": "internal", "conversation": f"desk:{desk}"}})
     assert r.status_code == 200, r.text
-    # asked from the chat: the chat agent's @call there (owner, 2026-11-26)
+    # asked from the chat by internal mail (owner, 2026-12-23)
     q = _rows(sql, "m.sender = 'permother' AND m.recipient = 'permadmin' "
-                   "AND m.metadata->>'kind' = 'chat' AND m.content LIKE '%Any reminders today?%'")[-1]
+                   "AND m.content = 'Any reminders today?'")[-1]
     r = as_("admin").post("/api/messages/reply", json={"to_message_id": q["id"], "body": "One."})
     assert r.status_code == 200, r.text
     (a,) = _rows(sql, f"m.metadata->>'reply_to_message_id' = '{q['id']}'")
@@ -292,16 +289,16 @@ def test_only_the_answer_to_the_chats_question_is_relayed(node):
     (t,) = _rows(sql, f"m.metadata->>'reply_to_message_id' = '{a['id']}'")
     r = as_("admin").post("/api/messages/reply", json={"to_message_id": t["id"], "body": "You are welcome."})
     assert r.status_code == 200, r.text
-    # the question and the answer are in the chat, and the asker going on after
-    # the answer is its own line there; the answer to that is not
-    assert relays() == before + ["@permadmin Any reminders today?", "One.", "Thanks."]
+    # only the asker going on after the answer is in the chat; the question, the
+    # answer and the answer to the going on are not
+    assert relays() == before + ["Thanks."]
 
 
 def test_a_second_answer_to_the_same_question_is_not_relayed(node):
     """2026-10-29: foreman asked nora for her full name from a chat; nora answered
     with a send (taken as the reply) and then with inbox_reply on the same
-    question, and the chat got both, the second one invented. One question, one
-    answer in the chat; the second still reaches the agent that asked."""
+    question, and the chat got both, the second one invented. The first answer
+    wakes the asker to go on in the chat, the second is only its mail."""
     sql, as_, desk = node
     relays = lambda: [r["content"] for r in _rows(sql, f"m.recipient = 'desk:{desk}' "
                                                   "AND m.metadata->>'source' = 'system-relay'")]
@@ -316,49 +313,15 @@ def test_a_second_answer_to_the_same_question_is_not_relayed(node):
         "origin": {"channel": "internal", "conversation": f"desk:{desk}"}})
     assert r.status_code == 200, r.text
     q = _rows(sql, "m.sender = 'permother' AND m.recipient = 'permadmin' "
-                   "AND m.metadata->>'kind' = 'chat' AND m.content LIKE '%What is your full name?%'")[-1]
+                   "AND m.content = 'What is your full name?'")[-1]
     for body in ("Perm Admin.", "Perm Admin, second answer."):
         r = as_("admin").post("/api/messages/reply", json={"to_message_id": q["id"], "body": body})
         assert r.status_code == 200, r.text
-    assert relays() == before + ["@permadmin What is your full name?", "Perm Admin."]
+    assert relays() == before
     answers = _rows(sql, f"m.metadata->>'reply_to_message_id' = '{q['id']}'")
     assert [a["content"] for a in answers] == ["Perm Admin.", "Perm Admin, second answer."]
-    # Both reach the agent that asked: the first wakes it to go on in the chat
-    # the second, not in the chat, is its news.
+    assert [a["metadata"].get("answers_your_chat_question") for a in answers] == [True, None]
     assert [a["status"] for a in answers] == ["new", "new"]
-
-
-def test_a_colleagues_question_is_not_an_answer_to_relay(node):
-    """2026-10-29: foreman asked nora a question from its chat; nora's inbox listed
-    that question under to_relay ("relay this answer to the person who asked"), and
-    nora sent it into the chat as "You asked X; I checked with foreman, here is the
-    answer: <the question>". to_relay is for answers to what the agent asked."""
-    sql, as_, desk = node
-    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
-        "(SELECT id FROM sn_core.messages WHERE recipient IN ('permadmin', 'permother'))")
-    r = as_("other").post("/api/messages/send", json={
-        "to": "permadmin", "body": "What is your job here?",
-        "origin": {"channel": "internal", "conversation": f"desk:{desk}"}})
-    assert r.status_code == 200, r.text
-    assert _rows(sql, "m.sender = 'permother' AND m.recipient = 'permadmin' "
-                      "AND m.metadata->>'kind' = 'chat' AND m.content LIKE '%What is your job here?%'")
-    inbox = as_("admin").get("/api/messages/inbox", params={"view": "new"}).json()
-    assert inbox["to_relay"] == [] and "RELAY" not in inbox["guidance"]
-    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
-        "(SELECT id FROM sn_core.messages WHERE recipient = 'permadmin')")
-    # An answer to a question asked from a telegram conversation is still one to
-    # relay: the node does not post into telegram for the agent.
-    r = as_("admin").post("/api/messages/send", json={
-        "to": "permother", "body": "Opening hours?",
-        "origin": {"channel": "telegram", "conversation": "tg:42"}})
-    assert r.status_code == 200, r.text
-    (q,) = _rows(sql, "m.content = 'Opening hours?'")
-    assert as_("other").post("/api/messages/reply",
-                             json={"to_message_id": q["id"], "body": "9 to 5."}).status_code == 200
-    inbox = as_("admin").get("/api/messages/inbox", params={"view": "new"}).json()
-    assert [x["answer"] for x in inbox["to_relay"]] == ["9 to 5."]
-    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
-        "(SELECT id FROM sn_core.messages WHERE recipient IN ('permadmin', 'permother'))")
 
 
 def test_a_direct_reply_is_the_persons_turn_in_the_chat(node):
@@ -408,6 +371,8 @@ def test_waiting_lists_unanswered_mentions_with_what_the_agent_is_doing(node):
     # the answers of the tests before are delivered into the chat (the message watcher)
     sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
         "(SELECT id FROM sn_core.messages WHERE metadata->>'source' = 'system-relay')")
+    sql("UPDATE sn_core.message_state SET status = 'processed' WHERE message_id IN "
+        "(SELECT id FROM sn_core.messages WHERE recipient IN ('permadmin', 'permother'))")
     assert as_("admin").get(f"/api/desks/{desk}/waiting").status_code == 404
     mid = as_("owner").post(f"/api/desks/{desk}/mentions",
                             json={"agent": "permadmin", "content": "wait for me"}).json()["message_id"]
@@ -440,14 +405,15 @@ def test_a_wake_for_one_chat_answers_that_chat_only(node):
     r = as_("owner").post("/api/agents/permadmin/runtime",
                           json={"action": "claim", "ref": "wake-1", "scope": [mine]})
     assert r.status_code == 200 and r.json()["claimed"] is True, r.text
-    r = as_("admin").post("/api/messages/reply", json={"to_message_id": other, "body": "no"})
+    h = {"X-SN-Turn-Wake": "wake-1"}
+    r = as_("admin").post("/api/messages/reply", headers=h, json={"to_message_id": other, "body": "no"})
     assert r.status_code == 409 and "own" in r.text, r.text
-    assert as_("admin").get(f"/api/messages/{other}/chat-history").status_code == 409
-    r = as_("admin").post("/api/messages/reply", json={"to_message_id": mine, "body": "yes"})
+    assert as_("admin").get(f"/api/messages/{other}/chat-history", headers=h).status_code == 409
+    r = as_("admin").post("/api/messages/reply", headers=h, json={"to_message_id": mine, "body": "yes"})
     assert r.status_code == 200, r.text
     # The claim is over: the scope no longer binds.
     as_("owner").post("/api/agents/permadmin/runtime", json={"action": "release"})
-    r = as_("admin").post("/api/messages/reply", json={"to_message_id": other, "body": "now"})
+    r = as_("admin").post("/api/messages/reply", headers=h, json={"to_message_id": other, "body": "now"})
     assert r.status_code == 200, r.text
 
 
@@ -478,8 +444,8 @@ def test_seen_is_kept_on_the_message(node):
     assert third()["due_ids"] == []                       # seen, reminder not due yet
     sql("UPDATE sn_core.message_state SET handed_at = now() - interval '2 minutes' "
         f"WHERE message_id = {mid}")
-    sql("UPDATE sn_core.agent_runtime SET updated_at = now() - interval '2 minutes' "
-        "WHERE agent_slug = 'permthird'")
+    sql("SET session_replication_role = replica; "       # past the trigger that stamps it
+        "UPDATE sn_core.agent_wakes SET updated_at = now() - interval '2 minutes' WHERE agent_slug = 'permthird'")
     assert third()["due_ids"] == [mid]                    # the reminder is due
     sql(f"UPDATE sn_core.message_state SET handed_count = 4 WHERE message_id = {mid}")
     a = third()

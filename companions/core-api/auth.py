@@ -180,6 +180,7 @@ def gateway_owner_delegation(request: Request) -> str | None:
 _OPERATOR_SERVICE_PATHS = {
     "planner": (
         ("POST", re.compile(r"^/api/notify$")),
+        ("POST", re.compile(r"^/api/agents/[a-z][a-z0-9-]{1,40}/wake$")),
     ),
     "brin": (
         ("POST", re.compile(r"^/api/notify$")),
@@ -707,6 +708,9 @@ class Principal:
     # are different facts, and a journal that cannot tell them apart cannot
     # answer who caused what.
     acting_service: str | None = None
+    # The wake this call was made in, by its ref: one agent may be in several
+    # at once, so its name alone does not say which messages it may work on.
+    turn_wake: str | None = None
 
     @property
     def cross_tenant(self) -> bool:
@@ -728,7 +732,7 @@ def get_principal(request: Request, remote_user: str | None = Header(default=Non
     local stack seeds stand-ins in db/init/99_local_test_actors.sql.
     """
     # Imported lazily so the auth module has no import-time DB dependency.
-    from db import cursor
+    from db import cursor, turn_is_of
 
     authorization = request.headers.get("authorization", "")
     bearer_actor = None
@@ -820,6 +824,7 @@ def get_principal(request: Request, remote_user: str | None = Header(default=Non
         # decided. A service must not inherit that.
         strength="proved" if (_acting or bearer_actor or delegated_owner) else identity_strength(request),
         acting_service=delegation[0] if delegation else _service,
+        turn_wake=request.headers.get("X-SN-Turn-Wake") or None,
     )
     # A trusted IP only proves where the packet arrived, not who set its
     # Remote-User header. Human mutations need session, bearer, or socket proof.
@@ -850,6 +855,7 @@ def get_principal(request: Request, remote_user: str | None = Header(default=Non
         _record_owner_delegation(principal.actor_id or "user:" + principal.username,
                                  principal.actor_id or principal.username,
                                  delegation[0], request)
+    turn_is_of(principal.username)
     return principal
 
 

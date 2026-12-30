@@ -87,6 +87,9 @@
 #                       that already has the bootstrap complete. Refuses if
 #                       B01.state is absent on the target. Accepts the same
 #                       companion credential flags as --all.
+#   --guest-links       install the page where people from outside talk to an agent
+#                       by a link (guest.<domain>, no sign-in). Off by default; once
+#                       installed, later runs update it without the option.
 #   --hitl-origin URL  install the optional native HITL decision service at
 #                       this exact HTTPS origin (WebAuthn passkeys bind to it).
 #                       On later runs, an installed HITL companion is updated
@@ -242,6 +245,7 @@ PUBLIC_DOMAIN=""
 ACME_EMAIL=""
 JSON_OUTPUT=0
 MODE="default"   # default | bootstrap-only | all | companions-only
+GUEST_LINKS=0
 HITL_ORIGIN=""
 HITL_ADOPT_LEGACY=0
 ANTHROPIC_KEY=""
@@ -311,6 +315,7 @@ while [[ $# -gt 0 ]]; do
         --companions-only)
             [[ "$MODE" == "all" || "$MODE" == "bootstrap-only" ]] && die "--companions-only is mutually exclusive with --all and --bootstrap-only"
             MODE="companions-only"; shift ;;
+        --guest-links) GUEST_LINKS=1; shift ;;
         --hitl-origin) HITL_ORIGIN="$2"; shift 2 ;;
         --hitl-adopt-legacy) HITL_ADOPT_LEGACY=1; shift ;;
         --anthropic-key)  ANTHROPIC_KEY="$2"; shift 2 ;;
@@ -552,7 +557,7 @@ BOOTSTRAP_DIR="$ROOT_DIR/bootstrap"
 COMPANIONS_DIR="$ROOT_DIR/companions"
 VALIDATE_SCRIPT="$ROOT_DIR/validate.sh"
 COMPANION_ORDER=(admin-runner memory core-api gateway documents agent-runtimes tracking
-                 dispatcher workflows communication voice studio hitl)
+                 dispatcher workflows communication voice studio guest hitl)
 if [[ "$MODE" == "all" || "$MODE" == "companions-only" ]]; then
     [[ -d "$COMPANIONS_DIR" ]] || die "companions/ not found ($COMPANIONS_DIR) -- required for --all / --companions-only"
     [[ -r "$VALIDATE_SCRIPT" ]] || die "validate.sh not found ($VALIDATE_SCRIPT) -- required for --all / --companions-only (Phase 3)"
@@ -599,6 +604,8 @@ else
         && die "--tg-token / --tg-channel-id are only valid with --all or --companions-only"
     [[ -n "$MAIL_HOST$MAIL_ACCOUNT$MAIL_PASSWORD$MAIL_ACCOUNTS_FILE" ]] \
         && die "--mail-* options are only valid with --all or --companions-only"
+    [[ "$GUEST_LINKS" -eq 0 ]] \
+        || die "--guest-links is only valid with --all or --companions-only"
     [[ -z "$HITL_ORIGIN" ]] \
         || die "--hitl-origin is only valid with --all or --companions-only"
     [[ "$HITL_ADOPT_LEGACY" -eq 0 ]] \
@@ -1315,6 +1322,11 @@ run_companion() {
         fi
         scp -r "${SCP_OPTS[@]}" "$src" "$P_USER@$P_IP:$rdir/$dest" >/dev/null
     done
+    # The staged tree carries the modes git knows (644, 755 for executables),
+    # never the checkout's. scp keeps a file's mode, and a source file left 0770
+    # by a stash in the checkout was installed unreadable to agents, and an
+    # MCP server failed to start (2026-12-22).
+    ssh "${SSH_OPTS[@]}" "$P_USER@$P_IP" "chmod -R a+rX,go-w '$rdir'" >/dev/null
 
     local clog="$WORK_DIR/install-companion-$name.log"
     # SN_BUILD_COMMIT is always passed so companion scripts can write a
@@ -1360,7 +1372,7 @@ run_companion() {
         log "companion $name ($forced_mode) OK -- not recorded as installed"
         return 0
     fi
-    COMPANIONS_DONE+=("$name")
+    [[ " ${COMPANIONS_DONE[*]} " == *" $name "* ]] || COMPANIONS_DONE+=("$name")
     log "companion $name OK"
 }
 
@@ -1521,6 +1533,9 @@ else
     [[ -n "$SECRETS_OPERATOR_USERS" ]] \
         && CORE_API_ENV="SMART_NODE_SECRETS_OPERATOR_USERS=$SECRETS_OPERATOR_USERS"
     run_companion core-api       "core-api srv-skeleton node-ops integrations/gdrive-mcp:gdrive-mcp companions/tools:tools _shared" "$CORE_API_ENV"
+    # On a fresh node memory came before core-api and had nobody to register with, so no agent
+    # could be given it. Its source is unchanged by now, so this pass writes the records only.
+    run_companion memory         "mesh _shared"                   "$REGISTRY_ENV"
     # Flint is on every node (core in its manifest): the API-key way runs on it. Before
     # the gateway, which turns Flint on only when it finds it there. It used to be
     # skipped on an install with no module list, so a fresh node had no Flint.
@@ -1641,6 +1656,13 @@ else
     # Studio: the native end-user panel. Installs LAST -- it proxies core-api,
     # doci, planner and brin, all of which are up by now. No keys/env needed.
     run_companion studio         "studio"
+
+    # Guest links open a page to strangers, so only the owner's option installs them.
+    _guest_prev=$(ssh "${SSH_OPTS[@]}" "$P_USER@$P_IP" \
+        "sudo -n test -f /etc/smart-node/companions.d/guest.json && echo yes" 2>/dev/null || true)
+    if [[ "$GUEST_LINKS" -eq 1 || "$_guest_prev" == yes ]]; then
+        run_companion guest "guest"
+    fi
 
     # HITL is opt-in because the WebAuthn origin must have working DNS/TLS.
     # Once installed, keep it in the update path even when the operator omits

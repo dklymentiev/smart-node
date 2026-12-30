@@ -30,7 +30,7 @@ class Router:
         self.intent_service = intent_service
         self.flows_dir = Path(flows_dir)
 
-    async def route(self, message: str, context: dict = None) -> Union[DirectAgent, ReinWorkflow]:
+    async def route(self, message: str, context: dict = None, *, shortcuts: bool = True) -> Union[DirectAgent, ReinWorkflow]:
         """Determine how to handle a message.
 
         Priority:
@@ -38,12 +38,15 @@ class Router:
         2. Workflow trigger keywords -> ReinWorkflow
         3. Channel routing (if channel in context) -> classify intent + route
         4. Default -> DirectAgent("main") or first available
+
+        shortcuts=False (a stranger is writing): their words pick neither a specialist
+        nor a workflow, they only reach the agent.
         """
         context = context or {}
         text = message.strip()
 
         # 1. Check for @specialist mention
-        mention_match = re.match(r"^@([\w-]+)\s*(.*)", text, re.DOTALL)
+        mention_match = re.match(r"^@([\w-]+)\s*(.*)", text, re.DOTALL) if shortcuts else None
         if mention_match:
             specialist_id = mention_match.group(1)
             remaining = mention_match.group(2).strip()
@@ -59,7 +62,7 @@ class Router:
 
         # 2. Check for workflow triggers
         text_lower = text.lower()
-        for flow_name, keywords in WORKFLOW_TRIGGERS.items():
+        for flow_name, keywords in (WORKFLOW_TRIGGERS.items() if shortcuts else ()):
             for kw in keywords:
                 if kw in text_lower:
                     # Verify flow exists on disk

@@ -117,7 +117,7 @@ class _Client:
 
 
 httpx = types.SimpleNamespace(AsyncClient=_Client)
-ns = {"httpx": httpx, "CORE_API_URL": "http://core", "_agent_headers": lambda s: {},
+ns = {"httpx": httpx, "TLS": None, "CORE_API_URL": "http://core", "_agent_headers": lambda s: {},
       "logger": types.SimpleNamespace(warning=lambda *a, **k: None),
       "datetime": __import__("datetime").datetime,
       "timezone": __import__("datetime").timezone}

@@ -103,6 +103,9 @@ LOG_DIR="/var/log/smart-node/core-api"
 # Uploaded avatar bytes are node state, not part of either companion package.
 # core-api is the sole application writer; Studio receives read-only access.
 AVATAR_STATE_DIR="/var/lib/smart-node/agents/avatars/custom"
+# Passwords of the mailboxes core-api makes for agents. core-api
+# writes, the communication companion (group smart-node) reads, agents cannot.
+MAIL_STATE_DIR="/var/lib/smart-node/mail"
 
 # systemd unit -- native service (core-api is a Python app).
 SYSTEMD_UNIT="smart-node-core-api.service"
@@ -594,6 +597,12 @@ _owner_query() {
         || die "incomplete persistence contract ($SMART_NODE_PERSISTENCE_ENV) -- run B02 first"
     runuser -u postgres -- psql --cluster "$cluster" -d "$db" \
         -X -qAt -v ON_ERROR_STOP=1 -c "$1"
+}
+
+# require_schema -- the schema comes with the whole-node update, and turns fail without it.
+require_schema() {
+    [[ "$(_owner_query "SELECT to_regprocedure('sn_core.open_turn(text,text,text,text)') IS NOT NULL")" == t ]] \
+        || die "the database of the node is older than this script: update the whole node (docs/runbook-update.md)"
 }
 
 # render_operator_contract -- write the owner this node is configured with.
@@ -1094,6 +1103,10 @@ EnvironmentFile=-$BUDGET_NOTIFICATIONS_ENV
 # Minted by gateway.sh after core-api's initial install; gateway.sh restarts
 # this service so both sides receive the same private notification proof.
 EnvironmentFile=-/etc/smart-node/gateway-core-api-auth.env
+# Guest links, off unless guest.sh wrote its file. core-api speaks to brin for a
+# guest, so it reads the key from the file the Studio already uses.
+EnvironmentFile=-/etc/smart-node/guest.env
+EnvironmentFile=-/etc/smart-node/studio-brin.env
 WorkingDirectory=$INSTALL_DIR
 ExecStartPre=$VENV_DIR/bin/python $INSTALL_DIR/seed-tools.py
 ExecStartPre=-$VENV_DIR/bin/python $INSTALL_DIR/seed-specialists.py
@@ -1135,6 +1148,7 @@ Environment=SN_CORE_EVENTS=http://127.0.0.1:$CORE_API_PORT/api/events
 # native callers (including this process itself) use 127.0.0.1.
 Environment=SN_CORE_API=http://127.0.0.1:$CORE_API_PORT
 Environment=SN_AVATAR_STATE_DIR=$AVATAR_STATE_DIR
+Environment=SN_MAIL_PROVISIONED_FILE=$MAIL_STATE_DIR/provisioned-accounts.env
 ExecStart=$VENV_DIR/bin/python $INSTALL_DIR/serve.py
 Restart=always
 RestartSec=5
@@ -1142,7 +1156,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=true
 ProtectHome=true
-ReadWritePaths=$LOG_DIR $SN_AGENTS_ROOT /srv/tools /srv/generated /srv/data/attachments $AVATAR_STATE_DIR
+ReadWritePaths=$LOG_DIR $SN_AGENTS_ROOT /srv/tools /srv/generated /srv/data/attachments $AVATAR_STATE_DIR $MAIL_STATE_DIR
 StandardOutput=append:$LOG_DIR/service.log
 StandardError=append:$LOG_DIR/service.log
 
@@ -1578,6 +1592,7 @@ EOF
 
 run_intent() {
     require_root
+    require_schema
     log "companion core-api -- start"
     require_stage B02
     log_init "$STAGE_ID"
@@ -1770,6 +1785,7 @@ lay_srv_skeleton() {
     install -d -m 0755 -o root -g "$SMART_NODE_GROUP" \
         /var/lib/smart-node/agents /var/lib/smart-node/agents/avatars
     install -d -m 0750 -o "$SERVICE_USER" -g "$SMART_NODE_GROUP" "$AVATAR_STATE_DIR"
+    install -d -m 0750 -o "$SERVICE_USER" -g "$SMART_NODE_GROUP" "$MAIL_STATE_DIR"
     if [[ -d "$SRV_SKELETON" ]]; then
         cp -a "$SRV_SKELETON/agents/_template/." "$SN_AGENT_TEMPLATE/" 2>/dev/null || true
         local f dest
@@ -2036,6 +2052,24 @@ register_gdrive_mcp() {
         --package-source /srv/integrations/packages \
         || log "WARN: gdrive mcp_servers registration returned non-zero (non-fatal)"
     log "gdrive mcp_servers row registered"
+    # An MCP server with no integrations row is invisible to the configurator and
+    # cannot be granted: the configurator sent agents to the sheet's web address
+    # instead (2026-12-21). The tools that write have rows of their own: a guest's turn is
+    # refused a single tool only by its row.
+    local tools_file; tools_file="$(mktemp)"
+    printf '%s' '[{"name":"gdrive","kind":"mcp","title":"Google Drive"},
+        {"name":"gdrive_upload_file","kind":"mcp","title":"Upload a file"},
+        {"name":"gdrive_sheet_write_range","kind":"mcp","title":"Write into a sheet"},
+        {"name":"gdrive_sheet_append_rows","kind":"mcp","title":"Add rows to a sheet"},
+        {"name":"gdrive_sheet_add_tab","kind":"mcp","title":"Add a tab to a sheet"}]' > "$tools_file"
+    sn_integration_register \
+        --slug gdrive --label "Google Drive" --purpose "Files and spreadsheets" --kind external \
+        --install-path /srv/integrations/gdrive --companion-slug core-api \
+        --description "Google Docs, Sheets and Drive files, read and written as the node's Google service account (key in secret google-cloud-service-account). It sees only files shared with the service account's address: Viewer to read, Editor to write; Google enforces it. Granting gdrive to an agent also hands it that key ref." \
+        --metadata '{"secret_ref":"google-cloud-service-account","mcp_server":"gdrive"}' \
+        --capabilities '["knowledge"]' --tools-json "$tools_file" \
+        || log "WARN: gdrive integration registration returned non-zero (non-fatal)"
+    rm -f "$tools_file"
 }
 
 # provision_mcp_autoinstall -- run `integration provision --all` to install
@@ -2086,6 +2120,8 @@ run_verify_checks() {
     verify_check "install dir $INSTALL_DIR exists" test -d "$INSTALL_DIR"
     verify_check "avatar state dir is owned by the core-api writer" bash -c \
         "[[ \$(stat -c '%a %U:%G' '$AVATAR_STATE_DIR' 2>/dev/null) == '750 $SERVICE_USER:$SMART_NODE_GROUP' ]]"
+    verify_check "mail state dir is owned by the core-api writer" bash -c \
+        "[[ \$(stat -c '%a %U:%G' '$MAIL_STATE_DIR' 2>/dev/null) == '750 $SERVICE_USER:$SMART_NODE_GROUP' ]]"
     # 4. vendored app present in the tree.
     verify_check "core-api main.py installed" test -f "$INSTALL_DIR/main.py"
     # 5. seed script present (ExecStartPre).
@@ -2385,6 +2421,7 @@ run_uninstall_mode() {
 run_contracts_only() {
     require_root
     log "companion core-api -- contracts only (v$STAGE_VERSION)"
+    require_schema
     # the roles change with the release even when core-api's own version does not
     lay_role_library
     ensure_proxy_auth_secret >/dev/null

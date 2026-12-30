@@ -22,7 +22,7 @@ set -euo pipefail
 STAGE_ID="flint"
 STAGE_VERSION="0.1.0"
 
-FLINT_VERSION="${SMART_NODE_FLINT_VERSION:-1.16.3}"
+FLINT_VERSION="${SMART_NODE_FLINT_VERSION:-1.16.4}"
 FLINT_REPO="https://github.com/dklymentiev/flint-agent"
 NODE_VERSION="${SMART_NODE_FLINT_NODE_VERSION:-22.23.3}"
 NODE_DIST="https://nodejs.org/dist/v$NODE_VERSION"

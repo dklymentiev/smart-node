@@ -70,6 +70,10 @@ class AgentUpdate(BaseModel):
     # this field pydantic dropped the Studio picker's PUT and every avatar was lost
     # "" or null clears it: the picker's Remove sends "".
     avatar: str | None = Field(default=None, max_length=512)
+    # May somebody who is not this agent's contact wake it (and with minimal trust)?
+    accepts_strangers: bool | None = None
+    # How many conversations it may work on at once, each in a wake of its own.
+    parallel_wakes: int | None = Field(default=None, ge=1, le=30)
     change_note: str | None = None
     # capability is NOT in AgentUpdate: it is immutable after creation.
     # Any PUT that includes capability is silently ignored at the route level.
@@ -101,6 +105,8 @@ class AgentRead(BaseModel):
     # (e.g. "crew/alex.webp"). Read by voice-ui for its picker and by the Studio
     # crew list; both already expected it on this model.
     avatar: str | None = None
+    accepts_strangers: bool = False
+    parallel_wakes: int = 1
     fs_read: list[str] = Field(default_factory=list)
     fs_write: list[str] = Field(default_factory=list)
     forbidden_fs: list[str] = Field(default_factory=list)

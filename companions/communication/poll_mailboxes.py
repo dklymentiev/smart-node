@@ -18,32 +18,20 @@ and `adapters` resolve as packages:  python poll_mailboxes.py
 """
 import os
 
-from common import db
+from common import db, mailcreds
 from common.config import LOG, get
 
 CREDS_FILE = get("AGENT_ACCOUNTS_FILE",
                  "/opt/smart-node/mail/agent-accounts.env")
+PROVISIONED_FILE = get("AGENT_PROVISIONED_FILE",
+                       "/var/lib/smart-node/mail/provisioned-accounts.env")
 
 
-def _cred_key(addr):
-    """The PW_ key the mail companion stored for an address (@ and . -> _)."""
-    return "PW_" + addr.replace("@", "_").replace(".", "_")
-
-
-def _load_passwords(path):
-    """Parse the generate-once creds file into {PW_key: password}."""
-    out = {}
-    try:
-        with open(path) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, val = line.split("=", 1)
-                out[key.strip()] = val.strip()
-    except FileNotFoundError:
-        LOG("email-multi", "creds file not found: %s" % path)
-    return out
+def _passwords():
+    """Every mailbox password this node holds: the installer's accounts file, and
+    the mailboxes the node made itself for its agents (core-api
+    lib/agent_mailbox.py). The node's own are the newer word."""
+    return {**mailcreds.load_passwords(CREDS_FILE), **mailcreds.load_passwords(PROVISIONED_FILE)}
 
 
 def _mailboxes():
@@ -78,12 +66,13 @@ def _poll_one(addr, password):
 
 
 def main():
-    passwords = _load_passwords(CREDS_FILE)
+    from adapters.email.transport import MailServerUnreachable
+    passwords = _passwords()
     mailboxes = _mailboxes()
     LOG("email-multi", "poll pass start -- %d mailbox(es)" % len(mailboxes))
     total = 0
     for addr in mailboxes:
-        pw = passwords.get(_cred_key(addr))
+        pw = passwords.get(mailcreds.cred_key(addr))
         if not pw:
             LOG("email-multi", "SKIP %s -- no password in %s" % (addr, CREDS_FILE))
             continue
@@ -91,6 +80,11 @@ def main():
             recorded = _poll_one(addr, pw)
             total += recorded
             LOG("email-multi", "%s -- %d new" % (addr, recorded))
+        except MailServerUnreachable as exc:
+            # Every mailbox is on this server. Each used to wait two minutes for
+            # it, and an install that restarted this unit waited for them all.
+            LOG("email-multi", "mail server does not answer, pass ends -- %s" % exc)
+            break
         except Exception as exc:  # one bad mailbox must not stop the rest
             LOG("email-multi", "ERROR %s -- %s" % (addr, exc))
     LOG("email-multi", "poll pass done -- %d new message(s) recorded" % total)

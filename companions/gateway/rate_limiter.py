@@ -4,8 +4,15 @@ Simple in-memory rate limiter for AI Gateway
 Two tiers:
 - Internal (Docker, localhost): high limits for service-to-service traffic
 - External: stricter limits for outside access
+
+An internal caller is keyed per conversation when the path names a session
+(/api/v1/sessions/<id>/...). Every guest web chat reaches the gateway from brin
+on one loopback address, so a bucket per IP made the whole room share one bucket:
+on the stress run 29% of replies were refused at 30 guests
+and 71% at 80. A runaway loop in one conversation is still limited, in its own bucket.
 """
 import os
+import re
 import time
 from collections import defaultdict
 import threading
@@ -15,8 +22,20 @@ INTERNAL_PREFIXES = tuple(p.strip() for p in os.getenv("RATE_LIMIT_INTERNAL_PREF
 
 EXTERNAL_RPM = int(os.getenv("RATE_LIMIT_RPM", "60"))
 EXTERNAL_BURST = int(os.getenv("RATE_LIMIT_BURST", "10"))
-INTERNAL_RPM = int(os.getenv("RATE_LIMIT_INTERNAL_RPM", "300"))
-INTERNAL_BURST = int(os.getenv("RATE_LIMIT_INTERNAL_BURST", "50"))
+# Sized for a room of about 50 guests arriving together: the unkeyed internal calls
+# of a full room (session create, list, info) come in a burst.
+INTERNAL_RPM = int(os.getenv("RATE_LIMIT_INTERNAL_RPM", "1200"))
+INTERNAL_BURST = int(os.getenv("RATE_LIMIT_INTERNAL_BURST", "200"))
+
+_SESSION_PATH = re.compile(r"^/api/v1/sessions/([^/]+)/")
+
+
+def bucket_key(ip: str, path: str) -> str:
+    """The bucket a request draws from: the IP, plus the session for an internal caller."""
+    m = _SESSION_PATH.match(path or "")
+    if m and ip.startswith(INTERNAL_PREFIXES) and m.group(1) != "v2":
+        return f"{ip}|session:{m.group(1)}"
+    return ip
 
 
 class RateLimiter:

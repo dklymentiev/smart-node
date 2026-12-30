@@ -15,6 +15,7 @@ from typing import Optional
 import httpx
 
 from models.inbox import IncomingMessage, InboxSaveResult, ContentKind
+from core.tls import TLS
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ class InboxService:
     async def _save_to_mesh(self, content: str, tags: list[str]) -> Optional[str]:
         """PUT to Mesh API to save document."""
         body = {"content": content, "tags": tags, "source": "omni-inbox"}
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(verify=TLS, timeout=30.0) as client:
             r = await client.put(f"{MESH_URL}/", json=body)
             r.raise_for_status()
             data = r.json()

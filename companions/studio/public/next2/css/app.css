@@ -467,12 +467,12 @@ a.ccard__btn { text-decoration: none; }
    that blanked it there made the line look frozen on the owner's machine. */
 .sn-think { display: inline-flex; align-items: baseline; gap: 8px; }
 .sn-think__label { font-weight: 500; }
-.sn-think__label.is-offline { background: none; color: var(--sn-danger, #e06c6c); }
 .sn-think__time { font-family: var(--sn-mono); font-size: 11px; color: var(--sn-ink-faint); }
 /* Step 2: elapsed "working N s" counter next to the thinking dots. */
 .sn-elapsed { margin-left: 8px; font-family: var(--sn-mono); font-size: 12px; color: var(--sn-ink-mute); opacity: .8; vertical-align: middle; }
-.sn-msg-err { color: var(--sn-danger, #e06c6c); font-size: 13px; }
-.sn-retry { margin-left: 8px; }
+.sn-failed { color: var(--sn-ink-mute); margin-right: 12px; }
+.sn-debug { margin-top: 6px; font-family: var(--sn-mono); font-size: 11px; color: var(--sn-ink-faint); overflow-wrap: anywhere; }
+.sn-retry { margin-top: 4px; }
 .sn-used { margin-top: 6px; font: 400 12px/1.4 var(--sn-font); color: var(--sn-ink-faint); }
 /* sent / read by under the person's message */
 .sn-read { display: block; margin: 4px 0 0 auto; padding: 0; border: none; background: transparent; color: var(--sn-ink-faint); line-height: 0; cursor: default; }
@@ -2262,6 +2262,7 @@ a.ccard__btn { text-decoration: none; }
 .agp-acts { display: flex; align-items: center; gap: 10px; margin: 12px 4px 0; flex-wrap: wrap; }
 .agp-find { margin-bottom: 10px; }
 .agp-fieldw { flex: 0 1 460px; min-width: 0; }
+.agp-linkf { display: grid; gap: 4px; font-size: 13px; color: var(--sn-ink-mute); }
 .agp-fieldw input, .agp-fieldw select { width: 100%; }
 .agp-thread { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px 14px 56px; background: var(--sn-surface-2); box-shadow: inset 0 1px 0 var(--sn-rule-2); }
 .agp-tmsg small { color: var(--sn-ink-mute); font-size: 12px; }
@@ -2326,10 +2327,31 @@ a.ccard__btn { text-decoration: none; }
   .snobj__more { padding: 6px 12px; color: var(--sn-ink-faint); }
   .snobj__frame { width: 100%; background: var(--sn-inset); }
   .snobj__frame iframe { width: 100%; height: 100%; border: 0; display: block; }
-  .snobj__video, .snobj__img { display: block; width: 100%; max-height: 480px; object-fit: contain; background: var(--sn-inset); }
-  /* a picture in a chat is a picture, not a banner: portrait size (owner, 2026-12-01) */
-  .snobj:has(> .snobj__img), .snobj:has(.snobj__img) { max-width: 300px; }
-  .snobj__img { max-height: 360px; object-fit: cover; }
+  .snobj__video { display: block; width: 100%; max-height: 480px; object-fit: contain; background: var(--sn-inset); }
+  /* A picture keeps its own shape: the card shrinks to the picture, a wide one
+     is shown wide (up to 560px), a tall one is held by its height (420px), never
+     cropped (owner, 2026-12-17; replaces the fixed 300px portrait box). */
+  .snobj--image { width: fit-content; max-width: min(100%, 560px); padding: 0; border-radius: var(--sn-r-lg); background: var(--sn-inset); box-shadow: var(--sn-shadow-s); }
+  .snobj__imglink { display: block; line-height: 0; cursor: zoom-in; }
+  .snobj__img { display: block; width: auto; height: auto; max-width: 100%; max-height: 420px; min-width: 120px; min-height: 80px; object-fit: contain; transition: opacity var(--sn-t-fast) var(--sn-ease-out); }
+  .snobj__imglink:hover .snobj__img { opacity: .92; }
+  .snobj--image { position: relative; }
+  /* download on the picture, drawn like a message's Copy button; shown on
+     hover, always on a touch screen where there is no hover */
+  .snobj__dl { position: absolute; top: 8px; right: 8px; width: 30px; height: 30px; display: grid; place-items: center; border-radius: var(--sn-r-sm); background: rgba(0,0,0,.55); color: #fff; opacity: 0; transition: opacity var(--sn-t-fast) var(--sn-ease-out); }
+  .snobj--image:hover .snobj__dl, .snobj__dl:focus-visible { opacity: 1; }
+  .snobj__dl:hover { background: rgba(0,0,0,.75); }
+  @media (hover: none) { .snobj__dl { opacity: 1; } }
+  /* the picture viewer: the page dimmed as under every modal, the picture as
+     large as the window allows, its title and buttons on a bar above it */
+  .snlb { position: fixed; inset: 0; z-index: 300; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--sn-sp-3); padding: var(--sn-sp-6); background: rgba(0,0,0,.82); cursor: zoom-out; }
+  .snlb__bar { display: flex; align-items: center; gap: var(--sn-sp-2); width: min(100%, 1200px); color: #fff; cursor: default; }
+  .snlb__title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .snlb__btn { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border: 0; border-radius: var(--sn-r-sm); background: rgba(255,255,255,.12); color: #fff; cursor: pointer; }
+  .snlb__btn:hover { background: rgba(255,255,255,.24); }
+  .snlb__img { display: block; max-width: min(100%, 1200px); max-height: calc(100dvh - 120px); object-fit: contain; border-radius: var(--sn-r-md); box-shadow: var(--sn-shadow); cursor: default; }
+  /* the caption must not widen the card past the picture */
+  .snobj__caption { contain: inline-size; padding: 8px 12px; border-top: 1px solid var(--sn-rule); background: var(--sn-surface); color: var(--sn-ink-mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .snobj__link { display: block; padding: 10px 12px; color: var(--sn-link); word-break: break-all; }
   .snobj--ref { border: 0; background: none; }
 

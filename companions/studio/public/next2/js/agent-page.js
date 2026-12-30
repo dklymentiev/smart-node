@@ -7,8 +7,8 @@
 //  - Settings: avatar, name, role, model, which memory.
 // What it is doing now is one line under its name. Everything that is for
 // finding out why (its queue, tasks, messages with colleagues, the event log,
-// adding a channel, the services it may use, the node's rules, its tools) is on a Debug tab that
-// DEBUG hides.
+// adding a channel, the services it may use, the node's rules, its tools) is on a Debug tab, shown
+// while the node's debug mode is on (Settings).
 // Chats with the agent are in the chat list and the chat's side card. Built
 // from the kit's page grammar (ui/components.css: sn-page, sn-section,
 // sn-group, sn-row, sn-tiles, sn-empty), as the mockup the owner approved
@@ -17,10 +17,11 @@
 (() => {
   const root = document.getElementById('agentPage');
   if (!root || typeof openAgentPage !== 'function') return;
-  const DEBUG = true;   // false hides the Debug tab and its address
-  const TABS = [['channels', 'Channels'], ['knowledge', 'Knowledge'], ['memory', 'Memory'], ['settings', 'Settings']].concat(DEBUG ? [['debug', 'Debug']] : []);
+  const TABS = [['channels', 'Channels'], ['knowledge', 'Knowledge'], ['memory', 'Memory'], ['settings', 'Settings']];
+  window.snDebugKnown = (on) => { if (on && !TABS.some(([id]) => id === 'debug')) TABS.push(['debug', 'Debug']); };
+  window.snDebugKnown(meIdentity.debug);
   // earlier tab names, still in links and old addresses
-  const dbg = DEBUG ? 'debug' : 'channels';
+  const dbg = 'debug';   // falls back to Channels while there is no such tab
   const OLD = { knows: 'knowledge', access: 'channels', setup: 'settings', overview: dbg, mail: dbg, chats: dbg, activity: dbg, tasks: dbg };
   const S = { slug: null, tab: 'channels', open: null, memQ: '', forgetAll: false, chAdd: false };
   let D = {};       // what was read for the agent on screen
@@ -71,16 +72,16 @@
   }
   async function loadDetails(slug) {
     const p = `/api/agents/${enc(slug)}`, none = (k) => () => ({ [k]: [] });
-    const [agent, know, kinds, mem, pol, grants, tools, integ, chans, models, tasks] = await Promise.all([api(p).catch(() => ({})),
+    const [agent, know, kinds, mem, pol, grants, tools, integ, chans, models, links, tasks] = await Promise.all([api(p).catch(() => ({})),
       api(`${p}/knowledge`).catch(none('knowledge')), api('/api/knowledge/kinds').catch(none('kinds')),
       api(`${p}/remembers`).catch((e) => ({ items: [], error: e.message })), api(`${p}/policies`).catch(none('policies')),
       api(`${p}/grants`).catch(() => ({ grants: {} })), api(`${p}/tools`).catch(none('tools')),
       api('/api/integrations').catch(none('integrations')), api(`${p}/channels`).catch(none('channels')),
-      api('/api/models').catch(none('models')),
+      api('/api/models').catch(none('models')), api(`/api/guest-links?agent=${enc(slug)}`).catch(() => null),
       installed('tracking') ? api(`/api/tasks?assignee=${enc(slug)}&status=open`).catch(none('tasks')) : { tasks: [] }]);
     if (slug !== S.slug) return;
     Object.assign(D, { agent, know: know.knowledge || [], kinds: kinds.kinds || [], mem, pol: pol.policies || [], grants: grants.grants || {},
-      tools: tools.tools || [], integ: integ.integrations || [], chans: chans.channels || [], models: models.models || [],
+      tools: tools.tools || [], integ: integ.integrations || [], chans: chans.channels || [], models: models.models || [], links,
       tasks: tasks.tasks || tasks.items || [], details: true });
   }
 
@@ -195,11 +196,34 @@
   const CHANNEL_NEEDS = { voice: 'voice' }, NEEDS_NAME = { communication: 'Communication', voice: 'Voice' };
   const ADDRESS = { email: 'name@example.com', telegram: '@your_bot', slack: 'Slack channel ID', webchat: 'Site address' };
   const noAddress = (c) => c.channel_slug === 'voice';
+  // may somebody who is not its contact wake it; such a turn has no shell, files or
+  // administration, whatever the agent was granted (sn_core.message_trust)
+  const strangers = () => { const on = !!(D.agent || {}).accepts_strangers; return sec('Who can write', group([row({ tag: 'label', title: 'Accepts strangers',
+    sub: on ? 'Anybody can write, with guest rights only' : 'Only its contacts can write',
+    end: `<span class="sn-switch"><input type="checkbox" role="switch" ${on ? 'checked' : ''} data-strangers></span>` })])); };
+  // Guest links: whoever opens one gets a chat of their own with this agent. The address
+  // is shown once; the node keeps only its digest
+  function guestLinks() {
+    if (!(D.agent || {}).accepts_strangers || !D.links) return '';
+    if (!D.links.door) return sec('Guest links', group([row({ title: 'Share this agent by a link', sub: 'Needs the Guest links module' })]));
+    const live = D.links.links.filter((l) => l.open);
+    const made = S.linkMade ? `<div class="agp-form"><label class="sn-field"><input id="agpLinkUrl" readonly value="${esc(S.linkMade)}" aria-label="The new link"></label>`
+      + `<p class="agp-note">Copy it now: it is not shown again.</p><div class="agp-acts"><button class="sn-btn sn-btn--primary" data-linkcopy>Copy link</button><button class="sn-btn sn-btn--ghost" data-linkdone>Done</button></div></div>` : '';
+    const rows = live.length ? group(live.map((l) => row({ title: l.name, wrap: true,
+      sub: S.linkOff === l.id ? 'Its guests will not be able to write any more' : `${l.guests} of ${l.max_guests} guests. ${l.messages_today} of ${l.messages_per_day} messages today. Until ${whenFull(l.expires_at)}`,
+      end: S.linkOff === l.id ? `<button class="sn-btn sn-btn--ghost" data-linkkeep>Cancel</button><button class="sn-btn sn-btn--danger" data-linkoff="${l.id}">Switch off</button>`
+        : `<button class="sn-btn sn-btn--ghost" data-linkask="${l.id}">Switch off</button>` }))) : made || S.linkNew ? '' : empty('No links. Whoever opens a link gets a chat of their own with this agent.');
+    const field = (id, label, value, max) => `<label class="agp-linkf"><span>${label}</span><span class="sn-field"><input id="${id}" required ${max ? `type="number" min="1" max="${max}" inputmode="numeric"` : 'maxlength="80"'} value="${value}"></span></label>`;
+    const form = S.linkNew ? `<div class="agp-form">${field('agpLinkName', 'What it is for', '')}${field('agpLinkDays', 'Days it works', 7, 365)}${field('agpLinkGuests', 'Guests at most', 30, 5000)}${field('agpLinkMsgs', 'Messages a day, all guests together', 500, 100000)}</div>` : '';
+    const acts = made ? '' : `<div class="agp-acts">${S.linkNew ? '<button class="sn-btn sn-btn--primary" data-linkmake>Create link</button><button class="sn-btn sn-btn--ghost" data-linkcancel>Cancel</button>' : '<button class="sn-btn sn-btn--ghost" data-linknew>Create guest link</button>'}</div>`;
+    return sec('Guest links', rows + made + form + acts);
+  }
   const connected = () => D.chans.filter((c) => c.bound && (c.instance_ref || noAddress(c)));
   function channels() {
     return sec('Channels', group([row({ title: 'Studio', sub: 'Chats on this node. Always on' })].concat(connected().map((c) => row({ tag: 'label',
       title: c.channel_label, sub: c.instance_ref || 'On',
-      end: `<span class="sn-switch"><input type="checkbox" role="switch" ${c.enabled ? 'checked' : ''} data-chan="${esc(c.channel_slug)}" data-ref="${esc(c.instance_ref || '')}"></span>` })))));
+      end: `<span class="sn-switch"><input type="checkbox" role="switch" ${c.enabled ? 'checked' : ''} data-chan="${esc(c.channel_slug)}" data-ref="${esc(c.instance_ref || '')}"></span>` })))))
+      + strangers() + guestLinks();
   }
   // Add channel opens the rest of the catalogue: what can be connected gets an
   // address and Connect, the others say why not. On Debug until a connect has
@@ -366,7 +390,7 @@
     if (!slug) return;
     closePop();
     const tab = OLD[opts.tab] || opts.tab || 'channels';
-    if (slug !== S.slug) { D = {}; Object.assign(S, { open: null, memQ: '', memAll: false, histAll: false, toolsAll: false, rules: false, adding: false, chAdd: false, full: false }); }
+    if (slug !== S.slug) { D = {}; Object.assign(S, { open: null, memQ: '', memAll: false, histAll: false, toolsAll: false, rules: false, adding: false, chAdd: false, full: false, linkNew: false, linkMade: null, linkOff: null }); }
     S.slug = slug; S.tab = TABS.some(([id]) => id === tab) ? tab : 'channels';
     setView('agent');
     if (!opts.noHistory) history.pushState({}, '', '/agents/' + enc(slug) + '/' + S.tab);
@@ -405,6 +429,22 @@
     if (rl) {
       const r = await fetch(`/api/desks/${enc(rl.dataset.reload)}/reload`, { method: 'POST', headers: { Accept: 'application/json' } }).catch(() => null);
       return toast(r && r.ok ? 'Session reloaded' : 'Reload failed');
+    }
+    if (x.closest('[data-linknew]')) { S.linkNew = true; paint(); document.getElementById('agpLinkName').focus(); return; }
+    if (x.closest('[data-linkcancel]')) { S.linkNew = false; return paint(); }
+    if (x.closest('[data-linkdone]')) { S.linkMade = null; return paint(); }
+    if (x.closest('[data-linkcopy]')) { try { await navigator.clipboard.writeText(S.linkMade); toast('Copied'); } catch { toast('Select the link and copy it'); } return; }
+    if (x.closest('[data-linkask]')) { S.linkOff = Number(x.closest('[data-linkask]').dataset.linkask); return paint(); }
+    if (x.closest('[data-linkkeep]')) { S.linkOff = null; return paint(); }
+    if (x.closest('[data-linkoff]')) { const id = S.linkOff; S.linkOff = null;
+      return write(async () => { const r = await api(`/api/guest-links/${id}`, { method: 'DELETE' });
+        if (r.stopped < r.running) toast(`The link is off. ${r.running - r.stopped} answers could not be stopped`); }); }
+    if (x.closest('[data-linkmake]')) {
+      const v = (id) => document.getElementById(id).value.trim(), name = v('agpLinkName');
+      for (const id of ['agpLinkName', 'agpLinkDays', 'agpLinkGuests', 'agpLinkMsgs']) if (!document.getElementById(id).reportValidity()) return;
+      return write(async () => { const r = await api('/api/guest-links', { method: 'POST', body: JSON.stringify({ agent: S.slug, name,
+        days: Number(v('agpLinkDays')), max_guests: Number(v('agpLinkGuests')), messages_per_day: Number(v('agpLinkMsgs')) }) });
+        S.linkMade = r.url; S.linkNew = false; });
     }
     const cs = x.closest('[data-copysess]');
     if (cs) { try { await navigator.clipboard.writeText(cs.dataset.copysess); toast('Copied'); } catch {} return; }
@@ -461,6 +501,7 @@
       if (el.checked) g[el.dataset.grant] = 'rw-'; else delete g[el.dataset.grant];
       return write((p) => api(`${p}/grants`, { method: 'PUT', body: JSON.stringify({ grants: g }) }));
     }
+    if (el.matches('[data-strangers]')) return write((p) => api(p, { method: 'PUT', body: JSON.stringify({ accepts_strangers: el.checked }) }));
     if (el.matches('[data-chan]')) return write((p) => api(`${p}/channels/${enc(el.dataset.chan)}`, { method: 'PUT',
       body: JSON.stringify({ enabled: el.checked, instance_ref: el.dataset.ref || null }) }));
     if (el.id === 'agpKnFile' && el.files[0]) {

@@ -42,12 +42,12 @@ work_block="$(awk '/^async function loadDeskWork\(\) \{/,/^}/' "$APP")"
 
 expect 'grep -qF "const NODE_UNAVAILABLE_MS = 5000;" "$APP" && grep -qF "turn.sawNodeUnavailable = true" <<< "$work_block"' \
   "failed liveness polls become a node-unavailable state within five seconds"
-expect 'grep -qF "turn.nodeUnavailableSince" <<< "$paint_block" && grep -qF "node-unavailable" "$APP" && grep -qF "No sign of life since" "$APP"' \
-  "the pending reply says the node is not answering, then names the last sign of life"
-expect 'grep -qF "_nodeUnavailableSince ? false" "$APP" && grep -qF ".sn-think__label.is-offline" "$CSS"' \
-  "an unavailable node is neither marked working nor painted as live activity"
-expect 'grep -qF "turn.sawNodeUnavailable" <<< "$await_block" && grep -qF "lost: true" <<< "$await_block" && grep -qF "lost when the node restarted" "$APP"' \
-  "the first successful check after recovery settles an orphaned turn as lost"
+expect 'grep -qF "turn.nodeUnavailableSince" <<< "$paint_block" && grep -qF "node-unavailable" "$APP" && grep -qF "LONGER_WHY[l]) return LONGER + (meIdentity.debug ?" "$APP"' \
+  "the pending reply is a calm wait, and names the silent node only in debug mode"
+expect 'grep -qF "_nodeUnavailableSince ? false" "$APP" && ! grep -qF "is-offline" "$CSS" "$APP"' \
+  "an unavailable node is not marked working, and is not painted red"
+expect 'grep -qF "turn.sawNodeUnavailable" <<< "$await_block" && grep -qF "lost: true" <<< "$await_block" && grep -qE "got[.]lost[)] return .*NO_ANSWER" "$APP"' \
+  "the first successful check after recovery offers to try an orphaned turn again"
 expect '[[ "$(grep -cF "postChat(deskId, text, ag, turn)" <<< "$run_block")" -eq 1 ]]' \
   "a failed request is never posted a second time blindly"
 

@@ -28,7 +28,7 @@ test('an agent read passes ?body=true through to core-api', async () => {
   const child = spawn(process.execPath, [serverJs], {
     env: { ...process.env, PORT: String(studioPort), HOST: '127.0.0.1',
       AUTHUM_AUTH_URL: 'https://auth.example.com', CORE_API_URL: `http://127.0.0.1:${corePort}`,
-      BRIN_URL: 'http://127.0.0.1:1', BRIN_API_KEY: 'test-key',
+      BRIN_URL: 'http://127.0.0.1:1', BRIN_API_KEY: 'test-key', SN_PROXY_AUTH_SECRET: 'edge',
       DOCI_URL: 'http://127.0.0.1:1', SN_AVATAR_STATE_DIR: avatars },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -41,7 +41,7 @@ test('an agent read passes ?body=true through to core-api', async () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(ready, `Studio started: ${stderr}`);
-    const get = (q) => fetch(`http://127.0.0.1:${studioPort}/api/agents/max${q}`, { headers: { 'Remote-User': 'alice' } }).then((r) => r.json());
+    const get = (q) => fetch(`http://127.0.0.1:${studioPort}/api/agents/max${q}`, { headers: { 'X-SN-Proxy-Auth': 'edge', 'Remote-User': 'alice' } }).then((r) => r.json());
     assert.equal((await get('?body=true')).body_md, '# Max');
     assert.equal((await get('')).body_md, null);
     assert.deepEqual(seen, ['/api/agents/max?body=true', '/api/agents/max']);

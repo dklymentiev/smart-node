@@ -58,12 +58,12 @@ test('an @name in a message opens the agent\'s menu', () => {
 test('a silent outcome is not drawn as "did not reply" (D2)', () => {
   const i = app.indexOf("if (outcome.kind === 'ok' && outcome.silent)");
   assert.ok(i > 0, 'renderOutcome takes a silence first');
-  assert.ok(i < app.indexOf("return failedReply(el, 'The agent did not reply.')"));
+  assert.ok(i < app.indexOf('if (!html.trim()) return drawFailure(el, NO_ANSWER)'));
 });
 
 
 test('D7: a quick answer takes its silence from the stored row', () => {
-  const at = app.indexOf("return { kind: 'ok', content: data.content, specialist: data.specialist");
+  const at = app.indexOf("return { kind: 'ok', content: (_s0 && _s0.content) || data.content, specialist: data.specialist");
   assert.ok(at > 0);
   assert.match(app.slice(at - 400, at), /replyFor\(_m0, turn\)/, 'the sync answer is matched to its stored row first');
 });

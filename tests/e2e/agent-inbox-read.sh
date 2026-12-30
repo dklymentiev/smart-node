@@ -34,6 +34,7 @@
 #      blocked outbound attempt remains visible for diagnosis
 #   7. the owner seat still sees the refused letter (it is evidence to release)
 #   8. dismiss and reply on the refused letter answer 404 from the agent's seat
+#   9. a turn for a stranger reads none of this mail, by the default read or by thread_id
 #
 # Exit 0 = pass, 1 = fail. Node-local, run as root. Leaves no rows behind.
 # Usage: tests/e2e/agent-inbox-read.sh
@@ -114,7 +115,8 @@ echo "[e2e] seeded 23 rows, waiting #$WAIT_ID, refused #$BLK_ID"
 # As the agent: the socket, from its own user.
 api(){ sudo -n -u "$OSU" curl -s --unix-socket "$SOCK" -H "Remote-User: $AGENT" -H 'Content-Type: application/json' "$@"; }
 code(){ sudo -n -u "$OSU" curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H "Remote-User: $AGENT" -H 'Content-Type: application/json' "$@"; }
-tool(){ sudo -n -u "$OSU" env SN_AGENT_SLUG="$AGENT" SN_CORE_API_SOCKET="$SOCK" "$VENV_PY" -c "
+# The gateway tells the tool whose request the turn serves; "full" is the node's own work, which reads the inbox.
+tool(){ sudo -n -u "$OSU" env SN_AGENT_SLUG="$AGENT" SN_CORE_API_SOCKET="$SOCK" SN_MESSAGE_ORIGIN_TRUST="${TRUST:-full}" "$VENV_PY" -c "
 import asyncio, sys, importlib.util
 spec = importlib.util.spec_from_file_location('mcp_messaging', '$MCP_PY')
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -136,6 +138,7 @@ chk "$r" "3. default read ${#DEFAULT} chars < full window ${#FULL} chars"
 THREAD=$(tool "<wait-$RUN@e2e>")
 r=0; grep -q "EARLIER-IN-THREAD-$RUN" <<<"$THREAD" && grep -q "WAITING-$RUN" <<<"$THREAD" && r=1
 chk "$r" "4. the waiting message's thread is readable by thread_id (${#THREAD} chars)"
+STRANGE="$(TRUST=minimal tool)$(TRUST=minimal tool "<wait-$RUN@e2e>")"
 fold=$(grep -o "OLD-[0-9]*-$RUN" <<<"$FULL" | sort -u | wc -l)
 r=0; [ "$fold" -eq 20 ] && r=1
 chk "$r" "5. the full window still has the 20 handled rows (found $fold)"
@@ -155,5 +158,7 @@ od=$(code -X POST "http://localhost/api/messages/dismiss" -d "{\"message_id\": $
 or=$(code -X POST "http://localhost/api/messages/reply" -d "{\"to_message_id\": $AUTHOR_ID, \"body\": \"e2e must not be sent\"}")
 r=0; [ "$dc" = 404 ] && [ "$rc" = 404 ] && [ "$od" = 404 ] && [ "$or" = 404 ] && r=1
 chk "$r" "8. dismiss/reply on blocked inbound ($dc/$rc) and own outbound ($od/$or) are 404"
+r=0; [ -n "$STRANGE" ] && ! grep -q "$RUN please\|EARLIER-IN-THREAD\|OLD-" <<<"$STRANGE" && r=1
+chk "$r" "9. a turn for a stranger reads none of the agent's mail (${#STRANGE} chars)"
 [ "$fail" = 0 ] && echo "[e2e] PASS" || echo "[e2e] FAIL"
 exit "$fail"

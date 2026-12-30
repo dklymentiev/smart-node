@@ -1,6 +1,7 @@
 """
 Google Gemini API Provider
 """
+import base64
 import json
 from typing import List, AsyncIterator
 from models import Message
@@ -19,6 +20,76 @@ def _text_of(content) -> str:
     if isinstance(content, list):
         return " ".join(b.get("text", "") for b in content if isinstance(b, dict)).strip()
     return str(content)
+
+
+def _parse_data_url(url: str) -> tuple[str, bytes] | None:
+    """`data:<mime>;base64,<payload>` -> (mime, bytes). None on anything else.
+
+    Gemini expects inlineData parts as `{mimeType, data}` with raw base64 in
+    `data`; the dispatcher gives us the OpenAI data-URL shape, so the two meet
+    here. Anything that is not a base64 data URL is rejected: an http(s) URL is
+    not something Gemini fetches on our behalf, so we would otherwise send it a
+    payload it cannot read.
+    """
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return None
+    try:
+        header, payload = url.split(",", 1)
+    except ValueError:
+        return None
+    if ";base64" not in header:
+        return None
+    mime = header[len("data:"):].split(";", 1)[0].strip() or "application/octet-stream"
+    try:
+        return mime, base64.b64decode(payload, validate=False)
+    except (ValueError, TypeError):
+        return None
+
+
+def _user_parts(content) -> list:
+    """OpenAI-shape user content -> Gemini parts.
+
+    Strings become a single text part; a list of {type: "text"|"image_url"}
+    blocks (what the dispatcher sends for a multimodal gemini turn) becomes
+    an alternation of text and inlineData parts. An image_url we cannot parse
+    is kept as a text note rather than silently dropped, so the model can see
+    that something was attached and could not be inlined.
+    """
+    if isinstance(content, str):
+        return [{"text": content}]
+    if not isinstance(content, list):
+        return [{"text": _text_of(content)}]
+    parts: list = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            text = block.get("text") or ""
+            if text:
+                parts.append({"text": text})
+            continue
+        if btype == "image_url":
+            url = (block.get("image_url") or {}).get("url") or ""
+            parsed = _parse_data_url(url)
+            if parsed is None:
+                parts.append({"text": "[Attachment could not be inlined for Gemini.]"})
+                continue
+            mime, data = parsed
+            parts.append({
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": base64.b64encode(data).decode("ascii"),
+                },
+            })
+            continue
+        # Unknown block kind: keep any text we can read off it rather than drop.
+        text = block.get("text")
+        if text:
+            parts.append({"text": text})
+    if not parts:
+        parts.append({"text": ""})
+    return parts
 
 
 def _function_declarations(tools) -> list:
@@ -164,7 +235,7 @@ class GeminiProvider(BaseProvider):
                 else:
                     contents.append({"role": "user", "parts": [part]})
             else:
-                contents.append({"role": "user", "parts": [{"text": text}]})
+                contents.append({"role": "user", "parts": _user_parts(msg.content)})
         return contents
 
     async def chat(self, messages: List[Message], model: str = None,

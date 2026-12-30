@@ -848,10 +848,10 @@ function get_recent_files(string $basePath, int $limit = 20): array {
         if ($hidden) continue;
 
         // Skip auto-generated report directories that flood recent list
-        $skipPrefixes = ['top-monitor/reports/', 'top-monitor/archive/'];
+        // (env DOCI_RECENT_SKIP="reports/daily,archive", empty by default)
         $skip = false;
-        foreach ($skipPrefixes as $prefix) {
-            if (strncmp($relativePath, $prefix, strlen($prefix)) === 0) {
+        foreach (array_filter(array_map('trim', explode(',', getenv('DOCI_RECENT_SKIP') ?: ''))) as $folder) {
+            if (str_starts_with($relativePath, rtrim($folder, '/') . '/')) {
                 $skip = true;
                 break;
             }

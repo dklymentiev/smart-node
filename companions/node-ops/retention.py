@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prune the per-wake agent logs, and MEASURE what nothing prunes.
+"""Prune the per-wake agent logs and Flint's old conversation folders, and MEASURE what nothing prunes.
 
 Two jobs, deliberately in one place, because the second is what stops the first
 from being needed again in silence.
@@ -25,11 +25,14 @@ and it is tracked separately. This script only ever READS that table.
 """
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
 
 AGENTS_ROOT = os.environ.get("SN_AGENTS_ROOT", "/srv/agents")
+HOMES_ROOT = os.environ.get("SN_AGENT_HOMES", "/var/lib/smart-node/agents")
 RETENTION_DAYS = float(os.environ.get("SN_LOG_RETENTION_DAYS", "30"))
 DRY_RUN = os.environ.get("SN_RETENTION_DRY_RUN", "0") == "1"
 CORE_SOCKET = os.environ.get("CORE_API_UDS", "/run/smart-node/api/core-api.sock")
@@ -84,6 +87,35 @@ def prune_agent_logs():
     return removed, kept, per_agent
 
 
+def prune_flint_conversations():
+    """Delete Flint's state folder of a conversation nobody has used within the window
+    (gateway, _own_memory_env: one per conversation, about 0.5 MB). The conversation
+    itself is in the node's messages. Nothing else in the agent's home is touched."""
+    cutoff = time.time() - RETENTION_DAYS * 86400
+    removed = kept = 0
+    for user in sorted(os.listdir(HOMES_ROOT)) if os.path.isdir(HOMES_ROOT) else []:
+        base = os.path.join(HOMES_ROOT, user, ".flint", "conversations")
+        # the agent owns this tree and we are root: never through a symlink of its making
+        if not os.path.isdir(base) or os.path.realpath(base) != os.path.join(os.path.realpath(HOMES_ROOT), user, ".flint", "conversations"):
+            continue
+        for name in os.listdir(base):
+            path = os.path.join(base, name)
+            if not re.fullmatch(r"[0-9a-f]{32}", name) or os.path.islink(path) or not os.path.isdir(path):
+                continue
+            try:
+                used = max([os.lstat(path).st_mtime] + [os.lstat(os.path.join(d, f)).st_mtime
+                                                        for d, _, files in os.walk(path) for f in files])
+                if used >= cutoff:
+                    kept += 1
+                    continue
+                if not DRY_RUN:
+                    shutil.rmtree(path)
+                removed += 1
+            except OSError as e:   # in use right now, or already gone
+                print("retention: could not handle %s: %s" % (path, e))
+    return removed, kept
+
+
 def measure_journal():
     """Rows, size and rows/day for sn_core.events. READ ONLY."""
     out = psql("SELECT count(*), pg_total_relation_size('sn_core.events'), "
@@ -112,12 +144,15 @@ def emit(payload):
 
 def main():
     removed, kept, per_agent = prune_agent_logs()
+    conv_removed, conv_kept = prune_flint_conversations()
     journal = measure_journal()
     payload = {
         "log_retention_days": RETENTION_DAYS,
         "logs_removed": removed,
         "logs_kept": kept,
         "per_agent": per_agent,
+        "flint_conversations_removed": conv_removed,
+        "flint_conversations_kept": conv_kept,
         "journal": journal,
         "dry_run": DRY_RUN,
     }
@@ -127,6 +162,7 @@ def main():
     print("retention: %s%d wake log(s) removed, %d kept (window %.0fd)%s"
           % ("[DRY RUN] " if DRY_RUN else "", removed, kept, RETENTION_DAYS,
              "".join("; %s=%d" % (s, v["kept"]) for s, v in noisiest)))
+    print("retention: %d Flint conversation folder(s) removed, %d kept" % (conv_removed, conv_kept))
     if journal["rows"] is not None:
         print("retention: journal %d rows, %.1f MB, %d in the last 24h "
               "(append-only -- measured, never trimmed)"

@@ -90,10 +90,14 @@ def issue_onetime_signin(username: str) -> str:
     tmp = ONETIME_FILE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(rec, f)
-    # 0664: Authum's PHP runs as www-data (uid 82), the folder's owner but not in the
-    # smart-node group; on the host the parent is 0750 root:smart-node, so "other" still
-    # means nobody outside the node's group. Only a hash, gone in five minutes.
-    os.chmod(tmp, 0o664)
+    # 0644: Authum's PHP runs as www-data (uid 82), the folder's owner but not in the
+    # smart-node group, so it reads through "other"; on the host the parent is 0750
+    # root:smart-node, so "other" still means nobody outside the node's group. Authum only
+    # reads the file and removes it, and removal is a write on the folder, not the file:
+    # no one needs to write it after us. It was 0664, and the permissions stage of the next
+    # install refused the node for a group-writable path it did not know (node
+    # update, 2026-12-21). Only a hash, gone in five minutes.
+    os.chmod(tmp, 0o644)
     os.replace(tmp, ONETIME_FILE)
     return token
 

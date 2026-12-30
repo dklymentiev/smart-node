@@ -18,6 +18,9 @@ COMPONENT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(COMPONENT))
 
 DELIVERY = COMPONENT.parent / "brin" / "core" / "attachment_delivery.py"
+# attachment_delivery imports brin's own package (core.service_proof): brin's root goes on the
+# path AFTER this component's, so it cannot shadow a module of communication.
+sys.path.append(str(COMPONENT.parent / "brin"))
 
 
 def _delivery():

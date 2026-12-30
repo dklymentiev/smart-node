@@ -37,18 +37,25 @@
       ['Agents', n.paused
         ? '<span class="st-pill st-pill--warn">paused</span> since ' + when(n.paused_changed_at) + ' <a href="/limits/">Resume on Limits</a>'
         : '<span class="st-pill">running</span> <a href="/limits/">Pause all on Limits</a>']
-    ].concat(n.mail ? [['Daily digest', '<button type="button" class="switch" id="stDigest" role="switch" aria-label="Daily digest by e-mail" aria-checked="' + !!n.daily_digest + '"><span class="knob"></span></button>'
+    ].concat([['Debug mode', '<button type="button" class="switch" id="stDebug" role="switch" aria-label="Debug mode" aria-checked="' + !!n.debug + '"><span class="knob"></span></button>'
+      + ' <span class="st-mute">Shows administrators why an answer was late or did not come. For the whole node.</span>']],
+      n.mail ? [['Daily digest', '<button type="button" class="switch" id="stDigest" role="switch" aria-label="Daily digest by e-mail" aria-checked="' + !!n.daily_digest + '"><span class="knob"></span></button>'
       + ' <span class="st-mute">An e-mail each morning with what went wrong the day before.</span>']] : [])));
-    var dg = document.getElementById('stDigest');
+    toggle('stDebug', '/api/node/debug');
+    toggle('stDigest', '/api/node/digest');
+  }).catch(function (e) { failed('stNode', e); });
+
+  function toggle(id, route) {
+    var dg = document.getElementById(id);
     if (dg) dg.addEventListener('click', function () {
       var on = dg.getAttribute('aria-checked') !== 'true';
       dg.disabled = true;
-      fetch('/api/node/digest', { method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on: on }) })
+      fetch(route, { method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on: on }) })
         .then(function (r) { if (!r.ok) throw new Error('http ' + r.status); dg.setAttribute('aria-checked', String(on)); })
         .catch(function (e) { window.snTell('Not saved', e.message); })
         .then(function () { dg.disabled = false; });
     });
-  }).catch(function (e) { failed('stNode', e); });
+  }
 
   get('/api/policies').then(function (d) {
     var by = {};

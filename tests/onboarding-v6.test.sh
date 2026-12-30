@@ -17,7 +17,7 @@ check() {
 contains() { grep -qF -- "$1" <<< "$2"; }
 lacks() { ! contains "$@"; }
 brief_hash="$(read_src companions/srv-skeleton/agents/_specialists/configurator.md | sha256sum | cut -d ' ' -f 1)"
-check "canonical brief equals reviewed v6 plus process-building and business-or-personal and the role library, with the app named Studio, neutral pronouns and no internal product names" test "$brief_hash" = 0c562b155b1f1ef7a1cf3ecb18b18f63dadc1cda8101be857fca5256b1e51b6c
+check "canonical brief equals reviewed v6 plus process-building and business-or-personal and the role library, with the app named Studio, neutral pronouns and no internal product names" test "$brief_hash" = b379af3fa0d77412097234bb6c84404150e4d3a6bda053a801e09cf29508900c
 catalogue="$(read_src node-versioning/capabilities.md)"
 check "stale contacts claim absent" lacks "no primitive in the release yet" "$catalogue"
 check "contacts grant call supplied" contains 'PUT /api/agents/{slug}/contacts/{contact-id}' "$catalogue"

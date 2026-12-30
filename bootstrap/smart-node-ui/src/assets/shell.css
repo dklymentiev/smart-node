@@ -237,6 +237,7 @@ html:not([data-mods~="workflows"]) .nav-item[data-group="workflows"]:not(.is-ins
 .health-dot.ok   { background: #34c759; }
 .health-dot.warn { background: #f5a623; }
 .health-dot.fail { background: #c93b3b; }
+.health-dot.off  { background: var(--ink-mute); }   /* nobody set it up: a choice, not a fault */
 .services-table tr.row-warn .col-status { color: #b07016; }
 .services-table tr.row-fail .col-status { color: #c93b3b; }
 @media (max-width: 920px) {

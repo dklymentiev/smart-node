@@ -1,10 +1,11 @@
 """Email transport -- IMAP poll for inbound, SMTP send for outbound.
 
-Stdlib only (imaplib / smtplib / email) -- no external dependency.
+Stdlib only (imaplib / smtplib / email); the DKIM check beside it needs dkimpy.
 Synchronous: the email adapter is cron-invoked, one pass per tick, so
 there is nothing to gain from async here. IMAP/SMTP mechanics and the
 header/body parsing are harvested from brin-client-email's EmailService.
 """
+import codecs
 import email
 import email.header
 import email.utils
@@ -18,6 +19,7 @@ from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
+from adapters.email.proof import sender_address, sender_proof
 from common.config import get, require
 
 
@@ -34,6 +36,22 @@ def _ssl_context():
     return ctx
 
 
+def _safe_decode(data, charset):
+    """bytes -> str that cannot raise on the charset NAME.
+
+    errors="replace" covers bad bytes in a codec Python knows; it does not
+    cover a codec it does not know. The stdlib parser labels a header sent as
+    raw 8-bit bytes "unknown-8bit", and senders put arbitrary names in
+    charset= parameters, so an unknown name is ordinary input. Such bytes are
+    almost always UTF-8 in practice; read them as that, replacing what is not.
+    One unreadable letter used to stop its whole mailbox from being polled."""
+    try:
+        codecs.lookup(charset or "utf-8")
+    except LookupError:
+        charset = "utf-8"
+    return data.decode(charset or "utf-8", errors="replace")
+
+
 def _decode_header(raw):
     """Decode an RFC 2047 encoded header to a plain string."""
     if not raw:
@@ -41,7 +59,7 @@ def _decode_header(raw):
     out = []
     for data, charset in email.header.decode_header(raw):
         if isinstance(data, bytes):
-            out.append(data.decode(charset or "utf-8", errors="replace"))
+            out.append(_safe_decode(data, charset))
         else:
             out.append(data)
     return " ".join(out)
@@ -127,7 +145,7 @@ def _get_body(msg):
         if not payload:
             return ""
         charset = part.get_content_charset() or "utf-8"
-        return _clean(payload.decode(charset, errors="replace"))
+        return _clean(_safe_decode(payload, charset))
 
     if msg.is_multipart():
         text_body = None
@@ -206,6 +224,10 @@ def _extract_attachments(msg):
     return parts
 
 
+class MailServerUnreachable(Exception):
+    """No connection to the IMAP server: true for every mailbox on it."""
+
+
 class EmailTransport:
     """One mailbox: IMAP poll + SMTP send. Config from the environment."""
 
@@ -223,8 +245,12 @@ class EmailTransport:
         self.ssl_ctx = _ssl_context()
 
     def _imap_connect(self):
-        conn = imaplib.IMAP4_SSL(self.imap_host, self.imap_port,
-                                 ssl_context=self.ssl_ctx)
+        try:
+            conn = imaplib.IMAP4_SSL(self.imap_host, self.imap_port,
+                                     ssl_context=self.ssl_ctx, timeout=20)
+        except OSError as exc:
+            raise MailServerUnreachable(
+                "%s:%s: %s" % (self.imap_host, self.imap_port, exc)) from exc
         conn.login(self.imap_user, self.imap_password)
         conn.select(self.imap_folder)
         return conn
@@ -269,7 +295,10 @@ class EmailTransport:
             "uid": uid,
             "arrived_at": _arrived_at(envelope, msg),
             "message_id": (msg.get("Message-ID") or "").strip(),
-            "from_addr": _extract_address(_decode_header(msg.get("From", ""))),
+            # What proves the sender; the raw bytes exist only here.
+            "proof": sender_proof(raw_bytes),
+            # Without one clear address the letter is still read, and never proved.
+            "from_addr": sender_address(msg) or _extract_address(_decode_header(msg.get("From", ""))),
             "from_name": _extract_name(msg.get("From", "")),
             "to_addr": _extract_address(_decode_header(msg.get("To", ""))),
             "subject": _decode_header(msg.get("Subject", "")),

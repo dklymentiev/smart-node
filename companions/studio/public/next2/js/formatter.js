@@ -94,6 +94,44 @@
     if (h === 'drive.google.com' && m) return `https://drive.google.com/file/d/${m[1]}/preview`;
     return null;
   }
+  const DL_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" '
+    + 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    + '<path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>';
+  const X_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" '
+    + 'stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+  // A picture shown large over the page, closed by Esc, the close button or a
+  // click beside the picture. One viewer for every chat picture, wired once
+  // for the whole document, so a thread rebuilt by the poll needs nothing.
+  function openPicture(href, title) {
+    const box = document.createElement('div');
+    box.className = 'snlb';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', title || 'Picture');
+    box.innerHTML = `<div class="snlb__bar"><span class="snlb__title">${esc(title)}</span>`
+      + `<a class="snlb__btn" href="${esc(href)}" download title="Download" aria-label="Download">${DL_ICON}</a>`
+      + `<button type="button" class="snlb__btn" data-close title="Close" aria-label="Close">${X_ICON}</button></div>`
+      + `<img class="snlb__img" src="${esc(href)}" alt="${esc(title || 'image')}">`;
+    const close = () => { box.remove(); document.removeEventListener('keydown', onKey, true); };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    box.addEventListener('click', (e) => {
+      if (e.target === box || e.target.closest('[data-close]')) close();
+    });
+    document.addEventListener('keydown', onKey, true);
+    document.body.append(box);
+    box.querySelector('[data-close]').focus();
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('click', (e) => {
+      const a = e.target.closest && e.target.closest('a.snobj__imglink');
+      // a click with a modifier keeps the browser's own meaning (a new tab)
+      if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      openPicture(a.href, a.dataset.title || '');
+    });
+  }
+
   function objCard(kind, title, inner, open) {
     return `<div class="snobj snobj--${kind}"><div class="snobj__head">`
       + `<span class="snobj__title">${esc(title || '')}</span>`
@@ -146,7 +184,22 @@
       // only the node's own pictures load by themselves: any other address
       // would learn who opened the chat and when
       if (url.origin !== location.origin) return objLink('image', title, url);
-      return objCard('image', title, `<img class="snobj__img" src="${esc(url.href)}" alt="${esc(title || 'image')}" loading="lazy">`, url.href);
+      // A path on the node's disk ("/var/lib/.../x.png") parses as an address
+      // of this site and drew a broken picture. The node serves pictures only
+      // under /api/ (a chat's files) and /avatars/; say what happened instead.
+      if (!/^\/(api|avatars)\//.test(url.pathname)) {
+        return objCard('image', title, `<div class="snobj__more">The picture was not published to the chat: `
+          + `${esc(String(o.url))} is a file on the node, not an address the chat can open.</div>`, null);
+      }
+      // A picture is its own card: it keeps its shape (wide stays wide, tall
+      // stays tall), a click shows it large over the chat (the node serves the
+      // file as a download, so a plain link saved it instead of showing it),
+      // a download button sits on the picture, the title is a caption under it
+      // (owner, 2026-12-17).
+      return `<figure class="snobj snobj--image"><a class="snobj__imglink" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer" data-title="${esc(title)}">`
+        + `<img class="snobj__img" src="${esc(url.href)}" alt="${esc(title || 'image')}" loading="lazy"></a>`
+        + `<a class="snobj__dl" href="${esc(url.href)}" download title="Download" aria-label="Download">${DL_ICON}</a>`
+        + (title ? `<figcaption class="snobj__caption">${esc(title)}</figcaption>` : '') + `</figure>`;
     }
     if (o.type === 'task' && /^[1-9][0-9]{0,9}$/.test(String(o.id))) {
       return `<div class="snobj snobj--ref" data-ref="task" data-id="${esc(o.id)}"><a class="snobj__link" href="/tasks/${esc(o.id)}">Task #${esc(o.id)}</a></div>`;

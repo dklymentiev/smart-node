@@ -153,12 +153,15 @@ class PendingPollOnPostgres(unittest.TestCase):
         self.ns = {"HTTPException": HTTPException, "Depends": lambda f: None, "get_principal": lambda: None,
                    "cursor": cursor, "emit": journal["emit"], "_os": os, "_apply_wake_cap": lambda cur, rows: rows}
         load("companions/core-api/lib/channel_routing.py", {"block_ambiguous_inbound"}, self.ns)
+        self.ns["block_strangers"] = lambda cur, fast: None      # another test's subject
         load("companions/core-api/routes/agents.py",
-             {"agents_with_pending_work", "WAKE_REMINDERS", "WAKE_RETRY_SECONDS", "_next_wake"}, self.ns)
+             {"agents_with_pending_work", "WAKE_REMINDERS", "WAKE_RETRY_SECONDS", "_next_wake", "_next_wakes", "_one_question", "_question", "WHOLE_AGENT",
+              "_wake_conversation"}, self.ns)
         obligations = types.ModuleType("routes.messages")
         obligations.sweep_reply_obligations = lambda cur: None
         sys.modules.setdefault("routes", types.ModuleType("routes"))
         sys.modules["routes.messages"] = obligations
+        sys.modules["routes.desks"] = types.SimpleNamespace(chat_so_far=lambda cur, desk: "")
         self.addCleanup(sys.modules.pop, "routes.messages", None)
 
     def mail(self, recipient, external_id):
@@ -269,6 +272,7 @@ class GuardTests(unittest.TestCase):
         obligations.sweep_reply_obligations = lambda cur: None
         sys.modules.setdefault("routes", types.ModuleType("routes"))
         sys.modules["routes.messages"] = obligations
+        sys.modules["routes.desks"] = types.SimpleNamespace(chat_so_far=lambda cur, desk: "")
         self.addCleanup(sys.modules.pop, "routes.messages", None)
         load("companions/core-api/routes/messages.py", {"resolve_recipient", "_refused_hidden"}, ns)
         ns["_READS_WHOLE_NODE"] = {"super-admin", "operator"}
@@ -295,7 +299,7 @@ class GuardTests(unittest.TestCase):
             "_claim_agent": lambda *a: True, "_release_agent": lambda *a: None,
             "_activity": lambda *a: contextlib.nullcontext(), "uuid": uuid,
             "_lease_kept": lambda *a: contextlib.nullcontext(),
-            "_outbound_cursor": lambda: 0, "_committed_tool_reply": lambda *a: None,
+            "_now": lambda: None, "_turn_outcome": lambda *a: "open",
             "_ask_brin": lambda *a, **kw: self.model_calls.append(a) or {"final_answer": "reply"},
             "_at_stage": lambda exc, stage: exc}
         # _handle is Msg + _admit + _run_turn since a turn reads every message of one

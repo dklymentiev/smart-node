@@ -123,7 +123,8 @@ INSERT INTO sn_config.channels (slug, label, transport, mode, adapter_slug, stat
   ('whatsapp', 'WhatsApp', 'whatsapp', 'realtime',  'whatsapp', 'planned',   false, 'WhatsApp Business messaging.'),
   ('sms',      'SMS',      'sms',      'scheduled', 'sms',      'planned',   false, 'SMS text messaging.'),
   ('slack',    'Slack',    'slack',    'realtime',  'slack',    'available', false, 'Slack workspace bot.'),
-  ('discord',  'Discord',  'discord',  'realtime',  'discord',  'planned',   false, 'Discord bot.')
+  ('discord',  'Discord',  'discord',  'realtime',  'discord',  'planned',   false, 'Discord bot.'),
+  ('internal', 'Internal mail', 'internal', 'realtime', NULL,    'available', true,  'Letters between the agents of this node. Needs no binding; a contact granted on it limits whom an agent may write to.')
 ON CONFLICT (slug) DO NOTHING;
 
 -- ----------------------------------------------------------------------

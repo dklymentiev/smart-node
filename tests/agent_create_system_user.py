@@ -168,7 +168,8 @@ class CreateTests(unittest.TestCase):
             "psycopg2": types.SimpleNamespace(errors=types.SimpleNamespace(CheckViolation=CheckViolation)),
             "_is_model_refusal": lambda exc: False,
             "log": types.SimpleNamespace(error=lambda *args: None),
-            "AVATARS_DIR": str(root / "no-avatars"), "_os": os}
+            "AVATARS_DIR": str(root / "no-avatars"), "DEFAULT_AVATAR_PACK": "storybook",
+            "_provision_mailbox": lambda *args, **kw: None, "_os": os}
         grants = types.ModuleType("default_grants")
         exec(compile(source("companions/core-api/lib/default_grants.py"), "default_grants.py", "exec"), grants.__dict__)
         self.ns["default_grants"] = grants

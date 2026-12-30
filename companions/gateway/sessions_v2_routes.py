@@ -25,21 +25,22 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import os
+import re
 import time
 import uuid
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from session_service import service as session_service
+from session_service import AgentStopped, service as session_service
 import backends
 import budget
 import db
 import model_door
 import context_handoff
-from backends.cli_claude import SpawnCapReached, TurnLimitExceeded
+from backends.cli_claude import ProcessDied, SpawnCapReached, TurnLimitExceeded
 from turn_limits import record_turn_cutoff, turn_limit_phrase
 
 logger = logging.getLogger(__name__)
@@ -257,6 +258,50 @@ def _door_caller(sess: Dict[str, Any], session_id: str):
     return model_door.calling(agent=slug, session_id=session_id, service="sessions")
 
 
+#: How the runtimes word a conversation that no longer fits the model.
+_TOO_LONG = re.compile(r"prompt is too long|context (length|window)|maximum context", re.I)
+
+
+def _failure(why, until: Optional[str] = None) -> Dict[str, Any]:
+    """What stopped a turn, as core-api takes it: a code and the reason. The words a
+    person reads are core-api's (lib/turn_failures.py)."""
+    code = "failed"
+    if isinstance(why, TurnLimitExceeded):
+        code = "time_limit"
+    elif isinstance(why, model_door.Refused):
+        code = {"agent_stopped": "agent_stopped", "budget": "spending_limit"}.get(why.why, "failed")
+        until = until or why.detail.get("reset_at")
+    elif _TOO_LONG.search(str(why)):
+        code = "too_long"
+    reason = "%s: %s" % (type(why).__name__, why) if isinstance(why, BaseException) else str(why)
+    return {"code": code, "reason": reason, **({"until": str(until)} if until else {})}
+
+
+async def _ask_backend(session_id: str, sess: Dict[str, Any], backend, history: list, content: str):
+    """backend.send, and once more when a person waits and the turn had done nothing:
+    a silent or overloaded model is the node's to get over, not the person's. A turn
+    that called a tool is never sent again, its work would run twice."""
+    person = (sess.get("metadata") or {}).get("session_type") == "person"
+    try:
+        response = await backend.send(session_id, history, content)
+        if not (person and response.failed and not response.tool_calls
+                and _failure(response.failed)["code"] == "failed"):
+            return response
+        why = response.failed
+    except (SpawnCapReached, TurnLimitExceeded, ProcessDied, model_door.Refused):
+        raise
+    except Exception as e:
+        if not person or getattr(e, "acted", False) or _failure(e)["code"] != "failed":
+            raise
+        why = e
+    logger.warning("turn did nothing, trying once more session=%s: %s", session_id, why)
+    # At once: in a pause the chat reads as idle, so its turn is taken for ended and
+    # Stop finds nothing to stop. The runtime has already waited out the provider.
+    response = await backend.send(session_id, history, content)
+    response.trouble = "; ".join(x for x in ("second try after: %s" % str(why)[:200], response.trouble) if x)
+    return response
+
+
 async def _complete_turn_async(
     session_id: str,
     sess: Dict[str, Any],
@@ -278,7 +323,7 @@ async def _complete_turn_async(
     """
     try:
         with _door_caller(sess, session_id):
-            response = await backend.send(session_id, history, content)
+            response = await _ask_backend(session_id, sess, backend, history, content)
     except Exception as e:
         if isinstance(e, TurnLimitExceeded):
             line = f"Turn stopped by the {turn_limit_phrase(e.seconds)} limit."
@@ -303,6 +348,7 @@ async def _complete_turn_async(
                     "response": {"role": "assistant", "content": line,
                                  "final_answer": "", "usage": {}, "tool_calls": []},
                     "stopped": True, "stopped_by": "turn_seconds", "outcome": "stopped",
+                    "failure": _failure(e),
                     "budgets": []}
         msg = str(e)
         transient = (
@@ -412,14 +458,17 @@ async def _complete_turn_async(
         "stopped": response.stopped,
         "stopped_by": response.stopped_by,
         "failed": response.failed,
+        "failure": (_failure(response.failed) if response.failed
+                    # it worked and ended without a word; core-api knows whether the
+                    # person was answered by a tool meanwhile
+                    else _failure("the turn ran %d tool calls and ended without a reply" % len(response.tool_calls))
+                    if response.tool_calls and not response.stopped and not (said or "").strip() else None),
+        "trouble": response.trouble,
         "outcome": "stopped" if response.stopped else "failed" if response.failed else "ok",
         "budgets": budget_after,
     }
 
 
-#: What a chat shows for a turn that died: the person needs to know it ended,
-#: not what killed it (that goes to the journal as turn.failed).
-_ERRORED_TURN_LINE = "This turn ended with an error before an answer was ready."
 #: What a chat shows for a message the person took back while it was queued.
 _CANCELLED_TURN_LINE = "Cancelled before the agent read it."
 
@@ -467,12 +516,12 @@ _RECORD_TIMEOUT_S = 10.0
 _READ_TIMEOUT_S = 3.0
 
 
-async def _post_record_webchat(body: Dict[str, Any]) -> bool:
-    """POST one record to core-api; True when it was taken. Retried briefly: the
+async def _post_record_webchat(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """POST one record to core-api; its answer when it was taken, else None. Retried briefly: the
     answer is the chat of record, a hiccup must not lose it."""
     if not _CORE_API_URL:
         logger.error("the end of a chat turn cannot be written: CORE_API_URL is not set")
-        return False
+        return None
     import httpx as _httpx
     import core_api_proof
     for attempt in range(_RECORD_ATTEMPTS):
@@ -484,38 +533,48 @@ async def _post_record_webchat(body: Dict[str, Any]) -> bool:
                     f"{_CORE_API_URL}/api/messages/record-webchat",
                     headers=core_api_proof.service_headers(), json=body)
             if r.status_code == 200 and (r.json() or {}).get("ok"):
-                return True
+                return r.json()
             logger.warning("record-webchat refused the end of a turn: %s %s",
                            r.status_code, r.text[:200])
-            return False
+            return None
         except Exception as exc:  # noqa: BLE001 -- retried, then logged
             logger.warning("record-webchat attempt %d failed: %s", attempt + 1, exc)
             if attempt < _RECORD_ATTEMPTS - 1:
                 await asyncio.sleep(1 + attempt * 2)
-    return False
+    return None
 
 
 async def _record_turn_end(record: Optional[Dict[str, Any]], state: str, text: str,
-                           tools: Optional[List[str]] = None) -> None:
+                           tools: Optional[List[str]] = None,
+                           failure: Optional[Dict[str, Any]] = None,
+                           trouble: Optional[str] = None) -> bool:
     """Write the answer to the person's message. Never raises: the turn's result
-    is already decided, and a failure here is logged for the operator."""
+    is already decided, and a failure here is logged for the operator. True when
+    core-api took the text for the agent's report on its own work, not for an answer:
+    the chat does not show it."""
     if not record:
-        return
+        return False
     body = {"session_id": record["desk"], "agent": record["agent"],
             "answering": record["answering"], "turn_state": state,
-            # The error line is for an errored turn only: a completed turn may
-            # have answered through its tools and a stop may come before any
-            # word (D2, docs/chat-contract.md). core-api records those as they are.
-            "turns": [{"role": "assistant",
-                       "text": text or (_ERRORED_TURN_LINE if state == "errored" else "")}]}
+            # No words is an end too: a completed turn may have answered through its
+            # tools and a stop may come before any word (D2, docs/chat-contract.md).
+            # What an errored turn is shown as is core-api's, from `failure`.
+            "turns": [{"role": "assistant", "text": "" if state == "errored" else text}]}
+    if failure:
+        body["failure"] = failure
+    if trouble:
+        body["trouble"] = trouble
     if tools is not None:
         body["tools"] = tools
     try:
-        if not await _post_record_webchat(body):
+        taken = await _post_record_webchat(body)
+        if not taken:
             logger.error("the end of a chat turn is not on the bus: desk=%s answering=%s",
                          record["desk"], record["answering"])
+        return bool(taken and taken.get("report"))
     except Exception:  # noqa: BLE001
         logger.exception("recording the end of a chat turn failed")
+    return False
 
 
 async def _report_taken(record: Optional[Dict[str, Any]]) -> None:
@@ -556,6 +615,20 @@ def _end_state(result: Dict[str, Any]) -> str:
     return {"ok": "completed", "stopped": "stopped"}.get(outcome, "errored")
 
 
+async def _apply_trust(session_id: str, sess: Dict[str, Any], backend, trust: Optional[str]) -> None:
+    """A runtime's tools are fixed when its process starts, and one conversation can
+    carry turns of different trust. When it changes, the process is ended here and the
+    turn starts it again on the same conversation, with the tools this trust allows.
+    Any failure ends the turn: it must not run with the tools of the one before."""
+    meta = sess.get("metadata") or {}
+    if trust is None or trust == (meta.get("trust") or "full"):
+        return
+    session_service.set_trust(session_id, trust)
+    sess["metadata"] = {**meta, "trust": trust}
+    if sess.get("is_opaque"):
+        await backend.close(session_id)
+
+
 async def _run_queued_turn_async(
     session_id: str,
     backend,
@@ -564,6 +637,7 @@ async def _run_queued_turn_async(
     result_future: "asyncio.Future[Dict[str, Any]]",
     pending: Optional[Dict[str, Any]] = None,
     record: Optional[Dict[str, Any]] = None,
+    trust: Optional[str] = None,
 ) -> None:
     """Run one turn under the session's turn claim, then do its maintenance.
 
@@ -614,6 +688,7 @@ async def _run_queued_turn_async(
                 raise SessionRetiredError(
                     (fresh or {}).get("status", "gone") if fresh else "gone"
                 )
+            await _apply_trust(session_id, fresh, backend, trust)
             await _report_taken(record)
             # Read the history only now: a turn that waited must see the answer
             # of the turn it waited for.
@@ -622,15 +697,22 @@ async def _run_queued_turn_async(
             result = await _complete_turn_async(
                 session_id, fresh, backend, history, backend_content, user_msg_id,
             )
-            if not result_future.done():
-                result_future.set_result(result)
             # The answer is the chat of record: on the bus before the
-            # maintenance below, which can take minutes.
-            state = _end_state(result)
+            # maintenance below, which can take minutes. Before the caller has it too:
+            # core-api says whether it is an answer. Not at any price: a record that is
+            # slow to be taken goes on without holding the answer back.
+            state = "errored" if result.get("stopped_by") == "turn_seconds" else _end_state(result)
             said = (result.get("response") or {}).get("content") or ""
             called = [c.get("name") for c in ((result.get("response") or {}).get("tool_calls") or [])
                       if isinstance(c, dict) and c.get("name")]
-            await _record_turn_end(record, state, said, called)
+            recording = asyncio.ensure_future(_record_turn_end(
+                record, state, said, called, result.get("failure"), result.get("trouble")))
+            await asyncio.wait({recording}, timeout=_READ_TIMEOUT_S)
+            if recording.done() and recording.result():
+                result["response"].update(content="", final_answer="")
+            if not result_future.done():
+                result_future.set_result(result)
+            await recording
 
             if result.get("stopped_by") == "turn_seconds":
                 return
@@ -653,7 +735,7 @@ async def _run_queued_turn_async(
             # for a failure it is told of, and the first end written is kept.
             if not isinstance(exc, SessionRetiredError):
                 _record_turn_failure(session_id, exc)
-                await _record_turn_end(record, "errored", "")
+                await _record_turn_end(record, "errored", "", failure=_failure(exc))
             elif record:
                 _UNDELIVERED[int(record["answering"])] = time.monotonic()
             result_future.set_exception(exc)
@@ -816,6 +898,14 @@ class SendMessageRequest(BaseModel):
             "answer to it when the turn ends, however long it ran."
         ),
     )
+    trust: Optional[Literal["full", "trusted", "standard", "minimal"]] = Field(
+        default=None,
+        description=(
+            "Whose request this turn serves (sn_core.message_trust). Below full the "
+            "runtime is started without the tools that level may not use. Omitted: "
+            "the session keeps what it runs with."
+        ),
+    )
 
 
 class CancelQueuedRequest(BaseModel):
@@ -949,6 +1039,9 @@ async def create_session_v2(req: CreateSessionV2Request):
                 metadata=req.metadata,
                 parent_session_id=req.parent_session_id,
             )
+    except AgentStopped:
+        # a new chat with a stopped agent: named the same as a message in an open one
+        raise HTTPException(status_code=409, detail=_stopped_detail(req.agent_slug))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1303,6 +1396,10 @@ async def get_session_messages(session_id: str):
     }
 
 
+def _stopped_detail(slug: str) -> Dict[str, Any]:
+    return {"error": "agent_stopped", "reason": f"agent {slug} is stopped; enable it to continue", "agent": slug}
+
+
 def _agent_stopped(sess: Dict[str, Any]) -> Optional[str]:
     """The slug of the session's agent when that agent is disabled, else None.
 
@@ -1360,12 +1457,7 @@ async def send_message(session_id: str, req: SendMessageRequest):
         # instead of logging a bare 409 and dropping the message.
         raise HTTPException(
             status_code=409,
-            detail={
-                "error": "agent_stopped",
-                "reason": f"agent {stopped} is stopped; enable it to continue",
-                "agent": stopped,
-                "session_id": session_id,
-            },
+            detail={**_stopped_detail(stopped), "session_id": session_id},
         )
 
     desk_id = _desk_from_session(sess) if req.client_turn_id else None
@@ -1458,6 +1550,7 @@ async def send_message(session_id: str, req: SendMessageRequest):
     turn_task: asyncio.Task = asyncio.create_task(
         _run_queued_turn_async(
             session_id, backend, req.content, user_msg_id, result_future, pending, record,
+            trust=req.trust,
         )
     )
     if pending:
@@ -1548,7 +1641,9 @@ async def send_message(session_id: str, req: SendMessageRequest):
             # _complete_turn_async). The session stays active and resumable.
             raise HTTPException(status_code=409, detail=f"session busy: {msg}")
         # session_service.set_status("failed") was already called by _complete_turn_async.
-        raise HTTPException(status_code=502, detail=f"upstream error: {e}")
+        raise HTTPException(status_code=502, detail={
+            "error": "turn_failed", "reason": f"upstream error: {e}",
+            "acted": bool(getattr(e, "acted", False))})
 
 
 @router.post("/{session_id}/restart")

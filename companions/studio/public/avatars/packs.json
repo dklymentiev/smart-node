@@ -1,5 +1,32 @@
 [
   {
+    "id": "storybook",
+    "label": "Storybook",
+    "names": [
+      "Odette",
+      "Rufus",
+      "Maud",
+      "Grant",
+      "Lena",
+      "Oliver",
+      "Daphne",
+      "Beatrice",
+      "Simon",
+      "Dolores",
+      "Walter",
+      "Poppy",
+      "Isaac",
+      "Imani",
+      "Boris",
+      "Rosalind",
+      "Luca",
+      "Greta",
+      "Humphrey",
+      "Scarlett"
+    ],
+    "cover": "15.webp"
+  },
+  {
     "id": "crew",
     "label": "Classic",
     "cover": "maya.webp"
@@ -85,33 +112,6 @@
       "Julian"
     ],
     "cover": "04.webp"
-  },
-  {
-    "id": "storybook",
-    "label": "Storybook",
-    "names": [
-      "Odette",
-      "Rufus",
-      "Maud",
-      "Grant",
-      "Lena",
-      "Oliver",
-      "Daphne",
-      "Beatrice",
-      "Simon",
-      "Dolores",
-      "Walter",
-      "Poppy",
-      "Isaac",
-      "Imani",
-      "Boris",
-      "Rosalind",
-      "Luca",
-      "Greta",
-      "Humphrey",
-      "Scarlett"
-    ],
-    "cover": "15.webp"
   },
   {
     "id": "knot",

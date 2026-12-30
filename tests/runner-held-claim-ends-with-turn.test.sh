@@ -26,8 +26,7 @@
 #   5. over on HELD_MISSES sweeps in a row releases; a live turn resets the count
 #   6. an expired lease is forgotten, never released: the claim may be someone
 #      else's by then
-#   7. the release happens only while current_ref is still this wake's, because
-#      sn_core.release_agent frees whoever holds the agent
+#   7. the release names this wake's ref: sn_core.release_agent gives back that claim only
 #
 #   tests/runner-held-claim-ends-with-turn.test.sh                  # tree, PASS
 #   tests/runner-held-claim-ends-with-turn.test.sh --baseline REF   # expect FAIL
@@ -60,7 +59,7 @@ done
 
 # -------------------------------------------------------------- the wiring
 if awk '/elif r.status_code == 202:/,/elif r.status_code in \(400/' "$D/runner.py" \
-     | grep -q '_held\[agent\] = (_time.monotonic(), ref, 0)'; then
+     | grep -q '_held\[key\] = (_time.monotonic(), ref, 0)'; then
     ok "a 202 wake is recorded as a hold, with its ref"
 else
     bad "a 202 wake is recorded as a hold, with its ref"
@@ -76,7 +75,7 @@ else
 fi
 
 if awk 'f && /^(def|async def)/{exit} /^async def tick\(/{f=1} f' "$D/runner.py" \
-     | grep '_held.pop(slug, None)' >/dev/null; then
+     | grep '_held.pop(key, None)' >/dev/null; then
     ok "a new launch drops any stale hold on the agent"
 else
     bad "a new launch drops any stale hold on the agent"
@@ -86,7 +85,7 @@ fi
 # as user_id, brin's main passes user_id as conversation_id, and the executor
 # prefixes the agent. If any of the three changes, the lookup finds nothing and
 # every hold waits out the lease again, silently.
-if grep -q '_wake_ctx = {"user_id": ref}' "$D/runner.py" \
+if grep -q '_wake_ctx = {"user_id": ref, ' "$D/runner.py" \
    && grep -q 'conversation_id=user_id' "$D/main.py" \
    && grep -q 'convo_key = f"{agent_slug}:{conversation_id}"' "$D/executor.py" \
    && grep -q '"conversation": "%s:%s" % (agent, ref)' "$D/runner.py"; then
@@ -96,10 +95,10 @@ else
 fi
 
 sweep_body=$(awk 'f && /^(def|async def)/{exit} /^async def _sweep_held_claims\(/{f=1} f' "$D/runner.py")
-if grep -q 'if await _holder_ref(client, agent) != ref:' <<<"$sweep_body"; then
-    ok "a release happens only while the claim is still this wake's"
+if grep -q '_runtime(client, agent, "release", ref=ref)' <<<"$sweep_body"; then
+    ok "a release names the claim of this wake: core-api frees no other"
 else
-    bad "a release happens only while the claim is still this wake's"
+    bad "a release names the claim of this wake: core-api frees no other"
 fi
 
 # ------------------------------------------------------------- the decisions
