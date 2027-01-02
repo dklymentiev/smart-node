@@ -713,6 +713,8 @@ a.ccard__btn { text-decoration: none; }
 .docbody { font-family: var(--sn-font); font-size: 14px; line-height: 1.65; max-width: 760px; }
 /* HTML docs (iframe) render full content-column width, not the 760px reading cap. */
 .docbody--html { max-width: 100%; width: 100%; display: block; }
+#dkFull { margin-left: 12px; }
+.docbody--live { height: 80vh; border: 0; background: #fff; } /* it scrolls inside: nobody outside can measure a locked page */
 .docfrag { width: 100%; }
 .docbody h1, .docbody h2, .docbody h3 { font-weight: 600; letter-spacing: -.01em; margin: 1.3em 0 .5em; line-height: 1.25; }
 .docbody h1 { font-size: 24px; }
@@ -817,7 +819,8 @@ a.ccard__btn { text-decoration: none; }
 .dktree__file { color: var(--sn-ink-mute); }
 .dktree__dir:hover, .dktree__file:hover { background: var(--sn-surface); }
 .dktree__file.is-active { background: var(--sn-inset); color: var(--sn-ink); }
-.dktree__tw { font-family: var(--sn-mono); font-size: 11px; opacity: .55; margin-right: 2px; }
+.dktree__tw { margin-right: 6px; color: var(--sn-ink-mute); }
+.dktree__tw svg { display: inline-block; width: 15px; height: 15px; vertical-align: -3px; }
 .dktree__kids { display: none; }
 .dktree__kids.is-open { display: block; }
 /* recent list */
@@ -1502,6 +1505,7 @@ a.ccard__btn { text-decoration: none; }
 /* ---- Documents view: centered reading column with side gutters ---- */
 .docsv__mid .taskd__body { max-width: 1140px; margin: 0 auto; padding: 28px 40px; width: 100%; }
 .docsv__mid .docbody { max-width: none; }
+.docsv__mid .taskd__body:has(.docbody--live) { max-width: none; } /* a page of its own, not lines to read: all the width there is */
 
 /* ---- Agent avatars: data-driven images layered over the initials circle ---- */
 /* An <img.av-img> fills the existing circular avatar element; the initial letter

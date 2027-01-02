@@ -534,7 +534,7 @@ wait_for_authum() {
     log "waiting for Authum to answer through Traefik"
     while (( $(date +%s) < deadline )); do
         code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H "Host: $POLL_HOST" "$(web_scheme)://127.0.0.1/" 2>/dev/null || true)
+            -H "Host: $POLL_HOST" "$(web_scheme)://$(web_poll_addr "$POLL_HOST")/" 2>/dev/null || true)
         if [[ "$code" =~ ^[23] ]]; then
             log "Authum is up (HTTP $code)"
             return 0
@@ -662,7 +662,7 @@ run_verify_checks() {
     # 13. Authum answers the login page through Traefik.
     verify_check "Authum answers through Traefik" bash -c "
         code=\$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H 'Host: ${POLL_HOST:-localhost}' $(web_scheme)://127.0.0.1/ 2>/dev/null)
+            -H 'Host: ${POLL_HOST:-localhost}' $(web_scheme)://$(web_poll_addr "${POLL_HOST:-localhost}")/ 2>/dev/null)
         [[ \"\$code\" =~ ^[23] ]]"
     # 14. dashboard route file written -- but only on a node that can serve
     #     the name. It asks the writer's own question; before this it
@@ -691,7 +691,7 @@ run_verify_checks() {
             test -r "${SMART_NODE_TRAEFIK_DYNAMIC_DIR:-/nonexistent}/11-public-auth.yml"
         verify_check "Authum answers on $PUB_AUTH_HOST" bash -c "
             code=\$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-                -H 'Host: $PUB_AUTH_HOST' https://127.0.0.1/ 2>/dev/null)
+                -H 'Host: $PUB_AUTH_HOST' https://$(web_poll_addr "$PUB_AUTH_HOST")/ 2>/dev/null)
             [[ \"\$code\" =~ ^[23] ]]"
     elif [[ -n "$PUB_AUTH_HOST" ]]; then
         # The writer retired the route for a name with no record;
@@ -708,7 +708,7 @@ run_verify_checks() {
     if public_route_eligible "$DASH_HOST"; then
         verify_check "dashboard route gated by $AUTH_MIDDLEWARE" bash -c "
             code=\$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-                -H 'Host: ${DASH_HOST:-localhost}' $(web_scheme)://127.0.0.1/dashboard/ 2>/dev/null)
+                -H 'Host: ${DASH_HOST:-localhost}' $(web_scheme)://$(web_poll_addr "${DASH_HOST:-localhost}")/dashboard/ 2>/dev/null)
             [[ \"\$code\" == 302 || \"\$code\" == 401 ]]"
     fi
     # 16-18. identity schema tables exist.

@@ -11,6 +11,28 @@ section below, and names the missing version when it stops.
 1.14.0 is the first public release. Earlier versions were developed privately
 and are not listed here.
 
+## [1.16.1] - 2027-01-02
+
+A small release for nodes that talk to people from outside. Before updating, read
+[docs/upgrade/1.16.1.md](docs/upgrade/1.16.1.md).
+
+### Changed
+
+- The owner does not wait behind guests. One process of the node is always kept for a person with an account, and
+  such a person goes first when the node is full. Guests wait their turn and get their answer.
+- A contact without an account gets the same tools as a guest: no shell and no files. The contact is still known:
+  their letters reach the agent and the agent sees their conversation. People with an account keep what they had.
+- An HTML document with scripts works in the Studio: a roadmap that opens, a calculator. Its page is locked: it
+  cannot read the Studio, use your sign-in or load anything from the network, whoever wrote it, and a page that
+  leaves for another address is closed. Documents without scripts are shown as before.
+- Folders in the Studio document list carry an open or a closed folder icon.
+
+### Fixed
+
+- An update no longer stops at the web readiness checks on a node whose names open only through a VPN.
+- An image made by `provision/build-stand-golden.sh` starts on current LXD.
+- The document list in the Studio no longer shows every folder a second time, as an empty document.
+
 ## [1.16.0] - 2026-12-29
 
 One agent can now serve many people at once, people from outside included, and each of them sees only their

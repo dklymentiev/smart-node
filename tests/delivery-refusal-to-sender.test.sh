@@ -129,7 +129,7 @@ mkdir -p "$WORK/state" "$WORK/log"
 ( cd "$WORK/src/companions/communication" \
   && SMARTNODE_DB_DSN="host=$WORK dbname=smartnode user=smartnode options='-c search_path=sn_core,sn_config,public'" \
      CONTACT_GATE=on COMM_STATE_DIR="$WORK/state" STATE_DIR="$WORK/state" LOG_DIR="$WORK/log" \
-     AGENT_ACCOUNTS_FILE="$WORK/state/none" PYTHONPATH=. \
+     AGENT_ACCOUNTS_FILE="$WORK/state/none" AGENT_PROVISIONED_FILE="$WORK/state/none" PYTHONPATH=. \
      "$PY" send_outbound.py ) >"$WORK/pass.log" 2>&1
 PRC=$?
 

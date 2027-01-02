@@ -1053,6 +1053,22 @@ web_local() {
 }
 web_scheme() { web_local "$@" && echo http || echo https; }
 web_entry()  { web_local "$@" && echo web  || echo websecure; }
+# web_poll_addr HOST -- the address a readiness check asks for HOST: the one the
+# name leads to on this machine, when that is an address of this machine, else
+# loopback. Loopback alone is not enough: a node whose owner lets only the VPN
+# in answers 403 to it (through Docker it arrives as the bridge gateway), and a
+# working sign-in page was then reported as "did not become ready".
+web_poll_addr() {
+    local addr own
+    own=$(ip -o -4 addr show 2>/dev/null | awk '{sub("/.*", "", $4); print $4}')
+    while read -r addr _; do
+        if [[ -n "$addr" ]] && grep -qxF -- "$addr" <<<"$own"; then
+            echo "$addr"
+            return 0
+        fi
+    done < <(getent ahostsv4 "${1:-}" 2>/dev/null)
+    echo 127.0.0.1
+}
 # The tls line of a router in a dynamic file: a comment where a local node has
 # none; `tls: {certResolver: <resolver>}` when B03 named an ACME resolver for
 # this node (routing.env SMART_NODE_TLS_RESOLVER), the same rule the B05 and

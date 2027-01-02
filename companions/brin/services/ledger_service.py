@@ -571,7 +571,7 @@ async def fetch_announcements(agent_slug: str, trust: str) -> list:
     try:
         async with httpx.AsyncClient(verify=TLS, timeout=4.0) as c:
             r = await c.get(f"{CORE_API_URL}/api/announcements", headers=_agent_headers(agent_slug),
-                            params={"public": trust not in ("standard", "trusted", "full")})
+                            params={"public": trust not in ("known", "standard", "trusted", "full")})
         r.raise_for_status()
         found = r.json()["announcements"]
         if found:        # which ones the turn was shown, to tell "not told" from "told and not heeded"
@@ -614,7 +614,7 @@ async def build_ledger_sections(agent_slug: str, person_identity: str = None,
     if not sees_all(trust):
         person = (await fetch_person_history(person_identity, agent_slug, thread=thread,
                                              thread_channel=thread_channel)
-                  if person_identity and trust == "standard" else
+                  if person_identity and trust in ("known", "standard") else
                   await fetch_earlier_chats(agent_slug, thread)
                   if trust == "minimal" and (thread or "").startswith("desk:") else None)
         blocks = [render_time(None, (person or {}).get("timezone")), render_person_history(person),

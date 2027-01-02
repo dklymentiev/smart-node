@@ -1575,7 +1575,7 @@ def _next_wake(mentions: list, due: list, trusts: dict | None = None,
 
     def lowest(ids):
         have = [trusts.get(i, "minimal") for i in ids]
-        return next((t for t in ("minimal", "standard", "trusted") if t in have), "full")
+        return next((t for t in ("minimal", "known", "standard", "trusted") if t in have), "full")
 
     ready = sorted((m for m in mentions if m["id"] in set(due)), key=lambda m: (m["id"] not in urgent, m["id"]))
     others = []

@@ -1,10 +1,10 @@
 """Whose request a turn serves, as one word (sn_core.message_trust, wake_trust).
 
 full, trusted: an administrator, or the node itself: the turn sees all the agent has.
-standard, minimal: anybody else: the turn sees only its own conversation.
+standard, known, minimal: anybody else: the turn sees only its own conversation.
 Which tools each may use is in the database: sn_core.turn_tools."""
 
-LEVELS = ("minimal", "standard", "trusted", "full")
+LEVELS = ("minimal", "known", "standard", "trusted", "full")
 
 
 def level(value, default="full"):

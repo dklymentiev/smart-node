@@ -277,6 +277,36 @@ fi
 echo "[golden] Step 3b OK: host keys stripped"
 echo
 
+# ================================================================ Step 3c: Drop Docker's scratch devices
+# overlayfs leaves character devices (0:0) in the scratch directory
+# snapshots/<n>/work/work of containerd. LXD refuses to unpack an image that
+# holds any device node ("Untrusted file tree contains device node"), so such
+# an image is published and can never be started. The scratch directory carries
+# no data: overlayfs empties it at the next mount. Docker is stopped first, so
+# that nothing is mounted over it. Any other device node stops the build.
+echo "[golden] Step 3c: removing device nodes from Docker's scratch directories"
+DROP_SCRATCH_DEVICES=$(cat <<'DROP'
+set -euo pipefail
+root="${1:-/}"
+snapshots="${root%/}/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots"
+if [[ -d "$snapshots" ]]; then
+    find "$snapshots" -xdev -path '*/work/work/*' -type c -delete
+fi
+left=$(find "$root" -xdev \( -type c -o -type b \) -print)
+if [[ -n "$left" ]]; then
+    printf '[golden] device nodes left, LXD would refuse the image:\n%s\n' "$left" >&2
+    exit 1
+fi
+DROP
+)
+if ! lxc exec "$NAME" -- systemctl stop docker.socket docker.service containerd.service \
+    || ! lxc exec "$NAME" -- bash -c "$DROP_SCRATCH_DEVICES" drop-scratch-devices /; then
+    echo "[golden] Step 3c FAILED: the container still holds device nodes" >&2
+    exit 1
+fi
+echo "[golden] Step 3c OK: no device nodes left"
+echo
+
 # ================================================================ Step 4: Snapshot and publish
 echo "[golden] Step 4: stopping container, snapshotting, and publishing as '${ALIAS}'"
 
@@ -323,6 +353,15 @@ if ! lxc publish "${NAME}/${SNAPSHOT_NAME}" \
     echo "[golden] see ${PUBLISH_LOG}" >&2
     exit 1
 fi
+
+# An image that cannot be opened is not a result: open it once, without a start.
+CHECK_NAME="${NAME}-check"
+if ! lxc init "$ALIAS" "$CHECK_NAME" -c security.nesting=true </dev/null >"${LOG_DIR}/open-check.log" 2>&1; then
+    echo "[golden] Step 4 FAILED: LXD cannot create a container from '${ALIAS}'" >&2
+    echo "[golden] see ${LOG_DIR}/open-check.log" >&2
+    exit 1
+fi
+lxc delete "$CHECK_NAME"
 echo "[golden] Step 4 OK: image published as '${ALIAS}'"
 echo
 

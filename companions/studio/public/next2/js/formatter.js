@@ -57,6 +57,28 @@
       + '</div>';
   }
 
+  // A document with scripts of its own (a roadmap that opens, a calculator) in a locked frame.
+  // Any agent can write a document, and agents read strangers' mail and pages, so the script is
+  // never trusted: without allow-same-origin it has no cookie, no Studio and no API, and the policy
+  // closes the network. Links open in a new tab, by a click.
+  const LOCKED = 'allow-scripts allow-popups allow-popups-to-escape-sandbox';
+  const LOCKED_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:";
+  // The policy goes before everything the document holds: a script above its <head> would run without it.
+  const lockedPage = (html) => `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${LOCKED_POLICY}">`
+    + String(html ?? '').replace(/^\s*<!doctype[^>]*>/i, '');
+  function mountLocked(host, html) {
+    const f = document.createElement('iframe');
+    f.className = 'docbody docbody--html docbody--live';
+    f.setAttribute('sandbox', LOCKED);
+    f.srcdoc = lockedPage(html);
+    // No policy stops a frame from leaving for another address, and a stranger's page would then
+    // stand inside the Studio: the second load is such a departure.
+    let loads = 0;
+    f.addEventListener('load', () => { if (++loads > 1) f.replaceWith('This page tried to open another site inside the document and was closed.'); });
+    host.append(f);
+    return f;
+  }
+
   // ---- Objects in a message ----
   // An agent shows a table, a video, a page, a picture, a task or an approval by
   // putting a ```sn-object``` block with JSON in its message. The Studio draws
@@ -410,5 +432,5 @@
   // them as plain text so terse status replies are not markdown-mangled.
   register('_system', plain);
 
-  window.snFormatter = { register, format, markdown, plain, esc, bindHtmlPreviews, themeHtmlPreviews, themeFrame, objectBlock };
+  window.snFormatter = { register, format, markdown, plain, esc, bindHtmlPreviews, themeHtmlPreviews, themeFrame, objectBlock, lockedPage, mountLocked };
 })();

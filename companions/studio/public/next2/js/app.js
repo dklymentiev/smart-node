@@ -5658,6 +5658,9 @@ async function dshLoadLive() {
    documents newest-modified first. Markdown rendered with snFormatter. ---- */
 let _docsAll = [];
 let _dkCurrent = null;
+// The store keeps a row for every folder too. The tree draws folders from the paths of the
+// documents, so such a row would stand beside its folder as a document with nothing in it.
+const dkDocuments = (data) => (Array.isArray(data.documents) ? data.documents : []).filter((d) => d.doc_type !== 'folder');
 
 function dkDate(v) {
   if (!v) return '';
@@ -5687,6 +5690,8 @@ function _dkTreeSave(set) {
   try { localStorage.setItem('sn-docs-tree', JSON.stringify([...set])); } catch (e) {}
 }
 
+const dkFolderIcon = (open) => lucide.createElement(open ? lucide.FolderOpen : lucide.Folder).outerHTML;
+
 function dkRenderTree(node, depth, prefix, open) {
   prefix = prefix || '';
   open = open || _dkTreeOpen();
@@ -5695,11 +5700,11 @@ function dkRenderTree(node, depth, prefix, open) {
     const pad = depth * 12;
     const key = prefix + '/' + name;
     const isOpen = open.has(key);
-    html += `<div class="dktree__dir" data-dir="${esc(key)}" style="padding-left:${pad}px"><span class="dktree__tw">${isOpen ? '[-]' : '[+]'}</span> ${esc(name)}</div>`;
+    html += `<div class="dktree__dir" data-dir="${esc(key)}" style="padding-left:${pad}px"><span class="dktree__tw">${dkFolderIcon(isOpen)}</span>${esc(name)}</div>`;
     html += `<div class="dktree__kids${isOpen ? ' is-open' : ''}">${dkRenderTree(node.dirs[name], depth + 1, key, open)}</div>`;
   }
   for (const f of node.files.sort((a, b) => a.name.localeCompare(b.name))) {
-    const pad = depth * 12 + 14;
+    const pad = depth * 12 + 21; // under the folder's name, past its icon
     html += `<div class="dktree__file" data-id="${esc(f.guid || f.path)}" data-path="${esc(f.path)}" style="padding-left:${pad}px" title="${esc(f.path)}">${esc(f.title || f.name)}</div>`;
   }
   return html;
@@ -5712,7 +5717,7 @@ function dkPaintTree() {
   box.querySelectorAll('.dktree__file').forEach((el) => el.addEventListener('click', () => openDoc(el.dataset.id)));
   box.querySelectorAll('.dktree__dir').forEach((el) => el.addEventListener('click', () => {
     const kids = el.nextElementSibling, tw = el.querySelector('.dktree__tw');
-    const open = kids && kids.classList.toggle('is-open'); if (tw) tw.textContent = open ? '[-]' : '[+]';
+    const open = kids && kids.classList.toggle('is-open'); if (tw) tw.innerHTML = dkFolderIcon(open);
     const set = _dkTreeOpen(); if (open) set.add(el.dataset.dir); else set.delete(el.dataset.dir); _dkTreeSave(set);
   }));
   if (_dkCurrent) dkMark(_dkCurrent);
@@ -5745,7 +5750,7 @@ async function loadDocs() {
     const r = await fetch('/api/docs', { headers: { Accept: 'application/json' } });
     if (!r.ok) throw new Error(`API ${r.status}`);
     const data = await r.json();
-    _docsAll = Array.isArray(data.documents) ? data.documents : [];
+    _docsAll = dkDocuments(data);
   } catch (e) { _docsAll = []; }
   dkPaintTree();
   dkPaintRecent();
@@ -5773,7 +5778,7 @@ async function loadDoc(path) {
       // catalogue and retry by guid (which works). Deep links by path land here.
       if (!isGuid) {
         try {
-          if (!_docsAll.length) { _docsAll = ((await (await fetch('/api/docs')).json()).documents) || []; }
+          if (!_docsAll.length) { _docsAll = dkDocuments(await (await fetch('/api/docs')).json()); }
           const norm = (p) => String(p || '').replace(/\.(md|html|svg)$/i, '');
           const hit = _docsAll.find((d) => d.guid && norm(d.path) === norm(path));
           if (hit) return loadDoc(hit.guid);
@@ -5816,7 +5821,9 @@ async function loadDoc(path) {
     if (isFullDoc)       iframeSrcdoc = raw;
     else if (isSvgFile)  iframeSrcdoc = svgShell(raw);
     else if (isFragment) iframeSrcdoc = fragmentShell(raw);
-    const useIframe = iframeSrcdoc !== null;
+    // A page with scripts works in a locked frame; every other one stays as described above.
+    const isLive = iframeSrcdoc !== null && !isSvgFile && /<script\b/i.test(raw);
+    const useIframe = iframeSrcdoc !== null && !isLive;
     const tags = Array.isArray(doc.tags) && doc.tags.length
       ? `<div class="td__chips">${doc.tags.map((t) => `<span class="tkt__chip">${esc(t)}</span>`).join('')}</div>` : '';
     const author = doc.updated_by || doc.created_by;
@@ -5827,11 +5834,13 @@ async function loadDoc(path) {
     // so the frame can auto-fit its content -- safe here precisely because
     // scripts can't run to abuse the same-origin permission. Every render
     // path -- SVG, HTML fragment, full HTML page -- uses this same wrapper.
-    const bodyHtml = useIframe
+    const bodyHtml = isLive
+      ? '<div class="docbody" id="dkLive"></div>'
+      : useIframe
       ? '<iframe id="dkHtml" class="docbody docbody--html" sandbox="allow-same-origin" style="width:100%;border:0;background:transparent;min-height:400px"></iframe>'
       : `<div class="docbody">${window.snFormatter ? window.snFormatter.markdown(dkStripTitle(raw, doc.title)) : esc(raw)}</div>`;
     center.innerHTML = `
-      <div class="td__crumb"><span class="tkt__mut">${esc(docPath)}</span></div>
+      <div class="td__crumb"><span class="tkt__mut">${esc(docPath)}</span>${isLive ? '<button type="button" class="sn-btn sn-btn--ghost" id="dkFull">Full screen</button>' : ''}</div>
       <h2 class="td__h">${esc(doc.title || path)}</h2>
       ${tags}
       <div class="td__meta" style="margin-bottom:14px">
@@ -5843,6 +5852,10 @@ async function loadDoc(path) {
       <div class="td__cmts" id="dkVersions"></div>
       <div class="td__sec" id="dkThreadsH" style="display:none">Discussions</div>
       <div class="td__cmts" id="dkThreads"></div>`;
+    if (isLive) {
+      const f = window.snFormatter.mountLocked($('#dkLive'), raw);
+      $('#dkFull').onclick = () => f.requestFullscreen();
+    }
     if (useIframe) {
       const f = document.getElementById('dkHtml');
       if (f) {

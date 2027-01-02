@@ -92,6 +92,8 @@ class _StoppedWaiting(Exception):
 #: People whose turn waits for a free process, first come first served, and how long
 #: one waits before the turn is refused.
 _SPAWN_QUEUE: list = []
+#: and those without an account (_place_of), who go after them
+_OUTSIDE_QUEUE: list = []
 SPAWN_WAIT_S = float(os.environ.get("SN_CLI_SPAWN_WAIT", "300"))
 SPAWN_POLL_S = 0.1
 #: A wait this long is said on the live line; a shorter one is not worth a word.
@@ -986,7 +988,7 @@ def processes(agent: Optional[str] = None) -> list:
             "os_user": _RUNAS.get(sid),
             "runtime": _SESSION_RUNTIME.get(sid),
             "pid": proc.pid,
-            "session_type": _SESSION_TYPES.get(sid),
+            "session_type": "person" if _SESSION_TYPES.get(sid) == "outsider" else _SESSION_TYPES.get(sid),
             "conversation": _SESSION_CONVERSATION.get(sid, ""),
             "spawned_at": _SPAWNED_AT.get(sid),
             "idle_seconds": (None if turn.get("in_progress") or last is None
@@ -1320,7 +1322,14 @@ _RUNTIME_ROW = {"Bash": "bash", "WebSearch": "fetch", "WebFetch": "fetch",
 def _trust_of(metadata) -> str:
     """A session that says nothing is the node's own; an unknown word is the lowest."""
     trust = (metadata or {}).get("trust") or "full"
-    return trust if trust in ("full", "trusted", "standard") else "minimal"
+    return trust if trust in ("full", "trusted", "standard", "known") else "minimal"
+
+
+def _place_of(metadata) -> str:
+    """Whose place on the node a session takes: a person with an account, somebody without
+    one ("outsider": a guest, a contact, a stranger), or background work."""
+    kind = (metadata or {}).get("session_type", "background")
+    return "outsider" if kind == "person" and _trust_of(metadata) in ("minimal", "known") else kind
 
 
 def _own_memory_env(runtime: str, session_id: str, metadata, os_user: Optional[str]) -> Dict[str, str]:
@@ -1484,7 +1493,7 @@ async def _spawn(model_suffix: str,
     may = _turn_tools(trust)
     if cwd and os.path.isfile(os.path.join(cwd, ".mcp.json")):
         cmd.extend(["--tools", _agent_tools(cwd, flint=is_flint, may=may)])
-    elif trust == "minimal":
+    elif trust in ("minimal", "known"):
         # No agent folder, so no list of its own: the runtime would offer its defaults.
         cmd.extend(["--tools", "WebSearch,WebFetch"])
     hidden = [n for n in withhold.split(",") if n] + _agent_withheld(cwd)
@@ -1807,21 +1816,35 @@ class ClaudeCliBackend(SessionBackend):
             _MAX_PROCS = int(os.environ.get("SN_CLI_MAX_PROCS", "6"))
             _PERSON_SLOTS = int(os.environ.get("SN_CLI_PERSON_SLOTS", "1"))
             _BG_CEILING = _MAX_PROCS - _PERSON_SLOTS
-            _sess_type = (metadata or {}).get("session_type", "background")
+            _sess_type = _place_of(metadata)
+            # One place is always left for a person with an account: guests, other people
+            # without one and background work together never take the last.
+            # SN_CLI_PERSON_SLOTS=0 says nothing is kept for people, and nothing is.
+            _OUTSIDE_CEILING = max(1, _MAX_PROCS - min(1, _PERSON_SLOTS))
 
             def _proc_counts():
                 live = sum(1 for _p in _PROCESSES.values() if _p.returncode is None)
                 bg = sum(
                     1 for _s, _p in _PROCESSES.items()
-                    if _p.returncode is None and _SESSION_TYPES.get(_s) != "person"
+                    if _p.returncode is None and _SESSION_TYPES.get(_s) not in ("person", "outsider")
                 )
-                return live, bg
+                own = sum(
+                    1 for _s, _p in _PROCESSES.items()
+                    if _p.returncode is None and _SESSION_TYPES.get(_s) == "person"
+                )
+                return live, bg, live - own
 
             def _bg_full(bg):
-                return _sess_type != "person" and bg >= _BG_CEILING
+                return _sess_type not in ("person", "outsider") and bg >= _BG_CEILING
 
-            _live, _live_bg = _proc_counts()
-            if _live >= _MAX_PROCS or _bg_full(_live_bg):
+            def _outside_full(outside):
+                return _sess_type != "person" and outside >= _OUTSIDE_CEILING
+
+            def _full():
+                live, bg, outside = _proc_counts()
+                return live >= _MAX_PROCS or _bg_full(bg) or _outside_full(outside)
+
+            if _full():
                 # Before refusing: reclaim slots held by IDLE sessions. A live
                 # claude proc is kept alive for resume after its turn finishes; an
                 # idle session (no turn in flight -> its _send_lock not held) then
@@ -1833,30 +1856,37 @@ class ClaudeCliBackend(SessionBackend):
                 # A background spawn takes idle background sessions first, and an idle
                 # person's one only while background work is below its own ceiling:
                 # else a hall of silent guests would leave their agents' mail no place.
+                # Whoever spawns takes the idle place of its own kind or of a lesser one
+                # first: background work, then people without an account, then the rest.
+                _rank = {"outsider": 1, "person": 2}
+                _mine = _rank.get(_sess_type, 0)
                 for _sid, _p in sorted(_PROCESSES.items(), key=lambda x: (
-                        _sess_type != "person" and _SESSION_TYPES.get(x[0]) == "person",
+                        max(0, _rank.get(_SESSION_TYPES.get(x[0]), 0) - _mine),
                         _LAST_USED.get(x[0], 0))):
-                    _live, _live_bg = _proc_counts()
-                    if _live < _MAX_PROCS and not _bg_full(_live_bg):
+                    if not _full():
                         break
                     if _sid == session_id or _p.returncode is not None:
                         continue
                     _l = _SEND_LOCKS.get(_sid)
                     if _l is not None and _l.locked():
                         continue  # mid-turn: never evict
-                    if _bg_full(_live_bg) and _SESSION_TYPES.get(_sid) == "person":
-                        break  # a person's place does not help over the background ceiling
+                    _, _bg, _outside = _proc_counts()
+                    _kind = _SESSION_TYPES.get(_sid)
+                    if (_bg_full(_bg) and _kind in ("person", "outsider")
+                            or _outside_full(_outside) and _kind == "person"):
+                        break  # that place does not help over a ceiling it does not count in
                     logger.info(
                         "claude-cli evicting idle session=%s pid=%s to free a cap slot",
                         _sid, _p.pid,
                     )
                     await _evict_idle(_sid, _p)
-                _live, _live_bg = _proc_counts()
-                if _live >= _MAX_PROCS or _bg_full(_live_bg):
+                if _full():
+                    _live, _live_bg, _outside = _proc_counts()
                     raise SpawnCapReached(
-                        "agent spawn cap reached (%d/%d live, %d/%d background); "
+                        "agent spawn cap reached (%d/%d live, %d/%d background, %d/%d without an account); "
                         "refusing new %s session %s"
-                        % (_live, _MAX_PROCS, _live_bg, _BG_CEILING, _sess_type, session_id)
+                        % (_live, _MAX_PROCS, _live_bg, _BG_CEILING, _outside, _OUTSIDE_CEILING,
+                           _sess_type, session_id)
                     )
 
             extra_env = _provider_env(self.provider_name)
@@ -1911,8 +1941,9 @@ class ClaudeCliBackend(SessionBackend):
             "claude-cli.create session=%s model=%s pid=%s cwd=%s user=%s",
             session_id, model_suffix, proc.pid, cwd, os_user or _current_user(),
         )
-        if session_id in _SPAWN_QUEUE:      # it has its process: the next in line need not wait out the grace
-            _SPAWN_QUEUE.remove(session_id)
+        for line in (_SPAWN_QUEUE, _OUTSIDE_QUEUE):
+            if session_id in line:      # it has its process: the next in line need not wait out the grace
+                line.remove(session_id)
         await asyncio.sleep(SPAWN_GRACE_SEC)
 
     # ------------------------------------------------------------------ send
@@ -2073,16 +2104,23 @@ class ClaudeCliBackend(SessionBackend):
         began, refused, said = time.monotonic(), None, False
         # The line is for a full node only. While there is room people start side by side:
         # one line for everybody let one process a second start on the whole node
-        if not _SPAWN_QUEUE:
+        outsider = _place_of(meta) == "outsider"
+        # Two lines: whoever has an account never stands behind guests
+        line = _OUTSIDE_QUEUE if outsider else _SPAWN_QUEUE
+
+        def ahead():
+            return (_SPAWN_QUEUE if outsider else []) + line[:line.index(session_id)]
+
+        if not _SPAWN_QUEUE and not line:
             try:
                 await start()
                 return None
             except SpawnCapReached as e:
                 refused = e
-        _SPAWN_QUEUE.append(session_id)
+        line.append(session_id)
         try:
             while True:
-                if _SPAWN_QUEUE[0] == session_id:
+                if not ahead():
                     try:
                         await start()
                         _TURN_PHASE.pop(session_id, None)
@@ -2095,15 +2133,15 @@ class ClaudeCliBackend(SessionBackend):
                 waited = time.monotonic() - began
                 if waited >= SPAWN_WAIT_S:
                     raise refused or SpawnCapReached(
-                        "no free process in %.0f s, %d people ahead" % (waited, _SPAWN_QUEUE.index(session_id)))
+                        "no free process in %.0f s, %d people ahead" % (waited, len(ahead())))
                 if waited >= SPAWN_SAY_S and not said:
                     said = True
                     _set_phase(session_id, "waiting")
                     _live_changed(session_id)
                 await asyncio.sleep(SPAWN_POLL_S)
         finally:
-            if session_id in _SPAWN_QUEUE:      # create() lets the next one through at once
-                _SPAWN_QUEUE.remove(session_id)
+            if session_id in line:      # create() lets the next one through at once
+                line.remove(session_id)
 
     async def _send_locked(self, session_id, history, message):
         trouble: list = []

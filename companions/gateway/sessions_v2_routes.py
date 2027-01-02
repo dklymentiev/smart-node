@@ -898,7 +898,7 @@ class SendMessageRequest(BaseModel):
             "answer to it when the turn ends, however long it ran."
         ),
     )
-    trust: Optional[Literal["full", "trusted", "standard", "minimal"]] = Field(
+    trust: Optional[Literal["full", "trusted", "standard", "known", "minimal"]] = Field(
         default=None,
         description=(
             "Whose request this turn serves (sn_core.message_trust). Below full the "

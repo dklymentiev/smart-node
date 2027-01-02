@@ -3247,8 +3247,8 @@ CREATE INDEX IF NOT EXISTS reminders_due_idx ON sn_core.reminders (due_at) WHERE
 -- ----------------------------------------------------------------------
 -- Trust: what an agent may do at somebody's request. The role is what the person
 -- may press in the Studio; trust follows from it, so there is no second list to
--- keep: owner and admin are full, a user is standard, a guest is minimal, a known
--- contact without an account is standard, anybody else is minimal.
+-- keep: owner and admin are full, a user is standard, a guest is minimal, a contact
+-- without an account is known, anybody else is minimal.
 -- The door caps it and the lower of the two wins: a signed-in session is full,
 -- a channel that proves its sender (Telegram, Slack, mail with a valid signature)
 -- gives an administrator trusted. Mail proves nothing by itself: anyone can write the
@@ -3257,6 +3257,7 @@ CREATE INDEX IF NOT EXISTS reminders_due_idx ON sn_core.reminders (due_at) WHERE
 -- One word carries the two roles of a turn, lowest first:
 --   word      sees (the person)          tools (the person, capped by the channel)
 --   minimal   this conversation only     guest
+--   known     this conversation only     guest: no account, so no shell and no files
 --   standard  this conversation only     user
 --   trusted   all the agent has          user, and memory: an administrator by a channel
 --   full      all the agent has          admin: an administrator signed in, or the node itself
@@ -3290,7 +3291,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_c
                   WHERE u.contact_id = i.contact_id AND u.active AND u.archived_at IS NULL
                   ORDER BY array_position(ARRAY['minimal', 'standard', 'full'],
                                           sn_core.role_trust(u.id)) LIMIT 1),
-                (SELECT 'standard' FROM sn_config.contacts c
+                (SELECT 'known' FROM sn_config.contacts c
                   WHERE c.id = i.contact_id AND c.enabled AND c.archived_at IS NULL),
                 'minimal') AS trust) who
          WHERE i.message_id = p_message_id), 'minimal');
@@ -3299,6 +3300,7 @@ $message_trust$;
 CREATE OR REPLACE FUNCTION sn_core.lower_trust(a text, b text) RETURNS text
 LANGUAGE sql IMMUTABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_config AS $lower_trust$
     SELECT CASE WHEN 'minimal' IN (a, b) THEN 'minimal'
+                WHEN 'known' IN (a, b) THEN 'known'
                 WHEN 'standard' IN (a, b) THEN 'standard'
                 WHEN 'trusted' IN (a, b) THEN 'trusted' ELSE 'full' END;
 $lower_trust$;
@@ -3330,6 +3332,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sn_core, sn_c
                         THEN substr(m.metadata->'origin'->>'conversation', 6) END) AS id) chat
     )
     SELECT CASE WHEN count(*) = 0 OR bool_or(trust = 'minimal') THEN 'minimal'
+                WHEN bool_or(trust = 'known') THEN 'known'
                 WHEN bool_or(trust = 'standard') THEN 'standard'
                 WHEN bool_or(trust = 'trusted') THEN 'trusted' ELSE 'full' END FROM one;
 $wake_trust$;
@@ -4349,7 +4352,7 @@ DECLARE
     given bigint[] := coalesce((SELECT messages FROM sn_core.agent_wakes
                                  WHERE agent_slug = p_agent AND ref = p_wake AND lease_until > now()), '{}');
     level text := CASE WHEN p_trust IS NULL THEN 'full'
-                       WHEN p_trust IN ('full', 'trusted', 'standard') THEN p_trust ELSE 'minimal' END;
+                       WHEN p_trust IN ('full', 'trusted', 'standard', 'known') THEN p_trust ELSE 'minimal' END;
     talks text[];
     one bigint;
 BEGIN

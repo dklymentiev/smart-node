@@ -263,7 +263,7 @@ _TurnConversation = Annotated[str | None, Header(alias="X-SN-Turn-Conversation")
 
 def _known_trust(trust):
     """None for no word, the lowest level for a word the node does not know."""
-    return trust if trust in (None, "full", "trusted", "standard", "minimal") else "minimal"
+    return trust if trust in (None, "full", "trusted", "standard", "known", "minimal") else "minimal"
 
 
 def _wake_messages(cur, principal) -> list:
@@ -305,7 +305,8 @@ def _trust_hidden(trust, waiting_only: bool = True):
     waiting = "ms.status NOT IN ('new', 'routed', 'awaiting_reply') OR " if (
         waiting_only and trust != "minimal") else ""
     levels = {"full": ["full"], "trusted": ["full", "trusted"],
-              "standard": ["full", "trusted", "standard"], "minimal": ["minimal"]}[trust]
+              "standard": ["full", "trusted", "standard"],
+              "known": ["full", "trusted", "standard", "known"], "minimal": ["minimal"]}[trust]
     return "(%ssn_core.wake_trust(m.id) = ANY(%%s))" % waiting, [levels]
 
 

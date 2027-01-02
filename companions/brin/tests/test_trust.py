@@ -121,6 +121,7 @@ def test_only_an_administrators_turn_is_given_the_agents_other_work(sections):
     everything = {"TOOLWORD", "MAILWORD", "ACTIVITYWORD", "DAYWORD", "PERSONWORD"}
     assert sections(trust="full") == sections(trust="trusted") == everything
     assert sections(trust="standard") == {"PERSONWORD"}     # their own words, proved theirs
+    assert sections(trust="known") == {"PERSONWORD"}        # a contact without an account too
     assert sections(trust="minimal") == set()               # a name anybody can write
     assert sections() == set()                              # a caller that does not say
 

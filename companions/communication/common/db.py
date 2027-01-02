@@ -91,7 +91,7 @@ def _record(direction, channel_type, channel_id, external_id, thread_id,
 
 
 # Lowest first: several people behind one turn get the lowest.
-TRUST = ("minimal", "standard", "trusted", "full")
+TRUST = ("minimal", "known", "standard", "trusted", "full")
 
 
 def message_trust(msg_id):

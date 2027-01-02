@@ -438,7 +438,7 @@ wait_for_panel() {
     log "waiting for the panel to answer through Traefik"
     while (( $(date +%s) < deadline )); do
         code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H "Host: $POLL_HOST" "$(web_scheme)://127.0.0.1/assets/shell.css" 2>/dev/null || true)
+            -H "Host: $POLL_HOST" "$(web_scheme)://$(web_poll_addr "$POLL_HOST")/assets/shell.css" 2>/dev/null || true)
         if [[ "$code" =~ ^[23] ]]; then
             log "panel is up (HTTP $code)"
             return 0
@@ -576,14 +576,14 @@ run_verify_checks() {
     # 14. the panel answers through Traefik on its static files (no sign-in there).
     verify_check "panel answers through Traefik" bash -c "
         code=\$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H 'Host: ${POLL_HOST:-localhost}' $(web_scheme)://127.0.0.1/assets/shell.css 2>/dev/null)
+            -H 'Host: ${POLL_HOST:-localhost}' $(web_scheme)://$(web_poll_addr "${POLL_HOST:-localhost}")/assets/shell.css 2>/dev/null)
         [[ \"\$code\" =~ ^2 ]]"
     # 15. the panel root IS gated -- an unauthenticated request is bounced
     #     by smart-node-auth (302 to login / 401). A 2xx would mean the
     #     panel is exposed unauthenticated.
     verify_check "panel root gated by $AUTH_MIDDLEWARE" bash -c "
         code=\$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H 'Host: ${POLL_HOST:-localhost}' $(web_scheme)://127.0.0.1/ 2>/dev/null)
+            -H 'Host: ${POLL_HOST:-localhost}' $(web_scheme)://$(web_poll_addr "${POLL_HOST:-localhost}")/ 2>/dev/null)
         [[ \"\$code\" == 302 || \"\$code\" == 401 ]]"
     # 16. install-report has the B06 section.
     verify_check "install-report has Stage B06 section" \
